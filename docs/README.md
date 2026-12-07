@@ -1,8 +1,8 @@
-# Lake（暂定名）
+# SnowStor（暂定名）
 
 > 状态：设计草稿（Draft）。尚未实现。数据模型以 Nix Store 为参考，等待进一步讨论与修订。
 
-Lake 是一个基于对象存储的个人数据湖管理项目。它将原始数据与逻辑文件系统分离，使同一份数据能够通过多套目录树组织、浏览和访问，而无需反复移动或复制原始内容。
+Snow 是一个基于对象存储的个人数据湖管理项目。它将原始数据与逻辑文件系统分离，使同一份数据能够通过多套目录树组织、浏览和访问，而无需反复移动或复制原始内容。
 
 项目优先考虑生态兼容性、AI 辅助开发效率和可维护性，不以极致性能为首要目标。首个应用场景是现有 AZ1、AZ2 NAS 的全量数据迁移与后续索引维护。
 
@@ -13,6 +13,7 @@ Lake 是一个基于对象存储的个人数据湖管理项目。它将原始数
 - 支持文件、目录及具有完整内部结构的软件、游戏、工程项目等逻辑对象。
 - 支持多套独立的树状索引；同一对象可出现在不同分类视图中。
 - 完整保留迁移前的原始目录结构，并支持导出、恢复与增量维护。
+- 统一采用 WebDAV（RFC 4918）作为数据访问协议，通过标准文件操作及自定义 Properties 承载文件内容与扩展元数据。
 - 通过标准 S3 接口访问存储，优先复用现有生态，不自行实现分布式存储引擎。
 
 ## 2. 总体架构
@@ -22,36 +23,11 @@ flowchart TB
     User["用户"]
 
     subgraph Input["数据输入输出层"]
-        CLI["CLI / Python API<br/>反序列化输出遵循 fsspec 接口标准"]
+        clients["第三方 WebDAV 客户端 / Snow CLI / rclone mount"]
+        webdav["WebDAV · RFC 4918</br>标准 Properties + Snow 扩展 Properties"]
     end
 
-    subgraph Lake["序列化/反序列化层（Lake，自研）"]
-        Functions["功能：多视图目录树 / 版本入口 / 导入 / 导出"]
-        Model["序列化目标数据结构：Store / Object / References / Closure"]
-        Functions <--> Model
-    end
-
-    subgraph Storage["标准存储接口（SeaweedFS）"]
-        S3["S3：原始内容与权威索引"]
-        Tables["S3 Tables：预留"]
-    end
-
-    User <--> CLI
-    CLI <--> Functions
-    Model <--> S3
-    Lake -.-> Tables
-```
-
-
-```mermaid
-flowchart TB
-    User["用户"]
-
-    subgraph Input["数据输入输出层 CLI / Python API"]
-        fsspec["fsspec 接口标准"]
-    end
-
-    subgraph Lake["序列化层"]
+    subgraph Snow["序列化层"]
         generation["多种分类视图/目录树版本控制"]
         fstree["目录树</br>tree1 tree2 ..."]
         importExport["导入 / 导出 目录树"]
@@ -60,164 +36,162 @@ flowchart TB
     end
 
     subgraph Storage["标准存储接口（SeaweedFS）"]
-        S3["S3：原始内容与权威索引"]
+        S3["S3：原始内容、扩展元数据与权威索引"]
         Tables["S3 Tables：预留"]
     end
 
-    User <--> Input
-    fsspec --> generation
+    User <--> clients
+    clients <--> webdav
+    webdav <--> generation
     fstree --> S3
 ```
 
 
 | 层级        | 职责                                                                                                                                           |
 | --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 数据输入输出层   | 通过 CLI、Python API 接收外部数据及操作请求，将输入交给序列化/反序列化层，并向外部返回操作结果及反序列化后的数据。                                                                            |
-| 序列化/反序列化层 | 负责将输入数据序列化为 Store、Object、References、Closure 等目标数据结构，并将其反序列化为可访问的文件及目录视图。反序列化的目标接口及返回数据结构参考 fsspec 的接口实现。提供多视图目录树、版本入口、导入、导出、迁移及恢复等功能。具体模型待定。 |
+| 数据输入输出层   | 通过 WebDAV（RFC 4918）与用户或外部程序交互，接入第三方 WebDAV 客户端、Snow CLI 与 rclone mount。不定义或维护 Store 数据模型，也不感知目录树与版本细节；与序列化层之间仅通过 WebDAV 协议交互，文件内容走标准文件操作，扩展元数据走自定义 Properties。                                                                            |
+| 序列化层 | 负责目录树（fstree）的序列化与反序列化，核心产物即目录树。Generation 负责多套分类视图各自的目录树版本控制（tree1、tree2…）及版本入口，再由此生成具体目录树；导入/导出是本层的操作功能，与 Generation 双向交互，按目录树粒度迁入或迁出数据。序列化结果写入存储层 S3，其中的目录树是权威索引；反序列化时从 S3 读回目录树，还原为可访问的文件及目录视图，经由 WebDAV 协议返回给数据输入输出层。目录树节点的数据结构为 Store、Object、References、Closure 等。 |
 | 存储层       | 提供对象存储、持久化、磁盘分层及后续站点复制。                                                                                                                      |
 
-数据输入输出层负责接收数据及请求、输出操作结果及反序列化后的数据，不定义或维护 Store 数据模型。多视图、版本及导入导出由序列化/反序列化层实现；Store、Object、References、Closure 等是序列化的目标数据结构，而不是与这些功能并列的服务。反序列化则将这些结构还原为逻辑文件及目录视图，其目标接口及返回数据结构参考 fsspec。
+上述模型尚未冻结，具体数据结构、哈希输入、序列化规范及 API 仍在讨论中（见第 4、5 节）。Store、Object、References、Closure 等只是目录树节点的数据结构，不是与序列化、版本、导入导出并列的服务。
 
-## 3. 参考模型：Nix Store 与 Closure
+## 3. 数据输入输出层
 
-本节记录 Nix 的原始设计，作为 Lake 数据模型下一轮讨论的基线，而不是直接照搬 Nix 的全部实现。
+统一采用 **WebDAV（RFC 4918）** 作为数据访问协议，通过标准文件操作及自定义属性承载文件内容和扩展元数据。**WebDAV 是唯一的数据访问协议，Snow CLI 是完整归档语义的实现载体，Snow Store 是数据及元数据的最终持久化模型。**
 
-### 3.1 Store 与 Store Object
+### 3.1 客户端支持
 
-Nix Store 是从 Store Path 到不可变 Store Object 的映射。Store 顶层保持扁平，每个对象内部可以是一个文件、一棵完整的目录树或一个符号链接。
+| 客户端            | 用途              | 元数据支持         |
+| -------------- | --------- | ------------- |
+| 第三方 WebDAV 客户端 | 日常浏览、上传、下载、目录管理 | 不保证扩展元数据可恢复   |
+| Snow CLI       | 完整语义实体导入、导出及恢复  | 完整支持已定义的扩展元数据 |
+| rclone mount   | 按需提供 FUSE 挂载    | 不保证扩展元数据可恢复   |
 
-```text
-/nix/store/
-├── <digest>-source/
-├── <digest>-application/
-├── <digest>-library/
-└── <digest>-application.drv
-```
+### 3.2 元数据映射
 
-一个 Store Object 的抽象组成是 File System Object 与 References。
+使用 RFC 4918 自定义 Properties，通过独立 XML Namespace 定义 Snow 扩展属性。
 
-| 实体 | 数据模型 | 特性 |
-| --- | --- | --- |
-| Store | Store Path → Store Object | 对象集合可增减 |
-| Store Path | Store Directory、Digest、Name | 对象标识 |
-| Store Object | File System Object、References | 不可变 |
-| Regular File | Contents、Executable | 文件内容及可执行标记 |
-| Directory | Name → File System Object | 递归文件树 |
-| Symbolic Link | Target | 链接目标字符串 |
-| Reference | Source Object → Target Object | 直接引用；随所属对象固定 |
-| Referrers | 引用目标对象的其他对象集合 | 由当前 Store 派生 |
-| Closure | 从根对象经直接引用传递可达的对象集合 | 派生计算 |
+| 元数据        | 承载方式                   |
+| ---------- | ----------------- |
+| 文件内容       | GET / PUT              |
+| 标准文件属性     | WebDAV Live Properties |
+| UID / GID  | 自定义 Properties         |
+| Unix Mode  | 自定义 Properties         |
+| Timestamps | 自定义 Properties         |
+| xattr      | 自定义 Properties，二进制值编码  |
+| ACL        | 自定义 Properties         |
 
-Nix 的文件系统对象有意舍弃 UID/GID、时间戳、完整权限位、硬链接身份、ACL 和扩展属性等信息。这是 Nix 规范化文件树的选择，并不意味着 Lake 也应该舍弃这些信息。
+扩展元数据通过 `PROPFIND` 和 `PROPPATCH` 读取及写入，最终持久化于 Snow Object Manifest，并参与对象 Digest 计算。
 
-### 3.2 寻址与序列化
-
-Nix Store Path 形如 `/nix/store/<digest>-<name>`。其摘要是按寻址规则计算并压缩为 160 bit 的结果，不等同于原始文件的 SHA-256。
-
-| 寻址方式 | 含义 |
-| --- | --- |
-| Input Addressed（IA） | 依据构建描述及输入确定地址。 |
-| Content Addressed（CA） | 依据规范化内容、寻址方式及相关引用等信息确定地址；具体规则因方法而异。 |
-
-NAR（Nix Archive）是 Nix 对文件系统对象的确定性序列化：目录项按名称排序，记录普通文件、目录、符号链接及有限的属性。NAR 是递归归档格式，不是按每个目录或文件独立寻址的 Merkle Tree 格式。
-
-Store Path Digest、NarHash 和 Binary Cache 中实际下载内容的 FileHash 是不同层次的哈希。
-
-### 3.3 引用图与 Closure
-
-Store Object 之间通过直接引用组成有向图。Nix 的 Store 引用关系除自引用外不允许循环。
+### 3.3 架构
 
 ```mermaid
-flowchart TD
-    subgraph ClosureA["Closure(A)"]
-        A --> B
-        A --> C
-        B --> D
-        C --> D
+flowchart TB
+    C1["第三方 WebDAV 客户端"]
+    C2["Snow CLI"]
+    C3["rclone mount / FUSE"]
+
+    subgraph Input["数据输入输出层"]
+        webdav["WebDAV · RFC 4918</br>标准 Properties + Snow 扩展 Properties"]
     end
-    E --> D
+
+    subgraph Ser["序列化 / 反序列化层"]
+        ser["FS Tree 序列化与还原"]
+    end
+
+    subgraph Store["Snow Store · Merkle DAG"]
+        obj["Snow Object Manifest</br>完整内容及扩展元数据"]
+    end
+
+    subgraph Storage["SeaweedFS / S3"]
+        s3["S3：原始内容与权威索引"]
+    end
+
+    C1 <--> webdav
+    C2 <--> webdav
+    C3 <--> webdav
+    webdav <--> ser
+    ser <--> obj
+    obj --> s3
 ```
 
-A 直接引用 B、C；B 和 C 都引用 D；E 也引用 D。
+### 3.4 实现范围
 
-- `References(A)` = `{B, C}`。
-- `Closure(A)` = `{A, B, C, D}`。
-- `Referrers(D)` = `{B, C, E}`。
+- 自行实现 Snow CLI，负责完整语义实体及扩展元数据的导入、导出与恢复。
+- 复用 WebDAV 协议库，实现 Snow 数据模型及自定义 Properties 的适配。
+- 不自行实现 FUSE。
+- 不引入独立归档传输协议。
+- 第三方客户端保证标准 WebDAV 兼容性，不保证扩展元数据的无损往返。
 
-Closure 包含根对象及其全部直接、间接引用，共享对象只计一次。它是对象集合，而不是一棵目录树。多个 Closure 可以共享同一个对象。
+### 3.5 尚待确定
 
-形式化地，`Closure(R)` 是包含根集合 R 且对直接引用封闭的最小集合。Closure Size 是其中每个唯一对象的 NarSize 之和，不等同于实际磁盘占用。
+扩展属性的具体命名空间、编码格式、符号链接与硬链接映射，以及多文件语义实体的原子提交机制。
 
-### 3.4 对象元数据与实际存储
+## 4. 数据结构
 
-| 字段 | 含义 |
-| --- | --- |
-| StorePath | 对象标识 |
-| NarHash / NarSize | 规范化内容的哈希及大小 |
-| References | 直接引用集合 |
-| CA | 内容寻址信息（如适用） |
-| Deriver | 产生对象的 Derivation（如已知） |
-| RegistrationTime / Ultimate | Store 相关的注册及信任信息 |
-| Signatures | 对象签名 |
-| URL / Compression / FileHash / FileSize | Binary Cache 中的传输信息 |
+### 4.1 Snow Store（数据存储）
 
-Nix 的本地 Store 通常在普通文件系统上展开对象，用 SQLite 保存路径和引用关系。`ValidPaths`、`Refs`、`DerivationOutputs` 及版本相关的 Build Trace 表分别维护对象、引用和构建映射。
+采用 Merkle DAG 模型，以不可变的语义实体为存储单位。
 
-Binary Cache Store 则可直接使用对象存储，不依赖中心 SQLite 文件：
+| 实体          | 数据结构                         | 说明          |
+| --------- | ----------------- | --------- |
+| Snow Store  | Snow Path → Snow Object      | 数据对象集合      |
+| Snow Path   | Digest、Name                  | 对象唯一标识      |
+| Snow Object | Contents、References、Metadata | 不可变语义实体     |
+| Contents    | Relative Path → File         | 实体自身包含的文件   |
+| File        | Content、Metadata             | 文件内容及属性     |
+| References  | Relative Path → Snow Path    | 子实体引用及展开位置  |
+| Metadata    | Key → Value                  | 实体元数据       |
+| Referrers   | Set of Snow Path             | 反向引用，派生计算   |
+| Closure     | Set of Snow Path             | 传递引用闭包，派生计算 |
 
-```text
-s3://nix-cache/
-├── nix-cache-info
-├── <store-path-digest>.narinfo
-└── nar/
-    └── <archive-digest>.nar.zst
+### 4.2 FS Tree（数据组织）
+
+采用支持版本演进与分叉的树形结构，以 Snow Object 为组织单位。
+
+| 实体        | 数据结构                             | 说明         |
+| --------- | ----------------- | ---------- |
+| FS Tree   | ID、Name、Parent ID、Timestamp、Root | 目录树快照      |
+| Directory | Name → Node                      | 递归目录结构     |
+| Node      | Directory ∪ Snow Path            | 子目录或数据实体引用 |
+
+### 4.3 实体关系
+
+```mermaid
+flowchart TB
+    subgraph Store["Snow Store · Merkle DAG"]
+        direction LR
+        OA["Snow Object A"]
+        OB["Snow Object B"]
+        OC["Snow Object C"]
+        OA -- 引用 --> OB
+        OA -- 引用 --> OC
+        OB -- 引用 --> OC
+    end
+
+    subgraph Trees["FS Tree · 树形索引"]
+        direction LR
+        TA["FS Tree A"]
+        TB["FS Tree B"]
+        TC["FS Tree C"]
+        TA -- 派生 --> TB
+        TA -- 派生 --> TC
+    end
+
+    TA -. Root -.-> OA
+    TB -. Root -.-> OB
+    TC -. Root -.-> OC
 ```
 
-`.narinfo` 保存对象标识、NAR 位置、哈希、大小及 References 等信息。通过递归读取直接引用，即可确定需要传输的 Closure。
+## 5. 核心约束
 
-### 3.5 Derivation、Profile、Generation 与 GC Root
+- **Snow Object 不可变**，内容及子实体引用共同参与 Digest 计算。
+- **References 引用无环**，允许多个父实体共享同一个子实体。
+- **FS Tree 不可变**，通过新快照实现变更及分叉。
+- **存储与组织解耦**，不同 FS Tree 共享 Snow Object。
+- **Referrers 和 Closure 不作为独立事实数据存储**，可按需计算或缓存。
 
-| 实体 | 含义 |
-| --- | --- |
-| Derivation | 声明输入、构建程序、参数、环境、平台和输出的不可变构建描述；自身也可作为 Store Object。 |
-| Realisation / Build Trace | 将 Derivation 的指定输出映射到实际生成的 Store Path。 |
-| Profile | 位于 Store 外部的可变版本入口。 |
-| Generation | 某个历史版本到不可变对象的固定引用。 |
-| GC Root | 标记需保留的对象入口。 |
+S3 负责底层持久化，WebDAV 负责数据访问，rclone mount 提供按需 FUSE 挂载，RAG 负责语义索引及召回，均不引入额外的核心数据模型。
 
-Derivation Closure 表达构建描述及源对象等依赖；Output Closure 表达构建结果的实际引用。两者并不相同。
-
-Profile 可以通过切换当前 Generation 实现版本切换，无需修改底层对象。GC 从 Root 出发计算所有存活对象，未被任何 Root 保留的对象原则上可回收；Nix 实际还考虑临时根和构建保留策略等因素。
-
-### 3.6 对 Lake 的启示
-
-Nix 提供了扁平对象池、对象内部文件树、跨对象引用、闭包、可变入口和远端对象存储的完整参考。
-
-Lake **不承诺兼容 Nix Store 或 NAR 格式**，也不默认实现 Derivation 构建系统。下一轮数据模型设计需要决定如何适配个人数据的元数据保真、多分类视图和对象内部去重。
-
-## 4. Lake 目标数据结构（待修订）
-
-本节定义序列化/反序列化层所处理的持久化数据结构，即序列化的目标和反序列化的来源。反序列化的目标接口及返回数据结构见第 5 节。多视图、版本维护及导入导出属于该层的操作功能，而非数据输入输出层的功能。
-
-目前先确定职责和基本约束，不冻结对象格式、哈希算法的完整输入、序列化规范或 API。
-
-| 概念 | 初步定位 |
-| --- | --- |
-| Blob | 原始二进制内容；先前方案采用 SHA-256 内容寻址。 |
-| Store Object | 独立逻辑对象，可能是单个文件或具有完整内部结构的目录。对象与 Blob 的粒度关系待定。 |
-| Reference | 对其他不可变对象的显式引用；区分于原始文件中的普通符号链接。 |
-| Closure | 从一个或多个对象出发可达的对象集合，用于完整性、传输及未来回收。 |
-| Index / View | 一套人类可浏览的逻辑目录结构，可引用同一份原始对象。 |
-| Revision / Generation | 某个索引版本的不可变入口或记录。 |
-| Ref / Profile | 选择当前索引版本的可变入口。 |
-
-初始视图包括：
-
-- `original`：迁移时建立的原始目录视图，保留来源和必要文件属性，作为可追溯基线。
-- `functional`：按数据用途组织的功能分类视图。
-- 其他视图：按时间、实体、项目或用户自定义方式组织数据。
-
-同一对象可以被多个视图引用。软件、游戏、项目等完整目录在功能分类时可以作为整体引用，而不必对其内部的每个文件分别分类。
-
-前一轮讨论提出过 Merkle Tree + Copy-on-Write 模型；本轮改为优先研究 Nix Store 的对象及 Closure 模型。是否将目录树拆分为独立内容寻址节点、采用整对象归档，或采用两者的组合，仍待决定。
+暂不引入分支管理、版本合并、独立 Blob 模型、知识图谱及独立语义索引结构。
 
