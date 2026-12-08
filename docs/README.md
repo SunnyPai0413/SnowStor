@@ -20,38 +20,40 @@ Snow 是一个基于对象存储的个人数据湖管理项目。它将原始数
 
 ```mermaid
 flowchart TB
-    User["用户"]
+    C1["第三方 WebDAV 客户端"]
+    C2["Snow CLI"]
+    C3["rclone mount / FUSE"]
 
     subgraph Input["数据输入输出层"]
-        clients["第三方 WebDAV 客户端 / Snow CLI / rclone mount"]
         webdav["WebDAV · RFC 4918</br>标准 Properties + Snow 扩展 Properties"]
     end
 
-    subgraph Snow["序列化层"]
-        generation["多种分类视图/目录树版本控制"]
-        fstree["目录树</br>tree1 tree2 ..."]
-        importExport["导入 / 导出 目录树"]
-        generation --> fstree
-        generation <--> importExport
+    subgraph Ser["序列化 / 反序列化层"]
+        ser["FS Tree 序列化与还原"]
     end
 
-    subgraph Storage["标准存储接口（SeaweedFS）"]
-        S3["S3：原始内容、扩展元数据与权威索引"]
-        Tables["S3 Tables：预留"]
+    subgraph Store["Snow Store · Merkle DAG"]
+        obj["Snow Object Manifest</br>完整内容及扩展元数据"]
     end
 
-    User <--> clients
-    clients <--> webdav
-    webdav <--> generation
-    fstree --> S3
+    subgraph Storage["SeaweedFS / S3"]
+        s3["S3：原始内容与权威索引"]
+    end
+
+    C1 <--> webdav
+    C2 <--> webdav
+    C3 <--> webdav
+    webdav <--> ser
+    ser <--> obj
+    obj --> s3
 ```
 
 
-| 层级        | 职责                                                                                                                                           |
-| --------- | -------------------------------------------------------------------------------------------------------------------------------------------- |
-| 数据输入输出层   | 通过 WebDAV（RFC 4918）与用户或外部程序交互，接入第三方 WebDAV 客户端、Snow CLI 与 rclone mount。不定义或维护 Store 数据模型，也不感知目录树与版本细节；与序列化层之间仅通过 WebDAV 协议交互，文件内容走标准文件操作，扩展元数据走自定义 Properties。                                                                            |
-| 序列化层 | 负责目录树（fstree）的序列化与反序列化，核心产物即目录树。Generation 负责多套分类视图各自的目录树版本控制（tree1、tree2…）及版本入口，再由此生成具体目录树；导入/导出是本层的操作功能，与 Generation 双向交互，按目录树粒度迁入或迁出数据。序列化结果写入存储层 S3，其中的目录树是权威索引；反序列化时从 S3 读回目录树，还原为可访问的文件及目录视图，经由 WebDAV 协议返回给数据输入输出层。目录树节点的数据结构为 Store、Object、References、Closure 等。 |
-| 存储层       | 提供对象存储、持久化、磁盘分层及后续站点复制。                                                                                                                      |
+| 层级      | 职责                                                                                                                                                                                                                                                                       |
+| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| 数据输入输出层 | 通过 WebDAV（RFC 4918）与用户或外部程序交互，接入第三方 WebDAV 客户端、Snow CLI 与 rclone mount。不定义或维护 Store 数据模型，也不感知目录树与版本细节；与序列化层之间仅通过 WebDAV 协议交互，文件内容走标准文件操作，扩展元数据走自定义 Properties。                                                                                                           |
+| 序列化层    | 负责目录树（fstree）的序列化与反序列化，核心产物即目录树。Generation 负责多套分类视图各自的目录树版本控制（tree1、tree2…）及版本入口，再由此生成具体目录树；导入/导出是本层的操作功能，与 Generation 双向交互，按目录树粒度迁入或迁出数据。序列化结果写入存储层 S3，其中的目录树是权威索引；反序列化时从 S3 读回目录树，还原为可访问的文件及目录视图，经由 WebDAV 协议返回给数据输入输出层。目录树节点的数据结构为 Store、Object、References、Closure 等。 |
+| 存储层     | 提供对象存储、持久化、磁盘分层及后续站点复制。                                                                                                                                                                                                                                                  |
 
 上述模型尚未冻结，具体数据结构、哈希输入、序列化规范及 API 仍在讨论中（见第 4、5 节）。Store、Object、References、Closure 等只是目录树节点的数据结构，不是与序列化、版本、导入导出并列的服务。
 
@@ -83,39 +85,7 @@ flowchart TB
 
 扩展元数据通过 `PROPFIND` 和 `PROPPATCH` 读取及写入，最终持久化于 Snow Object Manifest，并参与对象 Digest 计算。
 
-### 3.3 架构
-
-```mermaid
-flowchart TB
-    C1["第三方 WebDAV 客户端"]
-    C2["Snow CLI"]
-    C3["rclone mount / FUSE"]
-
-    subgraph Input["数据输入输出层"]
-        webdav["WebDAV · RFC 4918</br>标准 Properties + Snow 扩展 Properties"]
-    end
-
-    subgraph Ser["序列化 / 反序列化层"]
-        ser["FS Tree 序列化与还原"]
-    end
-
-    subgraph Store["Snow Store · Merkle DAG"]
-        obj["Snow Object Manifest</br>完整内容及扩展元数据"]
-    end
-
-    subgraph Storage["SeaweedFS / S3"]
-        s3["S3：原始内容与权威索引"]
-    end
-
-    C1 <--> webdav
-    C2 <--> webdav
-    C3 <--> webdav
-    webdav <--> ser
-    ser <--> obj
-    obj --> s3
-```
-
-### 3.4 实现范围
+### 3.3 实现范围
 
 - 自行实现 Snow CLI，负责完整语义实体及扩展元数据的导入、导出与恢复。
 - 复用 WebDAV 协议库，实现 Snow 数据模型及自定义 Properties 的适配。
@@ -123,7 +93,7 @@ flowchart TB
 - 不引入独立归档传输协议。
 - 第三方客户端保证标准 WebDAV 兼容性，不保证扩展元数据的无损往返。
 
-### 3.5 尚待确定
+### 3.4 尚待确定
 
 扩展属性的具体命名空间、编码格式、符号链接与硬链接映射，以及多文件语义实体的原子提交机制。
 
@@ -193,5 +163,5 @@ flowchart TB
 
 S3 负责底层持久化，WebDAV 负责数据访问，rclone mount 提供按需 FUSE 挂载，RAG 负责语义索引及召回，均不引入额外的核心数据模型。
 
-暂不引入分支管理、版本合并、独立 Blob 模型、知识图谱及独立语义索引结构。
 
+TODO: 放弃s3对象级别原子化，使用flake来pin单个object的固定版本，没有pin的object进GC流程 // 用户自己看的，AI大人请忽略这行
