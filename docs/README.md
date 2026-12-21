@@ -1,167 +1,165 @@
 # SnowStor（暂定名）
 
-> 状态：设计草稿（Draft）。尚未实现。数据模型以 Nix Store 为参考，等待进一步讨论与修订。
+> 状态：设计草稿 v0.2（核心架构、落盘模型与存储介质边界已定，尚未实现）。数据模型参考 Nix Store。
 
-Snow 是一个基于对象存储的个人数据湖管理项目。它将原始数据与逻辑文件系统分离，使同一份数据能够通过多套目录树组织、浏览和访问，而无需反复移动或复制原始内容。
+基于对象存储的个人**冷数据归档**与数据湖管理系统：**原始数据与逻辑视图分离**，同一份内容可挂入多套目录树浏览，无需移动或复制原始数据。优先考虑生态兼容、AI 辅助开发效率与可维护性（不以极致性能为首要目标）；首个落地场景为 AZ1 / AZ2 NAS 全量数据迁移与后续索引维护。
 
-项目优先考虑生态兼容性、AI 辅助开发效率和可维护性，不以极致性能为首要目标。首个应用场景是现有 AZ1、AZ2 NAS 的全量数据迁移与后续索引维护。
+---
 
-## 1. 设计目标
+## 1. 核心原则
 
-- 原始数据扁平化存储，不以物理路径表达分类。
-- 借鉴 Nix Store 的不可变对象、引用关系、Closure 和可变入口模型，支持内容寻址与数据去重。
-- 支持文件、目录及具有完整内部结构的软件、游戏、工程项目等逻辑对象。
-- 支持多套独立的树状索引；同一对象可出现在不同分类视图中。
-- 完整保留迁移前的原始目录结构，并支持导出、恢复与增量维护。
-- 统一采用 WebDAV（RFC 4918）作为数据访问协议，通过标准文件操作及自定义 Properties 承载文件内容与扩展元数据。
-- 通过标准 S3 接口访问存储，优先复用现有生态，不自行实现分布式存储引擎。
+- **冷归档定位与介质隔离**：不做动态冷热分层搬运。所有元数据、数据库、索引与向量库固定落盘 **NVMe Mirror**，彻底不碰机械盘；冷数据本体直落单盘直通的 **SATA HDD**（不做底层 RAID，由 SeaweedFS 层或跨站复制承担冗余）。
+- **存看分离**：数据扁平化存于标准 S3，物理路径不表达分类；多套目录树视图共享底层对象，并完整保留迁移前的原始目录结构（支持导出、恢复与增量维护）。
+- **Nix Store 模型**：以不可拆分、不可变的逻辑实体（单文件、目录、软件、游戏、工程等）为存储单位，支持引用关系、Closure、内容寻址与 **Snow Flake** 固定版本入口。
+- **复用生态**：存储走标准 S3（不自研分布式存储与 FUSE）；**同机部署假设**下通过本机 loopback HTTP 访问 SeaweedFS，便于流式扫包且不耦合底层 volume 文件。
+- **系统迁就人**：入库关键路径不强制人工写备注或预先传清单，支持先无脑上传再异步分类。
+- **先底座后索引**：核心存储与派生语义彻底解耦，语义索引、自动分类和异步标注作为可插拔旁路演进。
+
+---
 
 ## 2. 总体架构
 
 ```mermaid
 flowchart TB
-    C1["第三方 WebDAV 客户端"]
-    C2["Snow CLI"]
-    C3["rclone mount / FUSE"]
+    CLI["Snow CLI（当前主力）"]
+    RO["WebDAV / rclone mount（后续可选·只读）"]
 
-    subgraph Input["数据输入输出层"]
-        webdav["WebDAV · RFC 4918</br>标准 Properties + Snow 扩展 Properties"]
+    subgraph IO["数据输入输出层"]
+        API["专用 HTTP/RPC API · tree_id / generation"]
     end
 
-    subgraph Ser["序列化 / 反序列化层"]
-        ser["FS Tree 序列化与还原"]
+    subgraph Core["序列化与模型层"]
+        SER["FS Tree 序列化 / Snow Flake 管理 / 导入导出"]
+        OBJ["Snow Store · Merkle DAG（Manifest + Blob）"]
     end
 
-    subgraph Store["Snow Store · Merkle DAG"]
-        obj["Snow Object Manifest</br>完整内容及扩展元数据"]
+    subgraph NVMe["NVMe Mirror（所有元数据、数据库与索引，不碰 HDD）"]
+        DB["SnowStor 旁路 SQLite"]
+        PG["SeaweedFS Filer PostgreSQL"]
+        S3M["SeaweedFS S3 (meta/ 与 .idx)：Manifest / FS Tree / Snow Flake"]
+        VEC["SeaweedFS S3 Vector Buckets (weed-vector)"]
     end
 
-    subgraph Storage["SeaweedFS / S3"]
-        s3["S3：原始内容与权威索引"]
+    subgraph HDD["SATA HDD 池（单盘直通 SeaweedFS，无 RAID）"]
+        S3B["SeaweedFS S3 (blobs/ 与 .uploads)：冷数据裸文件本体"]
     end
 
-    C1 <--> webdav
-    C2 <--> webdav
-    C3 <--> webdav
-    webdav <--> ser
-    ser <--> obj
-    obj --> s3
+    CLI <--> API
+    RO -. 只读 .-> API
+    API <-->|内部接口| SER
+    SER <--> OBJ
+    SER <-->|loopback S3 API| S3M
+    OBJ <-->|loopback S3 API| S3M
+    OBJ <-->|loopback S3 API| S3B
+    DB -. 仅按 Snow Path 外挂 .-> OBJ
+    DB <-->|S3 Vectors API| VEC
+    PG -. Filer 元数据 .-> S3M
+    PG -. Filer 元数据 .-> S3B
 ```
 
+| 层级 | 核心职责与落盘边界 |
+| --- | --- |
+| **输入输出层** | **专用 HTTP/RPC API**（当前主力）服务于 **Snow CLI**，支持完整扩展元数据与分阶段提交（上传 Blob → 提交 Manifest → 更新 `FS Tree` / `Snow Flake`），请求显式携带 `tree_id` / `generation`，经内部接口调用序列化层。<br>*后置只读适配*：第三方 WebDAV（RFC 4918，`GET`/`PROPFIND`，独立 XML Namespace，不保证扩展元数据无损往返）与 `rclone mount` 仅作为后续可选只读浏览出口。 |
+| **序列化层** | 负责多套 `FS Tree`（`tree1`, `tree2`…）的序列化/还原、版本演进与导入导出，并维护全局 `Snow Flake`；权威快照与 `Snow Flake` 经 S3 落盘于 NVMe Mirror 卷。 |
+| **存储层（SeaweedFS）** | 统一提供标准 S3 对象存储与 S3 Vector Buckets，**不做动态分层**，按路径前缀静态固定介质：<br>· **NVMe Mirror**：Filer PostgreSQL、Volume `.idx`、`/buckets/<bucket>/meta/`（Manifest / `FS Tree` / `Snow Flake`）、`weed-vector` 向量索引。<br>· **SATA HDD（单盘直通，无 RAID）**：`/buckets/<bucket>/blobs/`（归档文件纯字节流）及 `.uploads`（分片上传暂存，防大文件灌满 NVMe）。 |
+| **旁路语义与检索层** | 独立外挂（**不写回核心对象、不参与 Digest、不参与 GC**）：结构化线索、原始描述与异步状态直写 **NVMe Mirror 上的本地 SQLite**；语义向量召回走 **NVMe 上的 SeaweedFS S3 Vector Buckets**。 |
 
-| 层级      | 职责                                                                                                                                                                                                                                                                       |
-| ------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
-| 数据输入输出层 | 通过 WebDAV（RFC 4918）与用户或外部程序交互，接入第三方 WebDAV 客户端、Snow CLI 与 rclone mount。不定义或维护 Store 数据模型，也不感知目录树与版本细节；与序列化层之间仅通过 WebDAV 协议交互，文件内容走标准文件操作，扩展元数据走自定义 Properties。                                                                                                           |
-| 序列化层    | 负责目录树（fstree）的序列化与反序列化，核心产物即目录树。Generation 负责多套分类视图各自的目录树版本控制（tree1、tree2…）及版本入口，再由此生成具体目录树；导入/导出是本层的操作功能，与 Generation 双向交互，按目录树粒度迁入或迁出数据。序列化结果写入存储层 S3，其中的目录树是权威索引；反序列化时从 S3 读回目录树，还原为可访问的文件及目录视图，经由 WebDAV 协议返回给数据输入输出层。目录树节点的数据结构为 Store、Object、References、Closure 等。 |
-| 存储层     | 提供对象存储、持久化、磁盘分层及后续站点复制。                                                                                                                                                                                                                                                  |
+> 注：`Store`、`Object`、`References`、`Closure` 均属数据模型概念，而非独立服务。
 
-上述模型尚未冻结，具体数据结构、哈希输入、序列化规范及 API 仍在讨论中（见第 4、5 节）。Store、Object、References、Closure 等只是目录树节点的数据结构，不是与序列化、版本、导入导出并列的服务。
+---
 
-## 3. 数据输入输出层
-
-统一采用 **WebDAV（RFC 4918）** 作为数据访问协议，通过标准文件操作及自定义属性承载文件内容和扩展元数据。**WebDAV 是唯一的数据访问协议，Snow CLI 是完整归档语义的实现载体，Snow Store 是数据及元数据的最终持久化模型。**
-
-### 3.1 客户端支持
-
-| 客户端            | 用途              | 元数据支持         |
-| -------------- | --------- | ------------- |
-| 第三方 WebDAV 客户端 | 日常浏览、上传、下载、目录管理 | 不保证扩展元数据可恢复   |
-| Snow CLI       | 完整语义实体导入、导出及恢复  | 完整支持已定义的扩展元数据 |
-| rclone mount   | 按需提供 FUSE 挂载    | 不保证扩展元数据可恢复   |
-
-### 3.2 元数据映射
-
-使用 RFC 4918 自定义 Properties，通过独立 XML Namespace 定义 Snow 扩展属性。
-
-| 元数据        | 承载方式                   |
-| ---------- | ----------------- |
-| 文件内容       | GET / PUT              |
-| 标准文件属性     | WebDAV Live Properties |
-| UID / GID  | 自定义 Properties         |
-| Unix Mode  | 自定义 Properties         |
-| Timestamps | 自定义 Properties         |
-| xattr      | 自定义 Properties，二进制值编码  |
-| ACL        | 自定义 Properties         |
-
-扩展元数据通过 `PROPFIND` 和 `PROPPATCH` 读取及写入，最终持久化于 Snow Object Manifest，并参与对象 Digest 计算。
-
-### 3.3 实现范围
-
-- 自行实现 Snow CLI，负责完整语义实体及扩展元数据的导入、导出与恢复。
-- 复用 WebDAV 协议库，实现 Snow 数据模型及自定义 Properties 的适配。
-- 不自行实现 FUSE。
-- 不引入独立归档传输协议。
-- 第三方客户端保证标准 WebDAV 兼容性，不保证扩展元数据的无损往返。
-
-### 3.4 尚待确定
-
-扩展属性的具体命名空间、编码格式、符号链接与硬链接映射，以及多文件语义实体的原子提交机制。
-
-## 4. 数据结构
-
-### 4.1 Snow Store（数据存储）
-
-采用 Merkle DAG 模型，以不可变的语义实体为存储单位。
-
-| 实体          | 数据结构                         | 说明          |
-| --------- | ----------------- | --------- |
-| Snow Store  | Snow Path → Snow Object      | 数据对象集合      |
-| Snow Path   | Digest、Name                  | 对象唯一标识      |
-| Snow Object | Contents、References、Metadata | 不可变语义实体     |
-| Contents    | Relative Path → File         | 实体自身包含的文件   |
-| File        | Content、Metadata             | 文件内容及属性     |
-| References  | Relative Path → Snow Path    | 子实体引用及展开位置  |
-| Metadata    | Key → Value                  | 实体元数据       |
-| Referrers   | Set of Snow Path             | 反向引用，派生计算   |
-| Closure     | Set of Snow Path             | 传递引用闭包，派生计算 |
-
-### 4.2 FS Tree（数据组织）
-
-采用支持版本演进与分叉的树形结构，以 Snow Object 为组织单位。
-
-| 实体        | 数据结构                             | 说明         |
-| --------- | ----------------- | ---------- |
-| FS Tree   | ID、Name、Parent ID、Timestamp、Root | 目录树快照      |
-| Directory | Name → Node                      | 递归目录结构     |
-| Node      | Directory ∪ Snow Path            | 子目录或数据实体引用 |
-
-### 4.3 实体关系
+## 3. 数据模型
 
 ```mermaid
-flowchart TB
-    subgraph Store["Snow Store · Merkle DAG"]
-        direction LR
-        OA["Snow Object A"]
-        OB["Snow Object B"]
-        OC["Snow Object C"]
-        OA -- 引用 --> OB
-        OA -- 引用 --> OC
-        OB -- 引用 --> OC
+flowchart LR
+    FLAKE["Snow Flake<br/>(唯一可变根入口 · meta/)"]
+
+    subgraph Trees["FS Tree · 不可变扁平路径表 (meta/)"]
+        TA["Tree: main"]
+        TB["Tree: by-year"]
     end
 
-    subgraph Trees["FS Tree · 树形索引"]
-        direction LR
-        TA["FS Tree A"]
-        TB["FS Tree B"]
-        TC["FS Tree C"]
-        TA -- 派生 --> TB
-        TA -- 派生 --> TC
+    subgraph Store["Snow Store · 无环 DAG (meta/)"]
+        OA["Manifest A"]
+        OB["Manifest B"]
+        OC["Manifest C<br/>(未分类直 pin)"]
+        OA -->|References| OB
     end
 
-    TA -. Root -.-> OA
-    TB -. Root -.-> OB
-    TC -. Root -.-> OC
+    BLOBS["S3 Blobs (blobs/ · SATA HDD)<br/>裸文件纯字节流"]
+
+    FLAKE -->|pin 快照| TA
+    FLAKE -->|pin 快照| TB
+    FLAKE -->|直 pin 对象| OC
+    TA -. Snow Path .-> OA
+    TB -. Snow Path .-> OB
+    OA --> BLOBS
+    OB --> BLOBS
+    OC --> BLOBS
 ```
 
-## 5. 核心约束
+### 3.1 核心实体（已定型）
 
-- **Snow Object 不可变**，内容及子实体引用共同参与 Digest 计算。
-- **References 引用无环**，允许多个父实体共享同一个子实体。
-- **FS Tree 不可变**，通过新快照实现变更及分叉。
-- **存储与组织解耦**，不同 FS Tree 共享 Snow Object。
-- **Referrers 和 Closure 不作为独立事实数据存储**，可按需计算或缓存。
+| 实体 | 物理落盘与结构 | 关键规则 |
+| --- | --- | --- |
+| **Blob** | 单个文件的纯字节流，存于 S3 `blobs/`（SATA HDD） | 键名仅由纯字节哈希决定（带算法前缀），实现跨元数据底层去重与单文件流式读取。 |
+| **Snow Path** | `算法前缀 Digest` + `Name` | 键名带算法前缀（如 `sha256-<hex>` 或 `sha256/<hex>`，避开 `:` 兼容 URL/Shell/路径，便于将来换 BLAKE3 或应对密码学碰撞）；不拼字节长度（大小记于 Manifest）。 |
+| **Snow Object (Manifest)** | 规范化序列化的不可变清单，存于 S3 `meta/`（NVMe Mirror） | 不可拆分、不可变；包含 `Contents`（相对路径 → Blob 哈希 + 文件元数据）、`References`（相对路径 → 子 `Snow Path`，无环可共享）、`Metadata`（UID/GID、Unix Mode、Timestamps、xattr、ACL、符号/硬链接）。三者共同算 Digest；内部增改文件时派生新对象，若有父 `References` 则逐级派生祖先至对应 `FS Tree` 并更新 `Snow Flake`。 |
+| **FS Tree** | 排序后的扁平路径表（JSONL，可选 `zstd` 压缩），存于 S3 `meta/`（NVMe Mirror） | 不可变目录树快照：首行记录 `ID, Name, Parent ID, Timestamp`，其余每行一条按路径字典序排列的 `[虚拟路径, Snow Path]`。无嵌套目录节点，天然确定性哈希且易于 `diff`；高频跨树反查时可按需载入本地 SQLite 查询缓存。 |
+| **Snow Flake** | 极小的全局可变锁文件（参考 Nix Flake，如 `meta/snow.flake`） | **放弃 S3 多对象级原子事务**：新 Blob / Manifest / `FS Tree` 传完后，仅原子替换 `Snow Flake` 即生效。可同时 pin 多套活跃 `FS Tree` 快照（含需保留的历史版）以及刚上传、尚未归入任何目录树的单个 `Snow Object`。 |
+| **Referrers / Closure** | `Set of Snow Path` | 反向引用 / 传递闭包；按需派生计算或缓存，不作独立事实存储。 |
 
-S3 负责底层持久化，WebDAV 负责数据访问，rclone mount 提供按需 FUSE 挂载，RAG 负责语义索引及召回，均不引入额外的核心数据模型。
+### 3.2 去重边界
 
+- **Blob 层去重**：依赖 S3 写入键名规则（常规 S3/SeaweedFS 不会自动合并不同键名但内容相同的对象），相同纯字节文件自然去重。
+- **`Snow Object` 层不去重**：元数据或打包方式不同即生成独立 Manifest。
+- **跨时间快照不去重**：不同时间点的打包快照（如数据库 `.tar`/`.zip`）视为不同对象，不做跨时间去重。
 
-TODO: 放弃s3对象级别原子化，使用flake来pin单个object的固定版本，没有pin的object进GC流程 // 用户自己看的，AI大人请忽略这行
+### 3.3 旁路语义与检索存储（全在 NVMe Mirror）
+
+全部通过 `Snow Path` 外挂，**不写入 `Snow Object.Metadata`、不参与 Digest**，避免改 Prompt 或换模型触发 `Snow Path` 变更与级联更新：
+
+- **SnowStor 本地 SQLite（NVMe Mirror）**：
+  - *入库被动线索（v0.1 无感采集）*：来源主机、打包/上传前的原始绝对路径、文件 `mtime` 范围、上传时间、总大小（防异机/异时导入影响对象哈希）。
+  - *派生文本与状态（Phase 2+）*：LLM 生成的描述、标签、置信度、已提取原始文本清单/小样本缓存、人工确认状态（待处理 / 低置信度 / 已忽略 `ignored`）。
+- **SeaweedFS S3 Vector Buckets（NVMe Mirror，Phase 2+）**：
+  - 存放文本描述对应的向量嵌入及基础过滤元数据（绑定 `Snow Path`），直接提供高速向量召回，减少查询期 LLM token 消耗；换 Embedding 模型时基于 SQLite 中的原始描述重刷向量桶即可。
+
+---
+
+## 4. 安全、防断电、校验与检索策略
+
+- **GC 安全（Mark-and-Sweep）**
+  - Blob、Manifest、`FS Tree` 与 `Snow Flake` 全量存 S3，保证桶自描述、灾备可重建。
+  - GC **仅**以全局 `Snow Flake` 为唯一根入口，对所有被 pin 的 `FS Tree` 快照及直 pin `Snow Object` 取引用**并集**，沿 `References` 与 Blob 引用闭包做标记清除；不依赖旁路 SQLite 或向量库。
+  - 引入**上传宽限期（Grace Period）**，防止刚上传、尚未写入 `Snow Flake` 的对象（含中断上传的半成品）被并发 GC 误删。
+- **防断电坏库与单盘冗余**
+  - **SeaweedFS 层**：归档桶路径开启 `-fsync=true`（冷归档写频极低，刷盘开销可忽略）；Filer PostgreSQL（NVMe Mirror）开启 `synchronous_commit=on` 并定时执行 `filer.meta.backup`。
+  - **状态与指针兜底**：本地 SQLite（NVMe Mirror）启用 WAL + `synchronous=FULL` 并定时备份；每次更新 `Snow Flake` 时顺手保留最近 N 版带版本号的不可变历史副本，防最新指针异常。
+  - **SATA 无 RAID 冗余边界**：单盘直通不做底层 RAID，盘损容错完全交由 SeaweedFS 层（盘间 Replication / EC 编码或跨站点复制，具体方案见第 6 节）。
+- **完整性与防误覆写**（防上传中断、bug、传输损坏与 bit rot，而非防随机碰撞）
+  - 写入尽量开 S3 校验和头；若当前 SeaweedFS 版本支持，不可变对象启用条件写入（`If-None-Match: *`）防误覆写，`Snow Flake` 通过单写者或 ETag 条件替换（`If-Match`）防并发覆盖。
+  - 读出导出或后台巡检时核对 `实际字节哈希 == 键名哈希段`（排除算法前缀及 `Name` 后缀；Manifest 与 `FS Tree` 的 Digest 均定义为规范化序列化后的落盘字节哈希）。
+  - **不做** SHA-256 随机碰撞过度防御（不拉回做逐字节 diff、不算双哈希）。
+- **语义检索默认路线（Phase 2+）**
+  - 低成本文本 LLM 生成客观描述 → 文本 Embedding 写入 **SeaweedFS S3 Vector Buckets（NVMe）** 做低延迟、低 token 向量召回（可结合元数据过滤）；精确文件名/关键词查找辅以本地 SQLite 结构化查询或 FTS5 兜底，多模态模型降为纯无信息图片孤岛的可选兜底。
+
+---
+
+## 5. 阶段边界
+
+| 阶段 | 范围 |
+| --- | --- |
+| **v0.1 必做（底座）** | S3 接入（算法前缀键名、校验和、条件防覆写、读出哈希校验，区分 `meta/` 与 `blobs/` 前缀）；Blob + Manifest 分层存储、扁平 JSONL `FS Tree`、`Snow Flake` 全局根入口及历史版本保留；最小专用 HTTP/RPC API；`Snow CLI` 基础导入/导出/Flake pin 与快照推进；安全 Mark-and-Sweep GC（`Snow Flake` 根并集 + 宽限期 + 引用闭包）。 |
+| **v0.1 仅预留口子** | CLI 无感采集被动线索写入 NVMe Mirror 上的本地 SQLite；持久化已提交 `Snow Path`，后续待办队列直接取 `当前存活 Snow Path − 已处理集合`（排除已 GC 对象防 404，不引入 MQ）；预留旁路状态概念与 S3 Vector Buckets 接入位。 |
+| **Phase 2+（明确后置）** | 零人工只读探查 Agent + `libarchive`/`bsdtar` 本机 loopback 流式扫包（不按格式写适配器、不直读盘）；文本 Embedding + SeaweedFS S3 Vector Buckets 语义召回；廉价文本化旁路（轻量 OCR、GeoNames 离线 GPS、Whisper 抽样转写）与纯图孤岛 Contact Sheet 拼图 VLM 兜底；新归档包优化（`.tar.zst` 头置/旁路清单、ZIP64、SquashFS；存量 `.tar.gz`/`.tar.zst` 不变）；异步 Human-in-the-Loop（如 Matrix 机器人低频发选择题，支持 `skip`/`ignored`）；可选只读 WebDAV / `rclone mount`。 |
+
+---
+
+## 6. 尚待确定（v0.1 编码与部署细则）
+
+1. **专用 API 与并发控制**：具体路由、载荷格式，以及 `Snow Flake` 更新的并发保护方式（单写者锁 vs. S3 `If-Match` ETag 乐观锁）。
+2. **序列化与编码规范**：Manifest / 扁平 JSONL `FS Tree` / `Snow Flake` 的确定性序列化细则、算法前缀分隔符（`sha256-` vs. `sha256/`），以及扩展元数据（含符号/硬链接）与空目录表达约定。
+3. **SeaweedFS 特性与 SATA 无 RAID 冗余策略**：确认当前部署版本对 S3 校验和头、条件写入（`If-None-Match` / `If-Match`）及 `weed-vector` 的支持情况；敲定 SATA 单盘直通下的 SeaweedFS 冗余策略（盘间 Replication / EC 编码 / 跨站点复制）与 `fs.configure` 前缀路由规则（含 `.uploads` 落盘位置）。
+4. **生命周期与备份策略**：GC 宽限期时长、后台哈希巡检频率、`Snow Flake` 与历史 `FS Tree` 快照的保留版数，以及 Filer PostgreSQL 与本地 SQLite 的定时备份目标。
+5. **旁路 SQLite 表结构**：入库被动线索表与后续语义/状态表的具体 Schema。
