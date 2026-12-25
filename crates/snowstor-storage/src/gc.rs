@@ -86,8 +86,8 @@ pub async fn run_gc(store: &SnowStore, options: impl Into<GcOptions>) -> Storage
         }
         None => {
             if !options.allow_empty_root && store.archive_prefixes_have_objects().await? {
-                return Err(StorageError::InvalidState(
-                    "active meta/snow.flake is missing while archive data or history copies exist; refusing destructive GC"
+                return Err(StorageError::MissingActiveFlake(
+                    "active meta/snow.flake is missing while archive data or history exists"
                         .to_string(),
                 ));
             }

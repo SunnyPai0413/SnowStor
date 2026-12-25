@@ -8,12 +8,13 @@ pub mod db;
 pub mod error;
 pub mod model;
 
-pub use db::{SidecarDb, SqlitePragmaStatus};
+pub use db::{SidecarCancellationToken, SidecarDb, SqlitePragmaStatus};
 pub use error::{SidecarError, SidecarResult};
 pub use model::{
     CachedTreeLocation, CommittedObjectRecord, PassiveCueInput, PassiveCueRecord,
     SemanticStateRecord, SemanticStatus,
 };
+pub use rusqlite::InterruptHandle;
 
 #[cfg(test)]
 mod tests {
@@ -440,6 +441,103 @@ mod tests {
         let mut expected = vec![nonempty_key, empty_key];
         expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
         assert_eq!(listed, expected);
+    }
+
+    #[test]
+    fn prune_tree_cache_except_removes_stale_keys_and_counts() {
+        let db = SidecarDb::open_in_memory().unwrap();
+        let shared = snow_path('1', "shared.bin");
+        let tree_one = tree(&[("/a/shared.bin", &shared)]);
+        let (_, key_one) = tree_one.serialize_persisted().unwrap();
+        let tree_two = tree(&[("/b/shared.bin", &shared)]);
+        let (_, key_two) = tree_two.serialize_persisted().unwrap();
+        let tree_three = tree(&[]);
+        let (_, key_three) = tree_three.serialize_persisted().unwrap();
+        assert_ne!(key_one, key_two);
+        assert_ne!(key_two, key_three);
+
+        db.cache_fs_tree(&key_one, &tree_one).unwrap();
+        db.cache_fs_tree(&key_two, &tree_two).unwrap();
+        db.cache_fs_tree(&key_three, &tree_three).unwrap();
+
+        let keep: BTreeSet<TreeKey> = [key_two.clone()].into_iter().collect();
+        assert_eq!(db.prune_tree_cache_except(&keep).unwrap(), 2);
+        assert!(!db.has_cached_tree(&key_one).unwrap());
+        assert!(db.has_cached_tree(&key_two).unwrap());
+        assert!(!db.has_cached_tree(&key_three).unwrap());
+        assert_eq!(db.list_cached_tree_keys().unwrap(), vec![key_two.clone()]);
+        let remaining = db.lookup_trees_for_object(&shared).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].tree_key, key_two);
+
+        // An empty keep set prunes every cached tree key from both tables.
+        assert_eq!(db.prune_tree_cache_except(&BTreeSet::new()).unwrap(), 1);
+        assert!(db.list_cached_tree_keys().unwrap().is_empty());
+        assert!(db.lookup_trees_for_object(&shared).unwrap().is_empty());
+        assert_eq!(db.prune_tree_cache_except(&BTreeSet::new()).unwrap(), 0);
+    }
+
+    #[test]
+    fn remove_cached_trees_removes_only_existing_distinct_keys() {
+        let db = SidecarDb::open_in_memory().unwrap();
+        let shared = snow_path('1', "shared.bin");
+        let tree_one = tree(&[("/a/shared.bin", &shared)]);
+        let (_, key_one) = tree_one.serialize_persisted().unwrap();
+        let tree_two = tree(&[("/b/shared.bin", &shared)]);
+        let (_, key_two) = tree_two.serialize_persisted().unwrap();
+        let tree_missing = tree(&[("/c/shared.bin", &shared)]);
+        let (_, key_missing) = tree_missing.serialize_persisted().unwrap();
+        assert_ne!(key_one, key_two);
+        assert_ne!(key_one, key_missing);
+
+        db.cache_fs_tree(&key_one, &tree_one).unwrap();
+        db.cache_fs_tree(&key_two, &tree_two).unwrap();
+
+        assert_eq!(
+            db.remove_cached_trees(&[key_one.clone(), key_one.clone(), key_missing])
+                .unwrap(),
+            1
+        );
+        assert!(!db.has_cached_tree(&key_one).unwrap());
+        assert!(db.has_cached_tree(&key_two).unwrap());
+        let locations = db.lookup_trees_for_object(&shared).unwrap();
+        assert_eq!(locations.len(), 1);
+        assert_eq!(locations[0].tree_key, key_two);
+
+        assert_eq!(
+            db.remove_cached_trees(std::slice::from_ref(&key_two))
+                .unwrap(),
+            1
+        );
+        assert!(db.list_cached_tree_keys().unwrap().is_empty());
+        assert_eq!(db.remove_cached_trees(&[key_two]).unwrap(), 0);
+    }
+
+    #[test]
+    fn lookup_trees_for_object_in_filters_strictly_to_allowed_keys() {
+        let db = SidecarDb::open_in_memory().unwrap();
+        let shared = snow_path('1', "shared.bin");
+        let tree_one = tree(&[("/a/shared.bin", &shared)]);
+        let (_, key_one) = tree_one.serialize_persisted().unwrap();
+        let tree_two = tree(&[("/b/shared.bin", &shared)]);
+        let (_, key_two) = tree_two.serialize_persisted().unwrap();
+        db.cache_fs_tree(&key_one, &tree_one).unwrap();
+        db.cache_fs_tree(&key_two, &tree_two).unwrap();
+
+        assert!(db
+            .lookup_trees_for_object_in(&shared, &BTreeSet::new())
+            .unwrap()
+            .is_empty());
+
+        let only_one: BTreeSet<TreeKey> = [key_one.clone()].into_iter().collect();
+        let filtered = db.lookup_trees_for_object_in(&shared, &only_one).unwrap();
+        assert_eq!(filtered.len(), 1);
+        assert_eq!(filtered[0].tree_key, key_one);
+        assert_eq!(filtered[0].virtual_path, "/a/shared.bin");
+
+        let both: BTreeSet<TreeKey> = [key_one, key_two].into_iter().collect();
+        let all = db.lookup_trees_for_object_in(&shared, &both).unwrap();
+        assert_eq!(all.len(), 2);
     }
 
     #[test]

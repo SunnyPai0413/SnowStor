@@ -11,10 +11,10 @@ use snowstor_api::{
 };
 use snowstor_core::{
     sha256_bytes, BlobKey, ConditionalWriteMode, ContentEntry, FlakeConfig, FsTree, GcConfig,
-    NodeMetadata, SCHEMA_VERSION,
+    NodeMetadata, ACTIVE_FLAKE_KEY, SCHEMA_VERSION,
 };
 use snowstor_sidecar::SidecarDb;
-use snowstor_storage::{MemoryObjectStore, SnowStore};
+use snowstor_storage::{MemoryObjectStore, SnowStore, FLAKE_HISTORY_PREFIX};
 
 struct TestEnv {
     memory: MemoryObjectStore,
@@ -685,7 +685,12 @@ async fn full_restful_lifecycle() {
     assert_eq!(response.status(), StatusCode::OK);
     let flake_response: FlakeResponse = response.json().await.expect("flake JSON");
     assert_eq!(flake_response.flake.generation, 0);
-    assert!(flake_response.etag.is_none());
+    assert!(flake_response.flake.pinned_trees.is_empty());
+    assert!(flake_response.flake.pinned_objects.is_empty());
+    assert!(
+        flake_response.etag.is_some(),
+        "first archive admission initializes an explicit generation-0 meta/snow.flake"
+    );
 
     let response = client
         .post(format!("{base}/v1/flake/trees/main"))
@@ -999,9 +1004,13 @@ async fn full_restful_lifecycle() {
         .expect("GET sidecar tree lookup");
     assert_eq!(response.status(), StatusCode::OK);
     let locations: Vec<CachedTreeLocation> = response.json().await.expect("locations JSON");
-    assert!(locations.iter().any(
-        |location| location.tree_key == tree2_key && location.virtual_path == "/docs/child.bin"
-    ));
+    assert!(
+        locations.is_empty(),
+        "lookup must only return active pinned trees (tree1 has no /docs/child.bin), got {locations:?}"
+    );
+    assert!(locations
+        .iter()
+        .all(|location| location.tree_key != tree2_key));
 
     // DELETE /v1/flake/trees/{tree_id} with a JSON body.
     let response = client
@@ -1652,11 +1661,17 @@ async fn derive_object_cascades_and_rejects_stale_generation() {
 }
 
 async fn setup_store_with_two_pinned_trees() -> (Arc<SnowStore>, SnowPath, TreeKey, TreeKey) {
+    setup_store_with_two_pinned_trees_and_retention(FlakeConfig::default().history_retention).await
+}
+
+async fn setup_store_with_two_pinned_trees_and_retention(
+    history_retention: usize,
+) -> (Arc<SnowStore>, SnowPath, TreeKey, TreeKey) {
     let memory = MemoryObjectStore::new();
     let store = Arc::new(SnowStore::new(
         Arc::new(memory),
         GcConfig::default(),
-        FlakeConfig::default(),
+        FlakeConfig { history_retention },
         ConditionalWriteMode::Auto,
     ));
     let payload = b"on-demand tree cache lookup payload".to_vec();
@@ -1714,6 +1729,64 @@ async fn setup_store_with_two_pinned_trees() -> (Arc<SnowStore>, SnowPath, TreeK
         .pin_tree("archive", 1, tree_b_key.clone())
         .await
         .expect("pin archive");
+    (store, snow_path, tree_a_key, tree_b_key)
+}
+
+async fn setup_store_with_unpinned_trees() -> (Arc<SnowStore>, SnowPath, TreeKey, TreeKey) {
+    let memory = MemoryObjectStore::new();
+    let store = Arc::new(SnowStore::new(
+        Arc::new(memory),
+        GcConfig::default(),
+        FlakeConfig::default(),
+        ConditionalWriteMode::Auto,
+    ));
+    let payload = b"deterministic tree cache interleaving payload".to_vec();
+    let blob_key = BlobKey::from_bytes(&payload);
+    store
+        .put_blob_with_key(&blob_key, Bytes::from(payload.clone()))
+        .await
+        .expect("put blob");
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "interleave.bin".to_string(),
+        contents: BTreeMap::from([(
+            "interleave.bin".to_string(),
+            ContentEntry::File {
+                blob: blob_key,
+                size: payload.len() as u64,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    };
+    let put = store.put_manifest(&manifest).await.expect("put manifest");
+    let snow_path = put.snow_path;
+    let timestamp = Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap();
+    let tree_a = FsTree {
+        header: FsTreeHeader {
+            schema_version: SCHEMA_VERSION,
+            id: "main".to_string(),
+            name: "main".to_string(),
+            parent_id: None,
+            timestamp,
+            compression: TreeCompression::None,
+        },
+        entries: BTreeMap::from([("/docs/obj".to_string(), snow_path.clone())]),
+    };
+    let tree_a_key = store.put_tree(&tree_a).await.expect("put tree a").tree_key;
+    let tree_b = FsTree {
+        header: FsTreeHeader {
+            schema_version: SCHEMA_VERSION,
+            id: "main".to_string(),
+            name: "main-v2".to_string(),
+            parent_id: None,
+            timestamp,
+            compression: TreeCompression::None,
+        },
+        entries: BTreeMap::from([("/other/obj".to_string(), snow_path.clone())]),
+    };
+    let tree_b_key = store.put_tree(&tree_b).await.expect("put tree b").tree_key;
     (store, snow_path, tree_a_key, tree_b_key)
 }
 
@@ -1801,6 +1874,423 @@ async fn sidecar_tree_cache_endpoint_caches_explicit_and_all_active_trees() {
     assert!(cached_keys.contains(&tree_b_key));
 
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sidecar_tree_lookup_excludes_stale_trees_and_gc_prunes_cache() {
+    let (store, snow_path, tree_a_key, tree_b_key) =
+        setup_store_with_two_pinned_trees_and_retention(0).await;
+    let sidecar = SidecarDb::open_in_memory().expect("open empty sidecar");
+    let server = start_plain_server(Arc::clone(&store), Some(sidecar.clone())).await;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", server.http_addr);
+
+    // Initial lookup caches both active pinned trees and returns both locations.
+    let response = client
+        .get(format!(
+            "{base}/v1/sidecar/trees/lookup/{}",
+            snow_path.as_str()
+        ))
+        .send()
+        .await
+        .expect("initial tree lookup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let locations: Vec<CachedTreeLocation> = response.json().await.expect("locations JSON");
+    assert!(locations.iter().any(|loc| loc.tree_key == tree_a_key));
+    assert!(locations.iter().any(|loc| loc.tree_key == tree_b_key));
+    assert!(sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+    assert!(sidecar.has_cached_tree(&tree_b_key).expect("has tree b"));
+
+    // Replace `main` (tree_a) with tree_b so tree_a is no longer active.
+    let response = client
+        .post(format!("{base}/v1/flake/trees/main"))
+        .json(&PinTreeRequest {
+            expected_generation: 2,
+            tree_key: tree_b_key.clone(),
+        })
+        .send()
+        .await
+        .expect("replace main tree");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    // Give any detached mutation-triggered prune a moment to settle.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let response = client
+        .get(format!(
+            "{base}/v1/sidecar/trees/lookup/{}",
+            snow_path.as_str()
+        ))
+        .send()
+        .await
+        .expect("lookup after replacement");
+    assert_eq!(response.status(), StatusCode::OK);
+    let locations: Vec<CachedTreeLocation> = response.json().await.expect("locations JSON");
+    assert!(!locations.is_empty());
+    assert!(
+        locations.iter().all(|loc| loc.tree_key == tree_b_key),
+        "lookup must return only active tree_b locations, got {locations:?}"
+    );
+    assert!(!sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+    let raw_locations = sidecar
+        .lookup_trees_for_object(&snow_path)
+        .expect("raw lookup");
+    assert!(
+        raw_locations.iter().all(|loc| loc.tree_key != tree_a_key),
+        "stale tree_a rows must be pruned from fs_tree_cache: {raw_locations:?}"
+    );
+
+    // Re-cache tree_a explicitly, then let GC delete it and verify the GC
+    // bookkeeping removes it from both SQLite cache tables.
+    let response = client
+        .post(format!("{base}/v1/sidecar/trees/cache"))
+        .json(&CacheTreesRequest {
+            tree_key: Some(tree_a_key.clone()),
+        })
+        .send()
+        .await
+        .expect("explicitly cache tree_a");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+
+    let response = client
+        .post(format!("{base}/v1/gc"))
+        .json(&GcRequest {
+            dry_run: false,
+            grace_period_secs: Some(0),
+            allow_empty_root: false,
+        })
+        .send()
+        .await
+        .expect("POST /v1/gc");
+    assert_eq!(response.status(), StatusCode::OK);
+    let report: GcReport = response.json().await.expect("GC report JSON");
+    assert!(
+        report
+            .deleted_keys
+            .iter()
+            .any(|key| key == tree_a_key.as_str()),
+        "GC must delete unreachable tree_a: {:?}",
+        report.deleted_keys
+    );
+
+    wait_for_sidecar_condition(|| {
+        !sidecar.has_cached_tree(&tree_a_key).unwrap_or(true)
+            && sidecar
+                .lookup_trees_for_object(&snow_path)
+                .map(|locations| locations.iter().all(|loc| loc.tree_key != tree_a_key))
+                .unwrap_or(false)
+    })
+    .await;
+    let raw_locations = sidecar
+        .lookup_trees_for_object(&snow_path)
+        .expect("raw lookup after GC");
+    assert!(raw_locations.iter().all(|loc| loc.tree_key != tree_a_key));
+    assert!(raw_locations.iter().any(|loc| loc.tree_key == tree_b_key));
+    assert!(!sidecar
+        .list_cached_tree_keys()
+        .expect("list cached keys")
+        .contains(&tree_a_key));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn delayed_generation_one_tree_cache_task_cannot_prune_generation_two_pinned_tree() {
+    let (store, snow_path, tree_a_key, tree_b_key) = setup_store_with_unpinned_trees().await;
+    let sidecar = SidecarDb::open_in_memory().expect("open empty sidecar");
+    let state = AppState::new(
+        Arc::clone(&store),
+        Some(sidecar.clone()),
+        "127.0.0.1:0".parse().expect("placeholder addr"),
+        None,
+        None,
+    );
+    let tree_cache_lock = state.tree_cache_lock();
+    let server = RunningServer::start(state, ServerBindConfig::new("127.0.0.1:0"))
+        .await
+        .expect("start plaintext server");
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", server.http_addr);
+
+    // Seed stale cache rows for tree A before holding the coordinator lock.
+    let tree_a = store.get_tree(&tree_a_key).await.expect("fetch tree a");
+    sidecar
+        .cache_fs_tree(&tree_a_key, &tree_a)
+        .expect("seed stale tree a cache");
+
+    // Hold the coordinator lock so both mutation-triggered background tasks
+    // queue behind it and cannot observe an intermediate generation.
+    let cache_guard = tree_cache_lock.lock().await;
+
+    // Generation 1: pin tree A under tree_id "main".
+    let response = client
+        .post(format!("{base}/v1/flake/trees/main"))
+        .json(&PinTreeRequest {
+            expected_generation: 0,
+            tree_key: tree_a_key.clone(),
+        })
+        .send()
+        .await
+        .expect("POST gen1 pin tree A");
+    assert_eq!(response.status(), StatusCode::OK);
+    let flake: SnowFlake = response.json().await.expect("gen1 flake JSON");
+    assert_eq!(flake.generation, 1);
+
+    // Generation 2: replace "main" with tree B. Tree A is now stale.
+    let response = client
+        .post(format!("{base}/v1/flake/trees/main"))
+        .json(&PinTreeRequest {
+            expected_generation: 1,
+            tree_key: tree_b_key.clone(),
+        })
+        .send()
+        .await
+        .expect("POST gen2 pin tree B");
+    assert_eq!(response.status(), StatusCode::OK);
+    let flake: SnowFlake = response.json().await.expect("gen2 flake JSON");
+    assert_eq!(flake.generation, 2);
+    assert_eq!(
+        flake
+            .pinned_trees
+            .get("main")
+            .expect("main pinned")
+            .tree_key,
+        tree_b_key
+    );
+
+    // Both background tasks are still queued behind tree_cache_lock.
+    assert!(sidecar
+        .has_cached_tree(&tree_a_key)
+        .expect("tree a still cached before release"));
+    assert!(!sidecar
+        .has_cached_tree(&tree_b_key)
+        .expect("tree b not cached before release"));
+
+    // Release the lock and immediately perform an authoritative lookup.
+    drop(cache_guard);
+    let response = client
+        .get(format!(
+            "{base}/v1/sidecar/trees/lookup/{}",
+            snow_path.as_str()
+        ))
+        .send()
+        .await
+        .expect("GET tree lookup after interleaving");
+    assert_eq!(response.status(), StatusCode::OK);
+    let locations: Vec<CachedTreeLocation> = response.json().await.expect("locations JSON");
+    assert!(
+        locations
+            .iter()
+            .any(|loc| loc.tree_key == tree_b_key && loc.virtual_path == "/other/obj"),
+        "lookup must include gen-2 tree B with zero false negatives, got {locations:?}"
+    );
+    assert!(
+        locations.iter().all(|loc| loc.tree_key != tree_a_key),
+        "lookup must not include stale tree A, got {locations:?}"
+    );
+    assert!(sidecar.has_cached_tree(&tree_b_key).expect("has tree b"));
+    assert!(!sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+    let raw_locations = sidecar
+        .lookup_trees_for_object(&snow_path)
+        .expect("raw lookup");
+    assert!(raw_locations.iter().all(|loc| loc.tree_key != tree_a_key));
+    assert!(raw_locations.iter().any(|loc| loc.tree_key == tree_b_key));
+
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn timed_out_best_effort_sidecar_task_does_not_write_after_wakeup() {
+    let memory = MemoryObjectStore::new();
+    let store = Arc::new(SnowStore::new(
+        Arc::new(memory),
+        GcConfig::default(),
+        FlakeConfig::default(),
+        ConditionalWriteMode::Auto,
+    ));
+    let sidecar = SidecarDb::open_in_memory().expect("open in-memory sidecar");
+    let shared_sidecar = Arc::new(tokio::sync::Mutex::new(sidecar.clone()));
+    let state = AppState::new(
+        Arc::clone(&store),
+        None,
+        "127.0.0.1:0".parse().expect("placeholder addr"),
+        None,
+        None,
+    )
+    .with_shared_sidecar(Arc::clone(&shared_sidecar))
+    .with_sidecar_best_effort_timeout(Duration::from_millis(50));
+    let server = RunningServer::start(state, ServerBindConfig::new("127.0.0.1:0"))
+        .await
+        .expect("start plaintext server");
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", server.http_addr);
+
+    let guard = shared_sidecar.lock().await;
+    let manifest = test_empty_manifest("timed-out-sidecar");
+    let snow_path = manifest.snow_path().expect("snow path");
+    let response = client
+        .post(format!("{base}/v1/objects"))
+        .json(&manifest)
+        .send()
+        .await
+        .expect("POST /v1/objects");
+    assert_eq!(response.status(), StatusCode::CREATED);
+
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    drop(guard);
+    tokio::time::sleep(Duration::from_millis(100)).await;
+
+    let committed = sidecar
+        .list_committed_objects()
+        .expect("list committed objects");
+    assert!(
+        committed.iter().all(|record| record.snow_path != snow_path),
+        "timed-out best-effort task must not write stale record after lock release: {committed:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn missing_active_flake_fails_closed_with_http_500_with_and_without_history() {
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let explicit_tree_key = TreeKey::new(
+        sha256_bytes(b"missing-active-flake-tree"),
+        TreeCompression::None,
+    );
+
+    for delete_history in [false, true] {
+        let env = start_env().await;
+        let base = format!("http://{}", env.server.http_addr);
+
+        let payload = b"missing flake api payload".to_vec();
+        let blob = post_test_blob(&client, &base, &payload).await;
+        let manifest = test_file_manifest(
+            "missing-flake",
+            "file.bin",
+            &blob.blob_key,
+            payload.len() as u64,
+        );
+        let snow_path = manifest.snow_path().expect("snow path");
+        let response = client
+            .post(format!("{base}/v1/objects"))
+            .json(&manifest)
+            .send()
+            .await
+            .expect("POST object");
+        assert_eq!(response.status(), StatusCode::CREATED);
+
+        let response = client
+            .post(format!("{base}/v1/flake/pins"))
+            .json(&serde_json::json!({
+                "expected_generation": 0,
+                "snow_path": snow_path.as_str()
+            }))
+            .send()
+            .await
+            .expect("pin object");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        let history: Vec<String> = env
+            .memory
+            .keys()
+            .into_iter()
+            .filter(|key| key.starts_with(FLAKE_HISTORY_PREFIX))
+            .collect();
+        assert!(!history.is_empty(), "pin must write flake history");
+        env.memory
+            .delete_object(ACTIVE_FLAKE_KEY)
+            .await
+            .expect("delete active flake");
+        if delete_history {
+            for key in &history {
+                env.memory
+                    .delete_object(key)
+                    .await
+                    .expect("delete flake history");
+            }
+            assert!(env
+                .memory
+                .keys()
+                .iter()
+                .all(|key| !key.starts_with(FLAKE_HISTORY_PREFIX)));
+        }
+
+        let get_paths = [
+            format!("{base}/v1/flake"),
+            format!("{base}/v1/flake/history"),
+            format!("{base}/v1/objects/{}/referrers", snow_path.as_str()),
+            format!("{base}/v1/sidecar/todo"),
+            format!("{base}/v1/sidecar/trees/lookup/{}", snow_path.as_str()),
+        ];
+        for path in get_paths {
+            let response = client
+                .get(&path)
+                .send()
+                .await
+                .expect("GET read path with missing flake");
+            assert_missing_active_flake(
+                response,
+                &format!("GET {path} (delete_history={delete_history})"),
+            )
+            .await;
+        }
+
+        let response = client
+            .post(format!("{base}/v1/sidecar/trees/cache"))
+            .send()
+            .await
+            .expect("POST cache all with missing flake");
+        assert_missing_active_flake(
+            response,
+            &format!("POST /v1/sidecar/trees/cache empty body (delete_history={delete_history})"),
+        )
+        .await;
+
+        let response = client
+            .post(format!("{base}/v1/sidecar/trees/cache"))
+            .json(&CacheTreesRequest {
+                tree_key: Some(explicit_tree_key.clone()),
+            })
+            .send()
+            .await
+            .expect("POST cache explicit with missing flake");
+        assert_missing_active_flake(
+            response,
+            &format!("POST /v1/sidecar/trees/cache explicit (delete_history={delete_history})"),
+        )
+        .await;
+
+        env.server.shutdown().await;
+    }
+}
+
+async fn assert_missing_active_flake(response: reqwest::Response, context: &str) {
+    assert_eq!(
+        response.status(),
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{context}"
+    );
+    let error: ErrorResponse = response
+        .json()
+        .await
+        .expect("missing active flake error JSON");
+    assert_eq!(
+        error.error.code, "missing_active_flake",
+        "{context}: {error:?}"
+    );
 }
 
 async fn post_test_blob(client: &reqwest::Client, base: &str, payload: &[u8]) -> BlobUploadResult {

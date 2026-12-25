@@ -22,12 +22,12 @@ use snowstor_core::{
     BlobKey, ClosureResult, ContentEntry, Manifest, ServerConfig, SnowFlake, SnowPath, TreeDiff,
     TreeKey,
 };
-use snowstor_sidecar::{SidecarDb, SidecarResult};
+use snowstor_sidecar::{SidecarCancellationToken, SidecarDb, SidecarResult};
 use snowstor_storage::{
     BlobUploadResult, CascadeUpdateResult, GcOptions, GcReport, ManifestPutResult, ScrubReport,
     SnowStore, StorageError, TreePutResult,
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, OwnedMutexGuard, OwnedSemaphorePermit, Semaphore};
 
 use crate::dto::{
     AckResponse, CacheTreesRequest, CacheTreesResponse, CachedTreeLocation, CommittedObjectRecord,
@@ -49,6 +49,9 @@ pub struct AppState {
     pub store: Arc<SnowStore>,
     /// Optional local SQLite sidecar database.
     pub sidecar: Option<Arc<Mutex<SidecarDb>>>,
+    /// Coordinator lock serializing sidecar tree-cache reconciliation,
+    /// lookup, explicit caching, and post-mutation/post-GC maintenance.
+    pub tree_cache_lock: Arc<Mutex<()>>,
     /// Plaintext HTTP/1.1 + h2c listener address.
     pub http_addr: SocketAddr,
     /// TLS HTTPS listener address, when enabled.
@@ -81,6 +84,7 @@ impl AppState {
         Self {
             store,
             sidecar: sidecar.map(|db| Arc::new(Mutex::new(db))),
+            tree_cache_lock: Arc::new(Mutex::new(())),
             http_addr,
             tls_addr,
             h3_port,
@@ -99,6 +103,11 @@ impl AppState {
     pub fn with_shared_sidecar(mut self, sidecar: Arc<Mutex<SidecarDb>>) -> Self {
         self.sidecar = Some(sidecar);
         self
+    }
+
+    /// Return a handle to the sidecar tree-cache coordinator lock.
+    pub fn tree_cache_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.tree_cache_lock)
     }
 
     /// Replace the short deadline applied to best-effort sidecar work.
@@ -314,6 +323,25 @@ where
         .map_err(ApiError::from)
 }
 
+async fn run_sidecar_with_guard<T, G, F>(
+    sidecar: SidecarDb,
+    guard: G,
+    f: F,
+) -> Result<(T, G), ApiError>
+where
+    T: Send + 'static,
+    G: Send + 'static,
+    F: FnOnce(SidecarDb) -> SidecarResult<T> + Send + 'static,
+{
+    let (result, guard) = tokio::task::spawn_blocking(move || {
+        let result = f(sidecar);
+        (result, guard)
+    })
+    .await
+    .map_err(|err| ApiError::Internal(format!("sidecar task failed: {err}")))?;
+    result.map(|value| (value, guard)).map_err(ApiError::from)
+}
+
 async fn run_sidecar_locked<T, F>(sidecar: Arc<Mutex<SidecarDb>>, f: F) -> Result<T, ApiError>
 where
     T: Send + 'static,
@@ -323,16 +351,76 @@ where
     run_sidecar(db, f).await
 }
 
+/// Context passed to a bounded best-effort sidecar background task.
+///
+/// The semaphore permit (and any acquired tree-cache coordinator lock guard)
+/// are moved into the `spawn_blocking` closure while SQLite work is actually
+/// running, so neither an HTTP timeout nor a background timeout can release
+/// the permit or coordinator lock while a blocking SQLite operation is still
+/// queued or unwinding.
+struct BestEffortContext {
+    permit: Option<OwnedSemaphorePermit>,
+    cache_guard: Option<OwnedMutexGuard<()>>,
+    token: Arc<SidecarCancellationToken>,
+}
+
+impl BestEffortContext {
+    async fn acquire_tree_cache_lock(&mut self, lock: Arc<Mutex<()>>) {
+        let guard = lock.lock_owned().await;
+        self.cache_guard = Some(guard);
+    }
+
+    async fn run_db<T, F>(&mut self, sidecar: Arc<Mutex<SidecarDb>>, f: F) -> Result<T, String>
+    where
+        T: Send + 'static,
+        F: FnOnce(SidecarDb, &SidecarCancellationToken) -> SidecarResult<T> + Send + 'static,
+    {
+        if self.token.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let db = sidecar.lock().await.clone();
+        if self.token.is_cancelled() {
+            return Err("cancelled".to_string());
+        }
+        let permit = self
+            .permit
+            .take()
+            .ok_or_else(|| "missing best-effort permit".to_string())?;
+        let cache_guard = self.cache_guard.take();
+        let token = Arc::clone(&self.token);
+        let join = tokio::task::spawn_blocking(move || {
+            let result = if token.is_cancelled() {
+                Err("cancelled".to_string())
+            } else {
+                f(db, &token).map_err(|err| format!("sidecar operation failed: {err}"))
+            };
+            (result, permit, cache_guard)
+        });
+        match join.await {
+            Ok((result, permit, cache_guard)) => {
+                self.permit = Some(permit);
+                self.cache_guard = cache_guard;
+                result
+            }
+            Err(err) => Err(format!("sidecar blocking task failed: {err}")),
+        }
+    }
+}
+
 /// Run best-effort sidecar work on a bounded detached background task fully
 /// decoupled from the HTTP request future and timeout.
 ///
 /// A failed or timed-out background sidecar operation only logs a warning; it
 /// never turns an already-committed S3 write into an HTTP error (in particular
 /// never HTTP 408 Request Timeout). When the background queue is saturated the
-/// non-critical bookkeeping is skipped immediately.
-async fn run_sidecar_best_effort<F>(state: &AppState, label: &'static str, work: F)
+/// non-critical bookkeeping is skipped immediately. On timeout the task's
+/// connection-lease-bound cancellation token is cancelled and the task is
+/// aborted, so an in-flight SQLite statement owned by this exact task is
+/// interrupted while foreground queries are never disrupted.
+async fn run_sidecar_best_effort<F, Fut>(state: &AppState, label: &'static str, work_fn: F)
 where
-    F: Future<Output = Result<(), String>> + Send + 'static,
+    F: FnOnce(BestEffortContext) -> Fut + Send + 'static,
+    Fut: Future<Output = Result<(), String>> + Send + 'static,
 {
     let Ok(permit) = Arc::clone(&state.sidecar_bg_permits).try_acquire_owned() else {
         tracing::warn!(
@@ -342,11 +430,14 @@ where
         return;
     };
     let timeout = state.sidecar_best_effort_timeout;
+    let token = Arc::new(SidecarCancellationToken::new());
+    let ctx = BestEffortContext {
+        permit: Some(permit),
+        cache_guard: None,
+        token: Arc::clone(&token),
+    };
     tokio::spawn(async move {
-        let mut work_handle = tokio::spawn(async move {
-            let _permit = permit;
-            work.await
-        });
+        let mut work_handle = tokio::spawn(async move { work_fn(ctx).await });
         match tokio::time::timeout(timeout, &mut work_handle).await {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(message))) => {
@@ -360,13 +451,151 @@ where
                 );
             }
             Err(_) => {
+                token.cancel();
+                work_handle.abort();
                 tracing::warn!(
                     label,
-                    "best-effort sidecar operation timed out; core S3 commit succeeded"
+                    "best-effort sidecar operation timed out and was cancelled; core S3 commit succeeded"
                 );
             }
         }
     });
+}
+
+#[derive(Debug)]
+enum TreeCacheReconcileError {
+    MissingActiveFlake,
+    Other(String),
+}
+
+impl std::fmt::Display for TreeCacheReconcileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            TreeCacheReconcileError::MissingActiveFlake => {
+                write!(
+                    f,
+                    "missing active flake while reconciling sidecar tree cache"
+                )
+            }
+            TreeCacheReconcileError::Other(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+fn map_reconcile_store_error(err: StorageError) -> TreeCacheReconcileError {
+    match err {
+        StorageError::MissingActiveFlake(_) => TreeCacheReconcileError::MissingActiveFlake,
+        other => TreeCacheReconcileError::Other(other.to_string()),
+    }
+}
+
+/// Reconcile the sidecar tree cache against the current authoritative active
+/// `SnowFlake` while keeping `cache_guard` owned inside every blocking SQLite
+/// operation so an HTTP timeout can never release the coordinator lock while
+/// a blocking cache write/prune is still queued or running.
+async fn reconcile_active_tree_cache_locked(
+    state: &AppState,
+    sidecar: Arc<Mutex<SidecarDb>>,
+    mut cache_guard: OwnedMutexGuard<()>,
+) -> Result<(BTreeSet<TreeKey>, OwnedMutexGuard<()>), ApiError> {
+    let (flake, _etag) = state.store.get_flake().await?;
+    let active_set: BTreeSet<TreeKey> = flake
+        .pinned_trees
+        .values()
+        .map(|pinned| pinned.tree_key.clone())
+        .collect();
+    for tree_key in &active_set {
+        let db_handle = sidecar.lock().await.clone();
+        let key_for_check = tree_key.clone();
+        let (already_cached, returned_guard) =
+            run_sidecar_with_guard(db_handle, cache_guard, move |db| {
+                db.has_cached_tree(&key_for_check)
+            })
+            .await?;
+        cache_guard = returned_guard;
+        if !already_cached {
+            let tree = state.store.get_tree(tree_key).await?;
+            let db_handle = sidecar.lock().await.clone();
+            let key_for_cache = tree_key.clone();
+            let ((), returned_guard) = run_sidecar_with_guard(db_handle, cache_guard, move |db| {
+                db.cache_fs_tree(&key_for_cache, &tree).map(|_| ())
+            })
+            .await?;
+            cache_guard = returned_guard;
+        }
+    }
+    let prune_set = active_set.clone();
+    let db_handle = sidecar.lock().await.clone();
+    let ((), cache_guard) = run_sidecar_with_guard(db_handle, cache_guard, move |db| {
+        db.prune_tree_cache_except(&prune_set).map(|_| ())
+    })
+    .await?;
+    Ok((active_set, cache_guard))
+}
+
+/// Cancellable background variant of [`reconcile_active_tree_cache_locked`].
+/// Callers MUST hold `state.tree_cache_lock`.
+async fn reconcile_active_tree_cache_cancellable_locked(
+    store: Arc<SnowStore>,
+    sidecar: Arc<Mutex<SidecarDb>>,
+    ctx: &mut BestEffortContext,
+) -> Result<BTreeSet<TreeKey>, TreeCacheReconcileError> {
+    let (flake, _etag) = store.get_flake().await.map_err(map_reconcile_store_error)?;
+    let active_set: BTreeSet<TreeKey> = flake
+        .pinned_trees
+        .values()
+        .map(|pinned| pinned.tree_key.clone())
+        .collect();
+    for tree_key in &active_set {
+        let key_for_check = tree_key.clone();
+        let already_cached = ctx
+            .run_db(sidecar.clone(), move |db, token| {
+                db.has_cached_tree_cancellable(&key_for_check, token)
+            })
+            .await
+            .map_err(TreeCacheReconcileError::Other)?;
+        if !already_cached {
+            let tree = store
+                .get_tree(tree_key)
+                .await
+                .map_err(map_reconcile_store_error)?;
+            let key_for_cache = tree_key.clone();
+            ctx.run_db(sidecar.clone(), move |db, token| {
+                db.cache_fs_tree_cancellable(&key_for_cache, &tree, token)
+                    .map(|_| ())
+            })
+            .await
+            .map_err(TreeCacheReconcileError::Other)?;
+        }
+    }
+    let prune_set = active_set.clone();
+    ctx.run_db(sidecar, move |db, token| {
+        db.prune_tree_cache_except_cancellable(&prune_set, token)
+            .map(|_| ())
+    })
+    .await
+    .map_err(TreeCacheReconcileError::Other)?;
+    Ok(active_set)
+}
+
+async fn reconcile_tree_cache_best_effort(state: &AppState) {
+    let Some(sidecar) = state.sidecar.clone() else {
+        return;
+    };
+    let store = Arc::clone(&state.store);
+    let tree_cache_lock = state.tree_cache_lock();
+    run_sidecar_best_effort(
+        state,
+        "reconcile active sidecar tree cache",
+        move |mut ctx| async move {
+            ctx.acquire_tree_cache_lock(tree_cache_lock).await;
+            reconcile_active_tree_cache_cancellable_locked(store, sidecar, &mut ctx)
+                .await
+                .map(|_| ())
+                .map_err(|err| format!("failed to reconcile active tree cache in sidecar: {err}"))
+        },
+    )
+    .await;
 }
 
 // ---------------------------------------------------------------------------
@@ -532,26 +761,32 @@ async fn derive_object(
     if let Some(sidecar) = state.sidecar.clone() {
         let committed_at = Utc::now();
         let store = Arc::clone(&state.store);
+        let tree_cache_lock = state.tree_cache_lock();
         let new_manifest = request.manifest.clone();
         let new_path = result.new_path.clone();
         let derived_paths: Vec<SnowPath> = result.derived_objects.values().cloned().collect();
-        let updated_tree_keys: Vec<TreeKey> = result.updated_trees.values().cloned().collect();
-        run_sidecar_best_effort(&state, "derive sidecar records", async move {
-            let record = committed_record_for(&new_manifest, &new_path, committed_at);
-            let db = sidecar.lock().await.clone();
-            run_sidecar(db, move |db| db.record_committed_object(&record))
+        run_sidecar_best_effort(
+            &state,
+            "derive sidecar records",
+            move |mut ctx| async move {
+                ctx.acquire_tree_cache_lock(tree_cache_lock).await;
+                let record = committed_record_for(&new_manifest, &new_path, committed_at);
+                ctx.run_db(sidecar.clone(), move |db, token| {
+                    db.record_committed_object_cancellable(&record, token)
+                })
                 .await
                 .map_err(|err| format!("failed to record committed object in sidecar: {err}"))?;
-            for new_ancestor_path in derived_paths {
-                match store.get_manifest(&new_ancestor_path).await {
-                    Ok(ancestor_manifest) => {
-                        let record = committed_record_for(
-                            &ancestor_manifest,
-                            &new_ancestor_path,
-                            committed_at,
-                        );
-                        let db = sidecar.lock().await.clone();
-                        run_sidecar(db, move |db| db.record_committed_object(&record))
+                for new_ancestor_path in derived_paths {
+                    match store.get_manifest(&new_ancestor_path).await {
+                        Ok(ancestor_manifest) => {
+                            let record = committed_record_for(
+                                &ancestor_manifest,
+                                &new_ancestor_path,
+                                committed_at,
+                            );
+                            ctx.run_db(sidecar.clone(), move |db, token| {
+                                db.record_committed_object_cancellable(&record, token)
+                            })
                             .await
                             .map_err(|err| {
                                 format!(
@@ -559,34 +794,22 @@ async fn derive_object(
                                     new_ancestor_path.as_str()
                                 )
                             })?;
+                        }
+                        Err(err) => tracing::warn!(
+                            snow_path = %new_ancestor_path,
+                            error = %err,
+                            "failed to fetch derived ancestor manifest for sidecar record"
+                        ),
                     }
-                    Err(err) => tracing::warn!(
-                        snow_path = %new_ancestor_path,
-                        error = %err,
-                        "failed to fetch derived ancestor manifest for sidecar record"
-                    ),
                 }
-            }
-            for tree_key in updated_tree_keys {
-                let label = tree_key.as_str().to_string();
-                match store.get_tree(&tree_key).await {
-                    Ok(tree) => {
-                        let db = sidecar.lock().await.clone();
-                        run_sidecar(db, move |db| db.cache_fs_tree(&tree_key, &tree).map(|_| ()))
-                            .await
-                            .map_err(|err| {
-                                format!("failed to cache FsTree {label} in sidecar: {err}")
-                            })?;
-                    }
-                    Err(err) => tracing::warn!(
-                        tree_key = %label,
-                        error = %err,
-                        "failed to fetch updated FsTree for sidecar cache"
-                    ),
-                }
-            }
-            Ok(())
-        })
+                reconcile_active_tree_cache_cancellable_locked(store, sidecar, &mut ctx)
+                    .await
+                    .map(|_| ())
+                    .map_err(|err| {
+                        format!("failed to reconcile active tree cache in sidecar: {err}")
+                    })
+            },
+        )
         .await;
     }
     Ok(Json(result))
@@ -639,17 +862,6 @@ async fn create_tree(
     let request: CreateTreeRequest = parse_json(&bytes)?;
     let tree = request.into_tree();
     let result = state.store.put_tree(&tree).await?;
-    if let Some(sidecar) = state.sidecar.clone() {
-        let tree_key = result.tree_key.clone();
-        run_sidecar_best_effort(&state, "cache FsTree in sidecar", async move {
-            let db = sidecar.lock().await.clone();
-            run_sidecar(db, move |db| db.cache_fs_tree(&tree_key, &tree))
-                .await
-                .map(|_| ())
-                .map_err(|err| format!("failed to cache FsTree in sidecar: {err}"))
-        })
-        .await;
-    }
     Ok((StatusCode::CREATED, Json(result)))
 }
 
@@ -742,6 +954,7 @@ async fn pin_tree(
         .store
         .pin_tree(&tree_id, request.expected_generation, request.tree_key)
         .await?;
+    reconcile_tree_cache_best_effort(&state).await;
     Ok(Json(flake))
 }
 
@@ -756,6 +969,7 @@ async fn unpin_tree(
         .store
         .unpin_tree(&tree_id, expected_generation)
         .await?;
+    reconcile_tree_cache_best_effort(&state).await;
     Ok(Json(flake))
 }
 
@@ -797,6 +1011,7 @@ async fn rollback_flake(
         .store
         .rollback_flake(request.expected_generation, request.target_generation)
         .await?;
+    reconcile_tree_cache_best_effort(&state).await;
     Ok(Json(flake))
 }
 
@@ -818,6 +1033,47 @@ async fn run_gc(State(state): State<AppState>, body: Body) -> Result<Json<GcRepo
         allow_empty_root: request.allow_empty_root,
     };
     let report = state.store.run_gc(options).await?;
+    if !request.dry_run {
+        if let Some(sidecar) = state.sidecar.clone() {
+            let deleted_tree_keys: Vec<TreeKey> = report
+                .deleted_keys
+                .iter()
+                .filter_map(|key| TreeKey::parse(key).ok())
+                .collect();
+            let store = Arc::clone(&state.store);
+            let tree_cache_lock = state.tree_cache_lock();
+            let allow_empty_root = request.allow_empty_root;
+            run_sidecar_best_effort(
+                &state,
+                "reconcile sidecar tree cache after GC",
+                move |mut ctx| async move {
+                    ctx.acquire_tree_cache_lock(tree_cache_lock).await;
+                    if !deleted_tree_keys.is_empty() {
+                        let keys = deleted_tree_keys.clone();
+                        ctx.run_db(sidecar.clone(), move |db, token| {
+                            db.remove_cached_trees_cancellable(&keys, token).map(|_| ())
+                        })
+                        .await
+                        .map_err(|err| {
+                            format!("failed to remove GC-deleted trees from sidecar cache: {err}")
+                        })?;
+                    }
+                    match reconcile_active_tree_cache_cancellable_locked(store, sidecar, &mut ctx)
+                        .await
+                    {
+                        Ok(_) => Ok(()),
+                        Err(TreeCacheReconcileError::MissingActiveFlake) if allow_empty_root => {
+                            Ok(())
+                        }
+                        Err(err) => Err(format!(
+                            "failed to reconcile active tree cache after GC: {err}"
+                        )),
+                    }
+                },
+            )
+            .await;
+        }
+    }
     Ok(Json(report))
 }
 
@@ -856,44 +1112,19 @@ async fn record_committed_best_effort(
     record: CommittedObjectRecord,
 ) {
     let snow_path = record.snow_path.as_str().to_string();
-    run_sidecar_best_effort(state, "record committed object in sidecar", async move {
-        let db = sidecar.lock().await.clone();
-        run_sidecar(db, move |db| db.record_committed_object(&record))
+    run_sidecar_best_effort(
+        state,
+        "record committed object in sidecar",
+        move |mut ctx| async move {
+            ctx.run_db(sidecar, move |db, token| {
+                db.record_committed_object_cancellable(&record, token)
+            })
             .await
             .map(|_| ())
             .map_err(|err| format!("failed to record {snow_path} in sidecar: {err}"))
-    })
+        },
+    )
     .await;
-}
-
-async fn ensure_active_trees_cached(
-    state: &AppState,
-    sidecar: Arc<Mutex<SidecarDb>>,
-) -> Result<Vec<TreeKey>, ApiError> {
-    let (flake, _etag) = state.store.get_flake().await?;
-    let mut seen = BTreeSet::new();
-    let mut active_keys = Vec::new();
-    for pinned in flake.pinned_trees.values() {
-        if seen.insert(pinned.tree_key.clone()) {
-            active_keys.push(pinned.tree_key.clone());
-        }
-    }
-    for tree_key in &active_keys {
-        let db_handle = sidecar.lock().await.clone();
-        let key_for_check = tree_key.clone();
-        let already_cached =
-            run_sidecar(db_handle, move |db| db.has_cached_tree(&key_for_check)).await?;
-        if !already_cached {
-            let tree = state.store.get_tree(tree_key).await?;
-            let db_handle = sidecar.lock().await.clone();
-            let key_for_cache = tree_key.clone();
-            run_sidecar(db_handle, move |db| {
-                db.cache_fs_tree(&key_for_cache, &tree).map(|_| ())
-            })
-            .await?;
-        }
-    }
-    Ok(active_keys)
 }
 
 async fn cache_trees(
@@ -907,18 +1138,27 @@ async fn cache_trees(
     } else {
         parse_json(&bytes)?
     };
+    let cache_guard = Arc::clone(&state.tree_cache_lock).lock_owned().await;
     let cached_tree_keys = match request.tree_key {
         Some(tree_key) => {
+            // Explicit caching still requires the active flake to exist so a
+            // missing `meta/snow.flake` fails closed consistently.
+            state.store.get_flake().await?;
             let tree = state.store.get_tree(&tree_key).await?;
             let db_handle = sidecar.lock().await.clone();
             let key_for_cache = tree_key.clone();
-            run_sidecar(db_handle, move |db| {
+            let ((), _cache_guard) = run_sidecar_with_guard(db_handle, cache_guard, move |db| {
                 db.cache_fs_tree(&key_for_cache, &tree).map(|_| ())
             })
             .await?;
             vec![tree_key]
         }
-        None => ensure_active_trees_cached(&state, Arc::clone(&sidecar)).await?,
+        None => {
+            let (active_set, _cache_guard) =
+                reconcile_active_tree_cache_locked(&state, Arc::clone(&sidecar), cache_guard)
+                    .await?;
+            active_set.into_iter().collect()
+        }
     };
     Ok(Json(CacheTreesResponse { cached_tree_keys }))
 }
@@ -1007,9 +1247,13 @@ async fn lookup_trees(
 ) -> Result<Json<Vec<CachedTreeLocation>>, ApiError> {
     let sidecar = require_sidecar(&state)?;
     let snow_path = parse_snow_path(&decoded)?;
-    ensure_active_trees_cached(&state, Arc::clone(&sidecar)).await?;
+    let cache_guard = Arc::clone(&state.tree_cache_lock).lock_owned().await;
+    let (active_set, cache_guard) =
+        reconcile_active_tree_cache_locked(&state, Arc::clone(&sidecar), cache_guard).await?;
     let db_handle = sidecar.lock().await.clone();
-    let locations =
-        run_sidecar(db_handle, move |db| db.lookup_trees_for_object(&snow_path)).await?;
+    let (locations, _cache_guard) = run_sidecar_with_guard(db_handle, cache_guard, move |db| {
+        db.lookup_trees_for_object_in(&snow_path, &active_set)
+    })
+    .await?;
     Ok(Json(locations))
 }

@@ -61,8 +61,9 @@ impl SnowStore {
 pub async fn run_scrub(store: &SnowStore) -> StorageResult<ScrubReport> {
     let Some((active, _etag)) = store.load_flake_optional().await? else {
         if store.archive_prefixes_have_objects().await? {
-            return Err(StorageError::InvalidState(
-                "active meta/snow.flake is missing while archive objects exist".to_string(),
+            return Err(StorageError::MissingActiveFlake(
+                "active meta/snow.flake is missing while archive data or history exists"
+                    .to_string(),
             ));
         }
         return Ok(ScrubReport {

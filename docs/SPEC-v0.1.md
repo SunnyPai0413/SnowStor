@@ -153,6 +153,7 @@ Rules:
   ```
 - Optional `zstd` compression uses deterministic fixed compression level `3` (standard zstd frame).
 - Tree ID / key digest is `sha256(persisted_bytes)`.
+- Snapshot ancestry: when a new `FsTree` snapshot advances an existing pinned snapshot (`snow import --tree <id>` or ancestor cascade derivation via `POST /v1/objects/{snow_path}/derive`), its header `parent_id` MUST be set to the previous immutable `TreeKey` string (`meta/trees/sha256-<hex>.jsonl[.zst]`), never the tree `id`, forming a traceable snapshot chain.
 - `diff(tree_a, tree_b)` computes deterministic `added`, `removed`, and `modified` virtual path entries.
 
 ### 3.4 `SnowFlake` (`meta/snow.flake`)
@@ -194,6 +195,7 @@ Rules:
 - Every mutation to `Snow Flake` increments `generation` by 1, writes the immutable history snapshot to `meta/flake-history/v<gen:020>-sha256-<hex>.flake.json` FIRST, trims the `history` retention window to the most recent `flake_history_retention` (default `20`, configurable) entries, and then replaces `meta/snow.flake`.
 - Concurrency protection: server-side single-writer `tokio::sync::Mutex` PLUS S3 `If-Match: <etag>` optimistic lock according to `conditional_writes` (`auto` | `require` | `off`, default `auto`).
 - Rollback to any retained historical generation `G` creates a new monotonically increasing generation `current + 1` whose `pinned_trees` and `pinned_objects` are restored from history generation `G` (preserving linear history and ETag safety).
+- Missing active root fail-closed: first archive admission (the first Blob/Manifest/`FsTree` write) into a brand-new completely empty archive MUST initialize an explicit canonical generation-0 `meta/snow.flake` (written with `If-None-Match: *`, treating `412 Precondition Failed` as already initialized), so a missing active Flake is detected unambiguously even if all history copies are absent. If `meta/snow.flake` is missing while any archive data or history exists (`meta/flake-history/`, `meta/objects/`, `meta/trees/`, or `blobs/`), read/query paths (`get_flake`, flake history, referrers, live-path/todo queries, sidecar tree lookup/cache), mutations, GC, and scrub MUST fail closed with `MissingActiveFlake` (HTTP 500 with error code `missing_active_flake`). Only a genuinely uninitialized, completely empty archive (no active flake and no archive data/history) is treated as an empty generation-0 archive.
 
 ---
 
@@ -224,7 +226,7 @@ Rules:
   - Never delete `meta/snow.flake`, retained history Flakes, or any marked reachable key.
   - Unmarked objects whose `last_modified` is within `gc_grace_period` (default `24h`, configurable, injectable clock for E2E) are protected and counted as `skipped_grace_period`.
   - Unmarked objects older than `gc_grace_period` (including stale `.uploads/` objects and expired `flake-history/` copies outside the retention window) are deleted unless `dry_run = true`.
-  - If the active `meta/snow.flake` is missing, destructive GC fails closed unless `allow_empty_root: true` is explicitly supplied in the `POST /v1/gc` request.
+  - If the active `meta/snow.flake` is missing, read/query paths fail closed with `MissingActiveFlake` (HTTP 500 `missing_active_flake`) whenever archive data or history exists (see §3.4), and default GC fails closed with `MissingActiveFlake` unless `allow_empty_root: true` is explicitly supplied in the `POST /v1/gc` request to sweep an empty-root archive.
 
 ---
 
@@ -242,7 +244,7 @@ Rules:
   - `GET /v1/objects/{snow_path}` — Fetch & verify Manifest.
   - `GET /v1/objects/{snow_path}/closure` — On-demand transitive closure (`Vec<SnowPath>` + `Vec<BlobKey>`).
   - `GET /v1/objects/{snow_path}/referrers` — On-demand reverse references across active Flake roots.
-  - `POST /v1/objects/{snow_path}/derive` — Submit a replacement manifest for an existing snow object and cascade the update through referencing ancestor manifests, affected active `FsTree` snapshots, and the active `SnowFlake` (requires `expected_generation`; returns `CascadeUpdateResult`, `409 Conflict` on stale generation).
+  - `POST /v1/objects/{snow_path}/derive` — Submit a replacement manifest for an existing snow object and cascade the update through referencing ancestor manifests, affected active `FsTree` snapshots, and the active `SnowFlake` (requires `expected_generation`; returns `CascadeUpdateResult`, `409 Conflict` on stale generation). Each derived `FsTree` snapshot sets `parent_id` to the previous immutable `TreeKey` (see §3.3).
   - `POST /v1/trees` — Create immutable `FsTree` snapshot (explicit `tree_id`, optional `parent_id`, `compression: none|zstd`, entries; returns `{ tree_key, digest, entry_count }`).
   - `GET /v1/trees/{tree_key}` — Fetch & verify `FsTree` (query `tree_key` or path param). Default (or explicit `?format=json`) returns the decoded `FsTree` JSON object; `?format=raw` returns the exact verified persisted bytes (`application/octet-stream`, with `x-snowstor-digest: sha256-<hex>`) so clients can independently verify `sha256(persisted_bytes) == tree_key.digest()` and canonical JSONL/compression before decoding. Unknown `format` values return `400 Bad Request`.
   - `GET /v1/trees/diff?from=<tree_key_a>&to=<tree_key_b>` — Diff two `FsTree` snapshots.
@@ -255,9 +257,9 @@ Rules:
   - `POST /v1/flake/rollback` — Rollback active Flake to a retained historical `target_generation` (requires `expected_generation`).
   - `POST /v1/gc` — Trigger Mark-and-Sweep GC (`dry_run`, optional `grace_period_secs` override, `allow_empty_root`; returns full mark/sweep report).
   - `POST /v1/scrub` — On-demand integrity scrub verifying persisted bytes against key SHA-256 digests.
-  - `POST /v1/sidecar/cues` / `GET /v1/sidecar/cues/{snow_path}` / `POST /v1/sidecar/committed` / `GET /v1/sidecar/todo` — Optional sidecar SQLite query/write endpoints (`POST /v1/objects`, `POST /v1/trees`, and `POST /v1/objects/{snow_path}/derive` also auto-populate `committed_objects` / `fs_tree_cache` on a best-effort basis when the sidecar is enabled). Best-effort sidecar work after an S3 commit is bounded by a short independent timeout (`sidecar_best_effort_timeout`, default 2s) and never turns an already-committed S3 write into HTTP 408 or another error.
-  - `POST /v1/sidecar/trees/cache` — Cache an explicit `tree_key` (or all active pinned `FsTree` snapshots when the body is empty/`tree_key` is omitted) into the sidecar `fs_tree_cache`.
-  - `GET /v1/sidecar/trees/lookup/{snow_path}` — Reverse-lookup cached tree locations referencing `snow_path`; any uncached active pinned `FsTree` snapshots are fetched from S3 and cached on demand first.
+  - `POST /v1/sidecar/cues` / `GET /v1/sidecar/cues/{snow_path}` / `POST /v1/sidecar/committed` / `GET /v1/sidecar/todo` — Optional sidecar SQLite query/write endpoints (`POST /v1/objects` and `POST /v1/objects/{snow_path}/derive` also auto-populate `committed_objects` / active `fs_tree_cache` on a best-effort basis when the sidecar is enabled; `POST /v1/trees` deliberately does not insert unpinned trees into `fs_tree_cache`, avoiding delayed writes that could resurrect stale rows). Best-effort sidecar work after an S3 commit is bounded by a short independent timeout (`sidecar_best_effort_timeout`, default 2s), never turns an already-committed S3 write into HTTP 408 or another error, and runs on a bounded background permit queue. On timeout the task's connection-lease-bound cancellation token is cancelled and the task is aborted; the token interrupts SQLite only if this exact task currently owns the connection lease, so foreground queries are never disrupted, timed-out work cannot later wake up and perform a stale write, and the semaphore permit stays owned by the blocking SQLite thread until it exits.
+  - `POST /v1/sidecar/trees/cache` — Cache an explicit `tree_key` (permitted; requires the active `meta/snow.flake` to exist so a missing active Flake fails closed) or all active pinned `FsTree` snapshots when the body is empty/`tree_key` is omitted into the sidecar `fs_tree_cache`. The all-active form reconciles against the current authoritative active Flake under the tree-cache coordinator lock and prunes stale cached trees that are not currently active.
+  - `GET /v1/sidecar/trees/lookup/{snow_path}` — Reverse-lookup cached tree locations referencing `snow_path`. The handler holds the tree-cache coordinator lock across authoritative reconciliation and lookup: it fetches the current active `SnowFlake`, fetches and caches any uncached active pinned `FsTree` snapshots on demand, prunes stale cached trees not currently active, and restricts the response strictly to currently active pinned tree keys. Flake mutations (`pin_tree`, `unpin_tree`, `rollback_flake`, `derive_object_cascade`) and successful non-dry-run GC schedule best-effort cache maintenance on bounded cancellable background tasks that also acquire the coordinator lock and reconcile against the current active Flake (so a delayed older-generation task can never prune a newer pinned tree); non-dry-run GC first removes deleted `TreeKey`s and then reconciles (ignoring `MissingActiveFlake` when `allow_empty_root` swept an empty-root archive).
 
 ---
 
@@ -293,7 +295,7 @@ Tables:
    - `confidence REAL`
    - `sample_cache_json TEXT`
    - `updated_at TEXT NOT NULL`
-4. `fs_tree_cache` (on-demand cross-tree lookup cache):
+4. `fs_tree_cache` (on-demand cross-tree lookup cache; reverse lookups filter strictly to active pinned trees while explicit `POST /v1/sidecar/trees/cache` may cache a requested `tree_key`):
    - `tree_key TEXT NOT NULL`
    - `virtual_path TEXT NOT NULL`
    - `snow_path TEXT NOT NULL`
@@ -301,6 +303,8 @@ Tables:
 5. `cached_trees` (marker table recording which tree keys are cached, including empty trees):
    - `tree_key TEXT PRIMARY KEY`
    - `cached_at TEXT NOT NULL`
+
+`fs_tree_cache` / `cached_trees` maintenance: reverse lookups strictly return only currently active pinned tree keys and always reconcile/prune authoritatively against the current active `SnowFlake` under the tree-cache coordinator lock. Explicit `POST /v1/sidecar/trees/cache` with a `tree_key` is permitted (and still requires the active `meta/snow.flake` to exist), while the all-active cache form reconciles and prunes stale rows. Post-mutation (`pin_tree`, `unpin_tree`, `rollback_flake`, `derive_object_cascade`) and post-GC cache pruning runs best-effort on bounded cancellable background tasks that acquire the same coordinator lock and reconcile against the current active Flake; non-dry-run GC first removes deleted `TreeKey`s from both tables and then reconciles (ignoring `MissingActiveFlake` when `allow_empty_root` was used). This cache remains strictly external and never participates in GC root computation.
 
 Todo queue query: given the current live `SnowPath` set from S3 (`SnowFlake` closure), returns `live_set - { snow_path in semantic_state where status IN ('confirmed', 'ignored') }` (automatically excluding GC'd objects, zero MQ).
 

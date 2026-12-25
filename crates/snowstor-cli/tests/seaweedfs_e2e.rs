@@ -936,7 +936,7 @@ async fn e2e_flake_history_rollback_gc_and_bitrot_detection() {
         .create_tree(&CreateTreeRequest {
             tree_id: "main".to_string(),
             name: "main".to_string(),
-            parent_id: Some("main".to_string()),
+            parent_id: Some(tree1_key.as_str().to_string()),
             compression: TreeCompression::None,
             timestamp: None,
             entries: BTreeMap::from([("/b".to_string(), b_snow_path.clone())]),
@@ -1063,7 +1063,7 @@ async fn e2e_flake_history_rollback_gc_and_bitrot_detection() {
         .create_tree(&CreateTreeRequest {
             tree_id: "main".to_string(),
             name: "main".to_string(),
-            parent_id: Some("main".to_string()),
+            parent_id: Some(tree1_key.as_str().to_string()),
             compression: TreeCompression::None,
             timestamp: None,
             entries: BTreeMap::from([("/c".to_string(), c_snow_path.clone())]),
@@ -2095,6 +2095,11 @@ async fn e2e_derive_path_cascades_and_rolls_back_losslessly() {
         .await
         .expect("fetch new tree");
     assert_eq!(new_tree.entries.get("/parent"), Some(&new_parent_path));
+    assert_eq!(
+        new_tree.header.parent_id.as_deref(),
+        Some(old_tree_key.as_str()),
+        "derived FsTree snapshot must point parent_id at the previous immutable tree key"
+    );
 
     // Server sidecar asynchronously records the new child, derived parent, and cached tree.
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
@@ -2191,6 +2196,159 @@ async fn e2e_derive_path_cascades_and_rolls_back_losslessly() {
         gc.deleted_keys
     );
     assert!(!gc.deleted_keys.contains(&derive_result.new_path.s3_key()));
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_parent_id_chain_and_stale_sidecar_cache_cleanup() {
+    let harness = SeaweedFsHarness::start().await;
+    let bucket = unique_bucket("parent-chain");
+    let (_s3, store) = setup_store(&harness, &bucket, 0).await;
+    let sidecar = SidecarDb::open_in_memory().expect("open in-memory sidecar");
+    let env = start_server(Arc::clone(&store), Some(sidecar.clone()), false).await;
+    let http_endpoint = format!("http://{}", env.server.http_addr);
+    let client = SnowClient::new(
+        ClientConfig::new(http_endpoint.clone()).with_protocol(ProtocolMode::Http1),
+    )
+    .expect("build HTTP/1.1 client");
+
+    let artifacts = tempfile::tempdir().expect("artifacts temp dir");
+    let file_v1 = artifacts.path().join("v1.bin");
+    let file_v2 = artifacts.path().join("v2.bin");
+    let file_v3 = artifacts.path().join("v3.bin");
+    fs::write(&file_v1, b"parent chain v1 payload\n").expect("write v1");
+    fs::write(&file_v2, b"parent chain v2 payload\n").expect("write v2");
+    fs::write(&file_v3, b"parent chain v3 payload\n").expect("write v3");
+
+    let import_v1_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "import",
+        file_v1.to_str().expect("v1 path UTF-8"),
+        "--name",
+        "obj-v1",
+        "--tree",
+        "main",
+        "--virtual-path",
+        "/v1",
+    ]);
+    let import_v1: ImportResult = snow_json(&import_v1_args, "snow import v1 into tree main").await;
+    let tree_v1_key = import_v1.tree_key.clone().expect("v1 tree key");
+    let tree_v1 = client.get_tree(&tree_v1_key).await.expect("fetch tree v1");
+    assert_eq!(tree_v1.header.parent_id, None);
+
+    let import_v2_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "import",
+        file_v2.to_str().expect("v2 path UTF-8"),
+        "--name",
+        "obj-v2",
+        "--tree",
+        "main",
+        "--virtual-path",
+        "/v2",
+    ]);
+    let import_v2: ImportResult = snow_json(&import_v2_args, "snow import v2 into tree main").await;
+    let tree_v2_key = import_v2.tree_key.clone().expect("v2 tree key");
+    assert_ne!(tree_v2_key, tree_v1_key);
+    let tree_v2 = client.get_tree(&tree_v2_key).await.expect("fetch tree v2");
+    assert_eq!(
+        tree_v2.header.parent_id.as_deref(),
+        Some(tree_v1_key.as_str()),
+        "advancing an existing tree via `snow import --tree main` must point parent_id at the previous tree key"
+    );
+    assert_eq!(tree_v2.entries.get("/v1"), Some(&import_v1.snow_path));
+    assert_eq!(tree_v2.entries.get("/v2"), Some(&import_v2.snow_path));
+
+    let derive_result = derive_path(
+        &client,
+        &import_v1.snow_path,
+        &file_v3,
+        &DeriveOptions {
+            name: Some("obj-v1".to_string()),
+            tree_ids: None,
+            references: BTreeMap::new(),
+            sqlite_path: None,
+        },
+    )
+    .await
+    .expect("derive v1 -> v3");
+    let tree_v3_key = derive_result
+        .updated_trees
+        .get("main")
+        .cloned()
+        .expect("updated main tree");
+    assert_ne!(tree_v3_key, tree_v2_key);
+    let tree_v3 = client.get_tree(&tree_v3_key).await.expect("fetch tree v3");
+    assert_eq!(
+        tree_v3.header.parent_id.as_deref(),
+        Some(tree_v2_key.as_str()),
+        "derive_path snapshot must point parent_id at the previous tree key"
+    );
+    assert_eq!(tree_v3.entries.get("/v1"), Some(&derive_result.new_path));
+
+    // Let any detached sidecar pruning from the derive settle, then cache the
+    // now-unpinned old tree snapshot explicitly so GC bookkeeping is tested.
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    let cached = client
+        .cache_trees(Some(&tree_v2_key))
+        .await
+        .expect("cache old tree v2");
+    assert_eq!(cached.cached_tree_keys, vec![tree_v2_key.clone()]);
+    assert!(sidecar.has_cached_tree(&tree_v2_key).expect("has tree v2"));
+
+    let gc = client
+        .gc_with_options(false, Some(0), false)
+        .await
+        .expect("GC deletes unpinned old trees");
+    assert!(
+        gc.deleted_keys
+            .iter()
+            .any(|key| key == tree_v2_key.as_str()),
+        "GC must delete the old unpinned tree: {:?}",
+        gc.deleted_keys
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let removed_from_marker = !sidecar
+            .has_cached_tree(&tree_v2_key)
+            .expect("has cached tree v2");
+        let removed_from_rows = sidecar
+            .lookup_trees_for_object(&import_v1.snow_path)
+            .expect("raw sidecar lookup")
+            .iter()
+            .all(|loc| loc.tree_key != tree_v2_key);
+        if removed_from_marker && removed_from_rows {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for GC sidecar cache cleanup"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let lookup = client
+        .lookup_trees(&import_v1.snow_path)
+        .await
+        .expect("lookup old object after GC");
+    assert!(
+        lookup.iter().all(|loc| loc.tree_key != tree_v2_key),
+        "lookup must not report the GC-deleted tree: {lookup:?}"
+    );
+    assert!(!sidecar
+        .list_cached_tree_keys()
+        .expect("list cached tree keys")
+        .contains(&tree_v2_key));
 
     env.server.shutdown().await;
 }

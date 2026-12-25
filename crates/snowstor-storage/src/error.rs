@@ -57,6 +57,9 @@ pub enum StorageError {
     /// A streaming upload exceeded the configured maximum payload size.
     #[error("payload too large: limit is {limit} bytes")]
     PayloadTooLarge { limit: u64 },
+    /// `meta/snow.flake` is missing while archive data or history exists.
+    #[error("missing active flake: {0}")]
+    MissingActiveFlake(String),
 }
 
 /// Convenience result alias used throughout the storage crate.

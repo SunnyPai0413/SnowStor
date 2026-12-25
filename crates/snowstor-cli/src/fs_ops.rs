@@ -301,7 +301,7 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
         if let Some(pinned) = flake_response.flake.pinned_trees.get(tree_id) {
             let existing_tree = client.get_tree(&pinned.tree_key).await?;
             entries = existing_tree.entries;
-            parent_id = Some(existing_tree.header.id.clone());
+            parent_id = Some(pinned.tree_key.as_str().to_string());
             tree_name = existing_tree.header.name;
         }
         let virtual_path = match &options.virtual_path {

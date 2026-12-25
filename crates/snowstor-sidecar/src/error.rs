@@ -24,6 +24,9 @@ pub enum SidecarError {
     /// The internal connection mutex was poisoned by a panicking thread.
     #[error("sidecar database lock poisoned")]
     LockPoisoned,
+    /// A cancellable sidecar operation was cancelled before completing.
+    #[error("sidecar operation cancelled")]
+    Cancelled,
 }
 
 /// Convenience result alias used throughout the crate.

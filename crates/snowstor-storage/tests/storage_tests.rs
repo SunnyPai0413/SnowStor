@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use bytes::Bytes;
@@ -6,8 +7,8 @@ use chrono::{DateTime, Duration, TimeZone, Utc};
 use futures::{stream, StreamExt};
 use snowstor_core::{
     BlobKey, ConditionalWriteMode, ContentEntry, CoreError, FlakeConfig, FsTree, FsTreeHeader,
-    GcConfig, Manifest, NodeMetadata, Sha256Hex, SnowPath, TreeCompression, ACTIVE_FLAKE_KEY,
-    SCHEMA_VERSION,
+    GcConfig, Manifest, NodeMetadata, Sha256Hex, SnowFlake, SnowPath, TreeCompression,
+    ACTIVE_FLAKE_KEY, SCHEMA_VERSION,
 };
 use snowstor_storage::{
     BoxFuture, ByteStream, GcOptions, GetObjectResponse, GetObjectStreamResponse,
@@ -512,7 +513,10 @@ async fn flake_evolution_retention_conflict_and_rollback() {
 
     let (initial, etag) = env.store.get_flake().await.unwrap();
     assert_eq!(initial.generation, 0);
-    assert!(etag.is_none());
+    assert!(
+        etag.is_some(),
+        "first archive admission initializes an explicit generation-0 meta/snow.flake"
+    );
     assert!(initial.pinned_trees.is_empty());
 
     let flake1 = env
@@ -1059,7 +1063,7 @@ struct GatedObjectStore {
     inner: MemoryObjectStore,
     list_entered: Arc<tokio::sync::Notify>,
     list_release: Arc<tokio::sync::Notify>,
-    gate_blobs_list: bool,
+    gate_blobs_list: Arc<AtomicBool>,
 }
 
 impl ObjectStore for GatedObjectStore {
@@ -1105,7 +1109,7 @@ impl ObjectStore for GatedObjectStore {
         prefix: &'a str,
     ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
         Box::pin(async move {
-            if self.gate_blobs_list && prefix == BLOBS_PREFIX {
+            if self.gate_blobs_list.load(Ordering::Acquire) && prefix == BLOBS_PREFIX {
                 self.list_entered.notify_one();
                 self.list_release.notified().await;
             }
@@ -1124,11 +1128,12 @@ async fn gc_serializes_with_flake_lock_and_concurrent_pin_cannot_be_swept() {
     let memory = MemoryObjectStore::new().with_clock(clock.clock());
     let list_entered = Arc::new(tokio::sync::Notify::new());
     let list_release = Arc::new(tokio::sync::Notify::new());
+    let gate_blobs_list = Arc::new(AtomicBool::new(false));
     let gated = Arc::new(GatedObjectStore {
         inner: memory.clone(),
         list_entered: list_entered.clone(),
         list_release: list_release.clone(),
-        gate_blobs_list: true,
+        gate_blobs_list: Arc::clone(&gate_blobs_list),
     });
     let store = Arc::new(SnowStore::new_with_clock(
         gated.clone(),
@@ -1180,6 +1185,7 @@ async fn gc_serializes_with_flake_lock_and_concurrent_pin_cannot_be_swept() {
         .snow_path;
     let candidate_key = candidate.s3_key();
     clock.advance_secs(100);
+    gate_blobs_list.store(true, Ordering::Release);
 
     let gc_store = Arc::clone(&store);
     let gc_handle = tokio::spawn(async move { gc_store.gc(GcOptions::default()).await });
@@ -1250,7 +1256,10 @@ async fn missing_active_flake_fails_closed_for_gc_and_scrub() {
     env.memory.delete_object(ACTIVE_FLAKE_KEY).await.unwrap();
 
     let gc_result = env.store.gc(GcOptions::default()).await;
-    assert!(matches!(gc_result, Err(StorageError::InvalidState(_))));
+    assert!(matches!(
+        gc_result,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
     assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
     assert!(env.memory.contains(blob_key.s3_key()));
     assert!(env.memory.contains(snow_path.s3_key()));
@@ -1259,7 +1268,10 @@ async fn missing_active_flake_fails_closed_for_gc_and_scrub() {
     assert!(env.memory.contains(&staging_key));
 
     let scrub_result = env.store.scrub().await;
-    assert!(matches!(scrub_result, Err(StorageError::InvalidState(_))));
+    assert!(matches!(
+        scrub_result,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
 
     // Opt-in allow_empty_root permits GC to proceed.
     let report = env
@@ -1691,6 +1703,146 @@ async fn pin_rejects_mixed_age_missing_blob_dependency_without_mutating_flake() 
 }
 
 #[tokio::test]
+async fn missing_active_flake_with_history_fails_closed_for_read_queries() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_data = b"flake history read guard blob";
+    let blob_key = upload_blob(&env, blob_data).await;
+    let snow_one = put_manifest(
+        &env,
+        &manifest_with_blob("read-guard-one", &blob_key, blob_data.len() as u64),
+    )
+    .await;
+    let flake = env.store.pin_object(snow_one.clone(), 0).await.unwrap();
+    assert_eq!(flake.generation, 1);
+    let history: Vec<String> = env
+        .memory
+        .keys()
+        .into_iter()
+        .filter(|key| key.starts_with(FLAKE_HISTORY_PREFIX))
+        .collect();
+    assert!(!history.is_empty());
+
+    env.memory.delete_object(ACTIVE_FLAKE_KEY).await.unwrap();
+
+    assert!(matches!(
+        env.store.get_flake().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.get_flake_history().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.compute_referrers(&snow_one).await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.live_snow_paths().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+
+    // A genuinely uninitialized archive (no active flake and no history) still
+    // behaves as an empty generation-0 archive.
+    let empty_env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let (empty_flake, empty_etag) = empty_env.store.get_flake().await.unwrap();
+    assert_eq!(empty_flake.generation, 0);
+    assert!(empty_flake.pinned_trees.is_empty());
+    assert!(empty_flake.pinned_objects.is_empty());
+    assert!(empty_etag.is_none());
+    assert!(empty_env
+        .store
+        .get_flake_history()
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(empty_env
+        .store
+        .compute_referrers(&snow_one)
+        .await
+        .unwrap()
+        .is_empty());
+    assert!(empty_env.store.live_snow_paths().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn derive_object_cascade_multi_step_parent_id_chain() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_v1 = upload_blob(&env, b"chain leaf v1").await;
+    let leaf_manifest_v1 = manifest_with_blob("chain-leaf-v1", &blob_v1, 13);
+    let leaf_v1 = put_manifest(&env, &leaf_manifest_v1).await;
+    let root_v1 = put_manifest(
+        &env,
+        &manifest_with_refs("chain-root-v1", &[("leaf", &leaf_v1)]),
+    )
+    .await;
+
+    let tree_v1 = make_tree(
+        "chain-main",
+        "main",
+        &[("/root", &root_v1)],
+        TreeCompression::None,
+    );
+    let tree_v1_key = env.store.put_tree(&tree_v1).await.unwrap().tree_key;
+    let flake1 = env
+        .store
+        .pin_tree("main", 0, tree_v1_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(flake1.generation, 1);
+
+    let blob_v2 = upload_blob(&env, b"chain leaf v2").await;
+    let leaf_manifest_v2 = manifest_with_blob("chain-leaf-v2", &blob_v2, 13);
+    let leaf_v2 = leaf_manifest_v2.snow_path().unwrap();
+    let cascade_v2 = env
+        .store
+        .derive_object_cascade(&leaf_v1, &leaf_manifest_v2, 1, Some(&["main".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(cascade_v2.flake.generation, 2);
+    let tree_v2_key = cascade_v2.updated_trees["main"].clone();
+    assert_ne!(tree_v2_key, tree_v1_key);
+    let tree_v2 = env.store.get_tree(&tree_v2_key).await.unwrap();
+    assert_eq!(
+        tree_v2.header.parent_id,
+        Some(tree_v1_key.as_str().to_string())
+    );
+    assert_ne!(
+        tree_v2.header.parent_id,
+        Some(tree_v2.header.id.clone()),
+        "derived snapshot must not self-reference its tree id"
+    );
+
+    let blob_v3 = upload_blob(&env, b"chain leaf v3").await;
+    let leaf_manifest_v3 = manifest_with_blob("chain-leaf-v3", &blob_v3, 13);
+    let cascade_v3 = env
+        .store
+        .derive_object_cascade(&leaf_v2, &leaf_manifest_v3, 2, Some(&["main".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(cascade_v3.flake.generation, 3);
+    let tree_v3_key = cascade_v3.updated_trees["main"].clone();
+    assert_ne!(tree_v3_key, tree_v2_key);
+    let tree_v3 = env.store.get_tree(&tree_v3_key).await.unwrap();
+    assert_eq!(
+        tree_v3.header.parent_id,
+        Some(tree_v2_key.as_str().to_string())
+    );
+    assert_ne!(
+        tree_v3.header.parent_id,
+        Some(tree_v3.header.id.clone()),
+        "derived snapshot must not self-reference its tree id"
+    );
+    assert_eq!(
+        tree_v2.header.parent_id.as_deref(),
+        Some(tree_v1_key.as_str())
+    );
+    assert_eq!(
+        tree_v3.header.parent_id.as_deref(),
+        Some(tree_v2_key.as_str())
+    );
+}
+
+#[tokio::test]
 async fn missing_active_flake_with_history_refuses_implicit_reinitialization() {
     let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
     let blob_data = b"flake history guard blob";
@@ -1718,11 +1870,144 @@ async fn missing_active_flake_with_history_refuses_implicit_reinitialization() {
 
     env.memory.delete_object(ACTIVE_FLAKE_KEY).await.unwrap();
     let result = env.store.pin_object(snow_two, 0).await;
-    assert!(matches!(result, Err(StorageError::InvalidState(_))));
+    assert!(matches!(result, Err(StorageError::MissingActiveFlake(_))));
     assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
     for key in &history {
         assert!(env.memory.contains(key));
     }
+}
+
+#[tokio::test]
+async fn missing_active_flake_with_history_deleted_fails_closed_for_all_paths() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_data = b"missing active flake without history";
+    let blob_key = upload_blob(&env, blob_data).await;
+    let snow_one = put_manifest(
+        &env,
+        &manifest_with_blob("no-history-one", &blob_key, blob_data.len() as u64),
+    )
+    .await;
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "no-history-tree",
+            "main",
+            &[("/x", &snow_one)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    env.store
+        .pin_tree("main", 0, tree_key.clone())
+        .await
+        .unwrap();
+    let snow_two = put_manifest(
+        &env,
+        &manifest_with_blob("no-history-two", &blob_key, blob_data.len() as u64),
+    )
+    .await;
+    env.store.pin_object(snow_two, 1).await.unwrap();
+
+    let history: Vec<String> = env
+        .memory
+        .keys()
+        .into_iter()
+        .filter(|key| key.starts_with(FLAKE_HISTORY_PREFIX))
+        .collect();
+    assert!(!history.is_empty());
+    env.memory.delete_object(ACTIVE_FLAKE_KEY).await.unwrap();
+    for key in &history {
+        env.memory.delete_object(key).await.unwrap();
+    }
+    assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
+    assert!(env
+        .memory
+        .keys()
+        .iter()
+        .all(|key| !key.starts_with(FLAKE_HISTORY_PREFIX)));
+    // Only blobs/, meta/objects/, and meta/trees/ remain.
+    assert!(env.memory.contains(blob_key.s3_key()));
+    assert!(env.memory.contains(snow_one.s3_key()));
+    assert!(env.memory.contains(tree_key.as_str()));
+
+    assert!(matches!(
+        env.store.get_flake().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.get_flake_history().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.compute_referrers(&snow_one).await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.live_snow_paths().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.pin_object(snow_one.clone(), 0).await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.gc(GcOptions::default()).await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    assert!(matches!(
+        env.store.scrub().await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+    let new_blob_data = b"new blob must fail closed";
+    let new_blob_key = BlobKey::from_bytes(new_blob_data);
+    assert!(matches!(
+        env.store
+            .put_blob_with_key(&new_blob_key, Bytes::from_static(new_blob_data))
+            .await,
+        Err(StorageError::MissingActiveFlake(_))
+    ));
+}
+
+#[tokio::test]
+async fn brand_new_empty_archive_initializes_generation_zero_flake_on_first_admission() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let (empty_flake, empty_etag) = env.store.get_flake().await.unwrap();
+    assert_eq!(empty_flake.generation, 0);
+    assert!(empty_flake.pinned_trees.is_empty());
+    assert!(empty_flake.pinned_objects.is_empty());
+    assert!(empty_etag.is_none());
+    assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
+
+    let blob_data = b"first archive admission blob";
+    let blob_key = upload_blob(&env, blob_data).await;
+    assert!(env.memory.contains(ACTIVE_FLAKE_KEY));
+    let raw = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+    let persisted = SnowFlake::from_bytes(&raw).unwrap();
+    assert_eq!(persisted.generation, 0);
+    assert!(persisted.pinned_trees.is_empty());
+    assert!(persisted.pinned_objects.is_empty());
+    assert_eq!(persisted.updated_at, base_time());
+
+    let snow_path = put_manifest(
+        &env,
+        &manifest_with_blob("first-admission", &blob_key, blob_data.len() as u64),
+    )
+    .await;
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "first-admission-tree",
+            "main",
+            &[("/first", &snow_path)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    let flake = env.store.pin_tree("main", 0, tree_key).await.unwrap();
+    assert_eq!(flake.generation, 1);
+    assert!(flake.pinned_trees.contains_key("main"));
 }
 
 struct ChunkSplittingStore {
@@ -2008,7 +2293,7 @@ async fn streaming_upload_uses_s3_uploads_parts_and_inline_fast_path() {
     assert!(
         recorded_after_small
             .iter()
-            .all(|key| key.starts_with(BLOBS_PREFIX)),
+            .all(|key| key.starts_with(BLOBS_PREFIX) || key == ACTIVE_FLAKE_KEY),
         "unexpected keys for inline upload: {recorded_after_small:?}"
     );
     assert!(!has_uploads_key(&memory));
@@ -2274,7 +2559,10 @@ async fn derive_object_cascade_rewrites_dag_trees_and_direct_pins_atomically() {
     let new_tree = env.store.get_tree(&new_tree_key).await.unwrap();
     assert_eq!(new_tree.header.id, "tree-main");
     assert_eq!(new_tree.header.name, "main");
-    assert_eq!(new_tree.header.parent_id.as_deref(), Some("tree-main"));
+    assert_eq!(
+        new_tree.header.parent_id.as_deref(),
+        Some(old_tree_key.as_str())
+    );
     assert_eq!(new_tree.header.timestamp, base_time());
     assert_eq!(new_tree.header.compression, TreeCompression::None);
     assert_eq!(new_tree.entries.get("/root"), Some(&new_root));
@@ -3328,13 +3616,20 @@ async fn pin_tree_rejects_empty_tree_id_without_mutating_active_flake() {
         .unwrap()
         .tree_key;
 
-    // With no active flake, an empty tree_id must fail before creating one.
+    // Archive admission already initialized an explicit generation-0 flake.
+    let flake_before = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+    assert_eq!(SnowFlake::from_bytes(&flake_before).unwrap().generation, 0);
+
+    // An empty tree_id must fail without mutating meta/snow.flake.
     let result = env.store.pin_tree("", 0, tree_key.clone()).await;
     assert!(matches!(
         result,
         Err(StorageError::Core(CoreError::Validation))
     ));
-    assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_before
+    );
 
     // With an existing active flake, meta/snow.flake stays byte-for-byte intact.
     env.store

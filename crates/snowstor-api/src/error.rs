@@ -100,6 +100,9 @@ impl ApiError {
                 StorageError::PayloadTooLarge { .. } => {
                     (StatusCode::PAYLOAD_TOO_LARGE, "payload_too_large")
                 }
+                StorageError::MissingActiveFlake(_) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "missing_active_flake")
+                }
                 StorageError::Http(_) | StorageError::S3Status { .. } | StorageError::Io(_) => {
                     (StatusCode::INTERNAL_SERVER_ERROR, "storage_error")
                 }

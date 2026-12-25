@@ -548,6 +548,43 @@ impl SnowStore {
         Ok(response.etag)
     }
 
+    /// Ensure an explicit generation-0 active `meta/snow.flake` exists before
+    /// the first archive object is admitted.
+    ///
+    /// A brand-new, completely empty archive gets an explicit generation-0
+    /// flake written with `If-None-Match: *`. If `meta/snow.flake` is missing
+    /// while any archive data or history already exists, this fails closed with
+    /// [`StorageError::MissingActiveFlake`] instead of silently reinitializing.
+    async fn ensure_active_flake_initialized(&self) -> StorageResult<()> {
+        if self.store.head_object(ACTIVE_FLAKE_KEY).await?.is_some() {
+            return Ok(());
+        }
+        let _guard = self.flake_lock.lock().await;
+        if self.store.head_object(ACTIVE_FLAKE_KEY).await?.is_some() {
+            return Ok(());
+        }
+        if self.archive_prefixes_have_objects().await? {
+            return Err(StorageError::MissingActiveFlake(
+                "active meta/snow.flake is missing while archive data or history exists"
+                    .to_string(),
+            ));
+        }
+        let empty = SnowFlake::empty(self.current_time());
+        let bytes = empty.canonical_bytes()?;
+        match self
+            .put_mutable_bytes(
+                ACTIVE_FLAKE_KEY,
+                Bytes::from(bytes),
+                "application/json",
+                PutCondition::IfNoneMatchStar,
+            )
+            .await
+        {
+            Ok(_) | Err(StorageError::PreconditionFailed(_)) => Ok(()),
+            Err(err) => Err(err),
+        }
+    }
+
     // ---------------------------------------------------------------------
     // Blobs
     // ---------------------------------------------------------------------
@@ -567,6 +604,7 @@ impl SnowStore {
             });
         }
         let size = data.len() as u64;
+        self.ensure_active_flake_initialized().await?;
         let deduplicated = self
             .put_immutable_bytes(
                 &key.s3_key(),
@@ -597,6 +635,7 @@ impl SnowStore {
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
     {
+        self.ensure_active_flake_initialized().await?;
         let staged = self.stage_stream_to_s3(stream, max_bytes).await?;
         let size = match &staged {
             StagedPayload::Inline { size, .. } | StagedPayload::S3Parts { size, .. } => *size,
@@ -791,6 +830,10 @@ impl SnowStore {
                 actual: actual_hex,
             });
         }
+        if let Err(err) = self.ensure_active_flake_initialized().await {
+            self.cleanup_staged_parts(&parts).await;
+            return Err(err);
+        }
         match inline_bytes {
             Some(bytes) => {
                 self.put_immutable_bytes(
@@ -860,6 +903,7 @@ impl SnowStore {
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
     {
+        self.ensure_active_flake_initialized().await?;
         let staged = self.stage_stream_to_s3(stream, max_bytes).await?;
         let digest_bytes = match &staged {
             StagedPayload::Inline { digest_bytes, .. }
@@ -1204,6 +1248,7 @@ impl SnowStore {
 
     /// Validate, deduplicate-check, and persist a manifest.
     pub async fn put_manifest(&self, manifest: &Manifest) -> StorageResult<ManifestPutResult> {
+        self.ensure_active_flake_initialized().await?;
         let (result, _loaded) = self
             .put_manifest_with_known_graph(manifest, BTreeMap::new())
             .await?;
@@ -1294,6 +1339,13 @@ impl SnowStore {
 
     /// Persist an immutable `FsTree` snapshot.
     pub async fn put_tree(&self, tree: &FsTree) -> StorageResult<TreePutResult> {
+        self.ensure_active_flake_initialized().await?;
+        self.put_tree_inner(tree).await
+    }
+
+    /// Persist an immutable `FsTree` snapshot without re-initializing the
+    /// active flake (callers must already hold `flake_lock` or have ensured it).
+    async fn put_tree_inner(&self, tree: &FsTree) -> StorageResult<TreePutResult> {
         let (persisted, tree_key) = tree.serialize_persisted()?;
         for snow_path in tree.entries.values() {
             if self.store.head_object(&snow_path.s3_key()).await?.is_none() {
@@ -1372,26 +1424,29 @@ impl SnowStore {
         }
     }
 
-    /// Load the active flake for a mutating operation.
+    /// Load the active flake, treating only a genuinely uninitialized archive
+    /// as an empty generation-0 flake.
     ///
-    /// A genuinely new archive (no active flake and no retained history) is
-    /// initialized as generation 0. If `meta/snow.flake` is missing while any
-    /// historical flake object exists, fail closed rather than silently
-    /// reinitializing the archive at generation 0.
-    async fn load_active_flake_for_mutation(&self) -> StorageResult<(SnowFlake, Option<String>)> {
+    /// If `meta/snow.flake` is missing while any historical flake object
+    /// exists, fail closed rather than silently treating the archive as empty.
+    async fn load_active_flake_or_empty(&self) -> StorageResult<(SnowFlake, Option<String>)> {
         match self.load_flake_optional().await? {
             Some(found) => Ok(found),
             None => {
-                let history = self.store.list_objects(FLAKE_HISTORY_PREFIX).await?;
-                if !history.is_empty() {
-                    return Err(StorageError::InvalidState(
-                        "active meta/snow.flake is missing while flake history exists; refusing implicit reinitialization"
+                if self.archive_prefixes_have_objects().await? {
+                    return Err(StorageError::MissingActiveFlake(
+                        "active meta/snow.flake is missing while archive data or history exists"
                             .to_string(),
                     ));
                 }
                 Ok((SnowFlake::empty(self.current_time()), None))
             }
         }
+    }
+
+    /// Load the active flake for a mutating operation.
+    async fn load_active_flake_for_mutation(&self) -> StorageResult<(SnowFlake, Option<String>)> {
+        self.load_active_flake_or_empty().await
     }
 
     /// Verify the complete reachable manifest and blob dependency closure of
@@ -1538,12 +1593,10 @@ impl SnowStore {
         Ok((visited.into_iter().collect(), blobs))
     }
 
-    /// Fetch the active `SnowFlake` and its ETag, or an empty flake if absent.
+    /// Fetch the active `SnowFlake` and its ETag, or an empty generation-0
+    /// flake only for a genuinely uninitialized archive.
     pub async fn get_flake(&self) -> StorageResult<(SnowFlake, Option<String>)> {
-        match self.load_flake_optional().await? {
-            Some(found) => Ok(found),
-            None => Ok((SnowFlake::empty(self.current_time()), None)),
-        }
+        self.load_active_flake_or_empty().await
     }
 
     /// Return the retained history entries from the active flake.
@@ -1777,8 +1830,8 @@ impl SnowStore {
     /// directly or transitively references `old_path` is rewritten bottom-up to
     /// reference the new child. Any target tree containing a replaced root is
     /// snapshotted as a new immutable `FsTree` (with `parent_id` pointing at the
-    /// previous tree id), and the active `SnowFlake` is advanced by one
-    /// generation atomically under the flake lock.
+    /// previous immutable `TreeKey`), and the active `SnowFlake` is advanced by
+    /// one generation atomically under the flake lock.
     ///
     /// `derived_objects` contains only newly derived ancestors and excludes the
     /// direct `old_path -> new_path` mapping.
@@ -1808,18 +1861,18 @@ impl SnowStore {
             None => current.pinned_trees.keys().cloned().collect(),
         };
 
-        let mut target_trees: BTreeMap<String, FsTree> = BTreeMap::new();
+        let mut target_trees: BTreeMap<String, (TreeKey, FsTree)> = BTreeMap::new();
         for tree_id in &target_tree_ids {
             let pinned = current
                 .pinned_trees
                 .get(tree_id)
                 .ok_or_else(|| StorageError::NotFound(format!("pinned tree {tree_id}")))?;
             let tree = self.get_tree(&pinned.tree_key).await?;
-            target_trees.insert(tree_id.clone(), tree);
+            target_trees.insert(tree_id.clone(), (pinned.tree_key.clone(), tree));
         }
 
         let mut root_set: BTreeSet<SnowPath> = BTreeSet::new();
-        for tree in target_trees.values() {
+        for (_, tree) in target_trees.values() {
             for snow_path in tree.entries.values() {
                 root_set.insert(snow_path.clone());
             }
@@ -1883,7 +1936,7 @@ impl SnowStore {
 
         let now = self.current_time();
         let mut rewritten_trees: Vec<(String, FsTree)> = Vec::new();
-        for (tree_id, old_tree) in &target_trees {
+        for (tree_id, (old_tree_key, old_tree)) in &target_trees {
             let has_replacement = old_tree
                 .entries
                 .values()
@@ -1904,7 +1957,7 @@ impl SnowStore {
                     schema_version: old_tree.header.schema_version,
                     id: old_tree.header.id.clone(),
                     name: old_tree.header.name.clone(),
-                    parent_id: Some(old_tree.header.id.clone()),
+                    parent_id: Some(old_tree_key.as_str().to_string()),
                     timestamp: now,
                     compression: old_tree.header.compression,
                 },
@@ -1960,7 +2013,7 @@ impl SnowStore {
 
         let mut updated_trees: BTreeMap<String, TreeKey> = BTreeMap::new();
         for (tree_id, new_tree) in rewritten_trees {
-            let put_tree = self.put_tree(&new_tree).await?;
+            let put_tree = self.put_tree_inner(&new_tree).await?;
             updated_trees.insert(tree_id, put_tree.tree_key);
         }
         for (tree_id, new_tree_key) in &updated_trees {
@@ -2005,9 +2058,7 @@ impl SnowStore {
 
     /// Compute direct referrers of `target` across active Flake roots.
     pub async fn compute_referrers(&self, target: &SnowPath) -> StorageResult<BTreeSet<SnowPath>> {
-        let Some((active, _etag)) = self.load_flake_optional().await? else {
-            return Ok(BTreeSet::new());
-        };
+        let (active, _etag) = self.load_active_flake_or_empty().await?;
         let (direct_objects, _trees) = self
             .root_direct_objects(std::slice::from_ref(&active))
             .await?;
@@ -2021,7 +2072,13 @@ impl SnowStore {
 
     /// Return all live snow paths reachable from active and retained roots.
     pub async fn live_snow_paths(&self) -> StorageResult<BTreeSet<SnowPath>> {
-        let (_active, _history, flakes) = self.load_root_flakes_detailed().await?;
+        let (active, _history, flakes) = self.load_root_flakes_detailed().await?;
+        if active.is_none() && self.archive_prefixes_have_objects().await? {
+            return Err(StorageError::MissingActiveFlake(
+                "active meta/snow.flake is missing while archive data or history exists"
+                    .to_string(),
+            ));
+        }
         let (direct_objects, _trees) = self.root_direct_objects(&flakes).await?;
         if direct_objects.is_empty() {
             return Ok(BTreeSet::new());
