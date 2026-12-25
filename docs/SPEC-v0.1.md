@@ -1,0 +1,296 @@
+# SnowStor v0.1 Technical Specification (Frozen Contract)
+
+> Authoritative design principles: `docs/README.md` Section 1.
+> Status: Frozen v0.1 implementation contract covering all Section 6 decisions.
+
+---
+
+## 1. Scope & Architecture Boundaries
+
+- **v0.1 Required Core**: S3 storage layer (`meta/`, `blobs/`, `.uploads/`), content-addressed `Blob` / `SnowPath` / `Manifest` (`Snow Object`) / `FsTree` / `SnowFlake` + versioned history retention, on-demand `Referrers` & `Closure`, single-user unauthenticated RESTful API (HTTP/1.1, HTTP/2 h2c & TLS ALPN, HTTP/3 QUIC + `Alt-Svc`), `snow` CLI, safe Mark-and-Sweep GC (with Flake + N-version history root union & grace period), and integrity scrubbing.
+- **v0.1 Reserved Sidecar Hooks**: Local SQLite sidecar (`WAL` + `synchronous=FULL`) for passive ingestion cues and reserved semantic/async state tables (`todo = live_snow_paths - processed_set`, no MQ), plus `VectorStore` trait & config placeholder for future SeaweedFS S3 Vector Buckets (`weed-vector`). Sidecar data NEVER modifies core objects, NEVER participates in Digests, and NEVER participates in GC.
+- **Phase 2+ (Explicitly Deferred)**: Autonomous read-only exploration agent, `libarchive`/`bsdtar` streaming archive scanner, LLM descriptions / embeddings / vector retrieval, OCR/Whisper/VLM, Human-in-the-Loop, WebDAV / `rclone mount`.
+
+---
+
+## 2. S3 Physical Layout & Key Formats
+
+All keys live under a single configured S3 bucket `<bucket>`:
+
+| Prefix | Media Tier | Contents |
+|---|---|---|
+| `meta/` | NVMe Mirror | Manifests, FS Trees, `Snow Flake` (`meta/snow.flake`) and versioned Flake history (`meta/flake-history/`) |
+| `blobs/` | SATA HDD | Immutable raw file byte streams (`blobs/sha256-<64-lower-hex>`) |
+| `.uploads/` | SATA HDD (bucket-level `/buckets/<bucket>/.uploads`) | Temporary staging objects for non-seekable streaming uploads / multipart parts |
+
+### 2.1 Algorithm Prefix & `SnowPath`
+
+- **Hash algorithm**: `sha256` (lowercase 64-character hex digest).
+- **Blob key**: `blobs/sha256-<hex>` (algorithm prefix separated by `-`; no byte length appended).
+- **`SnowPath`**: `sha256-<hex>-<encoded_name>`
+  - `<hex>` is the 64-char lowercase SHA-256 of the canonical serialized Manifest bytes.
+  - `<encoded_name>` is UTF-8 percent-encoded (RFC 3986 unreserved `A-Za-z0-9._~-` kept literal; all other bytes including `/`, `:`, whitespace, non-ASCII percent-encoded with uppercase hex). Empty names are rejected.
+  - `SnowPath` MUST NOT contain `/`, `..`, `:`, or NUL bytes.
+- **Manifest S3 key**: `meta/objects/<snow_path>.manifest.json`
+- **FS Tree S3 key**:
+  - Uncompressed JSONL: `meta/trees/sha256-<hex>.jsonl`
+  - Compressed JSONL: `meta/trees/sha256-<hex>.jsonl.zst`
+  - Note: `<hex>` is ALWAYS the SHA-256 of the **exact persisted S3 object bytes** so read/scrub verification always checks `sha256(persisted_bytes) == key_hash_segment`.
+- **Snow Flake S3 keys**:
+  - Active mutable root: `meta/snow.flake`
+  - Immutable versioned history copy: `meta/flake-history/v<generation:020>-sha256-<hex>.flake.json` (written BEFORE replacing `meta/snow.flake`).
+
+---
+
+## 3. Deterministic Serialization & Data Models
+
+### 3.1 Canonical JSON (RFC 8785 Style)
+
+All Manifests and Snow Flakes are serialized to canonical UTF-8 JSON:
+- Object keys sorted lexicographically by UTF-8 / UTF-16 code units (ASCII field names in all schema types ensure identical ordering).
+- Compact formatting (no insignificant whitespace, no trailing newline).
+- Integer timestamps (`i64` nanoseconds or seconds since Unix epoch) and integer sizes (`u64`); no floating-point numbers in core models.
+- `schema_version` field is mandatory (`1` for v0.1).
+
+### 3.2 `Manifest` (`Snow Object`)
+
+```json
+{
+  "contents": {
+    "dir/empty": {
+      "kind": "dir",
+      "metadata": { "mode": 493, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 }
+    },
+    "dir/file.txt": {
+      "blob": "sha256-<hex>",
+      "kind": "file",
+      "metadata": {
+        "acl": [],
+        "atime_ns": null,
+        "gid": 1000,
+        "mode": 420,
+        "mtime_ns": 1700000000000000000,
+        "uid": 1000,
+        "xattr": {}
+      },
+      "size": 12
+    },
+    "dir/hardlink.txt": {
+      "hardlink_target": "dir/file.txt",
+      "kind": "hardlink",
+      "metadata": { "mode": 420, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 }
+    },
+    "dir/sym": {
+      "kind": "symlink",
+      "metadata": { "mode": 511, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 },
+      "symlink_target": "file.txt"
+    }
+  },
+  "metadata": {
+    "acl": [],
+    "gid": 1000,
+    "mode": 493,
+    "mtime_ns": 1700000000000000000,
+    "uid": 1000,
+    "xattr": {}
+  },
+  "name": "original-display-name",
+  "references": {
+    "sub/dep": "sha256-<child-hex>-dep"
+  },
+  "schema_version": 1
+}
+```
+
+Rules:
+- All relative paths in `contents` and `references` are normalized POSIX relative paths: MUST NOT start with `/`, MUST NOT contain `..`, `.`, empty segments (`//`), or NUL bytes.
+- `xattr` maps UTF-8 attribute name -> base64-encoded raw bytes.
+- `acl` stores string entries (e.g. POSIX ACL textual entries when present).
+- `references` MUST form an acyclic DAG (cycle check enforced on manifest submission and during closure/referrer traversal).
+- `Manifest` Digest = `sha256(canonical_json_bytes(manifest))`.
+- **Export safety & non-root POSIX metadata policy**:
+  - Every exported path is validated to remain strictly within the target export root (no traversal, never follow symlinks during write).
+  - Ordinary files are written first and verified against `blob` SHA-256 before restoring hardlinks/symlinks/directory modes.
+  - `mode`, `mtime`, symlinks, hardlinks, empty dirs, and `user.*` xattrs are restored on a best-effort basis with explicit structured reporting; `uid`/`gid` (`chown`) and privileged ACLs are applied when permitted (e.g., root) and recorded as non-fatal `unprivileged_metadata_skipped` warnings when running unprivileged (never silently losing fields from Manifest).
+
+### 3.3 `FsTree` (Flat Sorted JSONL)
+
+- Line 1 (header JSON object, canonical keys):
+  ```json
+  {"compression":"none","id":"<tree_id>","name":"<tree_name>","parent_id":null,"schema_version":1,"timestamp":"2026-12-24T00:00:00Z"}
+  ```
+- Lines 2..N (sorted strictly in ascending lexicographical byte order of `virtual_path`, no duplicate `virtual_path`):
+  ```json
+  ["/photos/2026/trip","sha256-<hex>-trip"]
+  ```
+- Optional `zstd` compression uses deterministic fixed compression level `3` (standard zstd frame).
+- Tree ID / key digest is `sha256(persisted_bytes)`.
+- `diff(tree_a, tree_b)` computes deterministic `added`, `removed`, and `modified` virtual path entries.
+
+### 3.4 `SnowFlake` (`meta/snow.flake`)
+
+```json
+{
+  "generation": 1,
+  "history": [
+    {
+      "flake_key": "meta/flake-history/v00000000000000000001-sha256-<hex>.flake.json",
+      "generation": 1,
+      "timestamp": "2026-12-24T00:00:00Z"
+    }
+  ],
+  "pinned_objects": {
+    "sha256-<hex>-raw": {
+      "pinned_at": "2026-12-24T00:00:00Z"
+    }
+  },
+  "pinned_trees": {
+    "main": {
+      "generation": 1,
+      "history": [
+        {
+          "generation": 1,
+          "timestamp": "2026-12-24T00:00:00Z",
+          "tree_key": "meta/trees/sha256-<hex>.jsonl"
+        }
+      ],
+      "tree_key": "meta/trees/sha256-<hex>.jsonl"
+    }
+  },
+  "schema_version": 1,
+  "updated_at": "2026-12-24T00:00:00Z"
+}
+```
+
+Rules:
+- Every mutation to `Snow Flake` increments `generation` by 1, writes the immutable history snapshot to `meta/flake-history/v<gen:020>-sha256-<hex>.flake.json` FIRST, trims the `history` retention window to the most recent `flake_history_retention` (default `20`, configurable) entries, and then replaces `meta/snow.flake`.
+- Concurrency protection: server-side single-writer `tokio::sync::Mutex` PLUS S3 `If-Match: <etag>` optimistic lock according to `conditional_writes` (`auto` | `require` | `off`, default `auto`).
+- Rollback to any retained historical generation `G` creates a new monotonically increasing generation `current + 1` whose `pinned_trees` and `pinned_objects` are restored from history generation `G` (preserving linear history and ETag safety).
+
+---
+
+## 4. S3 Integrity, Capability Probing & Streaming Uploads
+
+- **Checksum header**: PUT requests attach `x-amz-checksum-sha256: <base64(sha256)>` (and `x-amz-content-sha256: <hex>`).
+- **Conditional writes (`conditional_writes = auto | require | off`, default `auto`)**:
+  - Immutable objects (`blobs/`, `meta/objects/`, `meta/trees/`, `meta/flake-history/`): send `If-None-Match: *`. If server returns `412 Precondition Failed`, verify existing object digest matches expected SHA-256 (dedup success) or return integrity error.
+  - Mutable root (`meta/snow.flake`): send `If-Match: <prev_etag>` when updating an existing flake (or `If-None-Match: *` on initial creation).
+  - In `auto` mode, on startup or first write, probe SeaweedFS S3 support for `x-amz-checksum-sha256`, `If-None-Match`, and `If-Match`, record exact probe results in structured logs & `/v1/health`, and fall back with explicit warnings if a specific header is unsupported while preserving the server-side single-writer mutex. In `require` mode, fail closed if conditional writes are unsupported.
+- **Read verification**: Every read/export/scrub recomputes SHA-256 over received bytes and compares against the key's `sha256-<hex>` segment. Any mismatch returns an immediate `IntegrityError`.
+- **Streaming Blob uploads**:
+  - Seekable files (CLI): pass 1 computes SHA-256, pass 2 streams bytes directly to API/S3 with known `sha256-<hex>`.
+  - Non-seekable streams (API `POST /v1/blobs`): stream into a temporary local spool (or `.uploads/<uuid>` staging key) while computing SHA-256 on the fly, then commit into `blobs/sha256-<hex>` with dedup check and remove temporary spool.
+
+---
+
+## 5. Safe Mark-and-Sweep GC
+
+- **Root set (100% S3-only; zero dependency on SQLite or vector store)**:
+  - Active `meta/snow.flake` **UNION** all retained history Flake copies within the retention window (`flake_history_retention`, default `20`, configurable).
+  - Every `tree_key` pinned in `pinned_trees` (both active and retained tree snapshots) and every `SnowPath` in `pinned_objects` across all root Flakes.
+- **Transitive closure**:
+  - Parse every reachable `FsTree` -> collect all referenced `SnowPath`s.
+  - Load every reachable `Manifest` -> recursively traverse `references` (cycle-safe visited set) and collect all `contents[*].blob` keys.
+- **Sweep & Grace Period**:
+  - List all keys in `blobs/`, `meta/objects/`, `meta/trees/`, `meta/flake-history/`, and `.uploads/`.
+  - Never delete `meta/snow.flake`, retained history Flakes, or any marked reachable key.
+  - Unmarked objects whose `last_modified` is within `gc_grace_period` (default `24h`, configurable, injectable clock for E2E) are protected and counted as `skipped_grace_period`.
+  - Unmarked objects older than `gc_grace_period` (including stale `.uploads/` objects and expired `flake-history/` copies outside the retention window) are deleted unless `dry_run = true`.
+
+---
+
+## 6. RESTful API (HTTP/1.1, HTTP/2, HTTP/3)
+
+- **Network & Auth**: Single-user, unauthenticated (v0.1). Default bind: `0.0.0.0` / `::` (configurable `http_bind` for plaintext HTTP/1.1 + h2c and `tls_bind` for HTTPS HTTP/1.1 + TLS ALPN HTTP/2 + UDP HTTP/3 QUIC).
+- **TLS & `Alt-Svc`**: Supports configured `tls_cert_path` / `tls_key_path`; defaults to auto-generated ephemeral self-signed certificate via `rcgen` for local/test usage. HTTPS responses emit `Alt-Svc: h3=":<tls_port>"; ma=86400`.
+- **Routes**:
+  - `GET /v1/health` — Server status, protocol ports, S3 capability probe results.
+  - `PUT /v1/blobs/{blob_key}` — Upload blob with known `sha256-<hex>` (streaming body, verified against key hash).
+  - `POST /v1/blobs` — Streaming upload without precomputed hash (spools/hashes on the fly, returns `{ blob_key, size, deduplicated }`).
+  - `HEAD /v1/blobs/{blob_key}` — Existence check.
+  - `GET /v1/blobs/{blob_key}` — Streaming download with mandatory SHA-256 verification.
+  - `POST /v1/objects` — Submit Manifest (validates canonical form, DAG acyclicity, referenced blobs exist; returns `{ snow_path, digest, manifest_key }`).
+  - `GET /v1/objects/{snow_path}` — Fetch & verify Manifest.
+  - `GET /v1/objects/{snow_path}/closure` — On-demand transitive closure (`Vec<SnowPath>` + `Vec<BlobKey>`).
+  - `GET /v1/objects/{snow_path}/referrers` — On-demand reverse references across active Flake roots.
+  - `POST /v1/trees` — Create immutable `FsTree` snapshot (explicit `tree_id`, optional `parent_id`, `compression: none|zstd`, entries; returns `{ tree_key, digest, entry_count }`).
+  - `GET /v1/trees/{tree_key}` — Fetch & verify `FsTree` (query `tree_key` or path param).
+  - `GET /v1/trees/diff?from=<tree_key_a>&to=<tree_key_b>` — Diff two `FsTree` snapshots.
+  - `GET /v1/flake` — Fetch current `SnowFlake` + ETag.
+  - `GET /v1/flake/history` — List retained historical Flake versions.
+  - `POST /v1/flake/trees/{tree_id}` — Advance/pin tree snapshot (requires explicit `expected_generation` / `generation` and `tree_key`).
+  - `DELETE /v1/flake/trees/{tree_id}` — Unpin a tree from active Flake (requires `expected_generation`).
+  - `POST /v1/flake/pins` — Direct-pin an unclassified `SnowPath` (requires `expected_generation`).
+  - `DELETE /v1/flake/pins/{snow_path}` — Unpin a direct-pinned `SnowPath` (requires `expected_generation`).
+  - `POST /v1/flake/rollback` — Rollback active Flake to a retained historical `target_generation` (requires `expected_generation`).
+  - `POST /v1/gc` — Trigger Mark-and-Sweep GC (`dry_run`, optional `grace_period_secs` override; returns full mark/sweep report).
+  - `POST /v1/scrub` — On-demand integrity scrub verifying persisted bytes against key SHA-256 digests.
+  - `POST /v1/sidecar/cues` / `GET /v1/sidecar/cues/{snow_path}` / `GET /v1/sidecar/todo` — Optional sidecar SQLite query/write endpoints.
+
+---
+
+## 7. Local SQLite Sidecar Schema & `VectorStore` Trait
+
+SQLite connection MUST enable:
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA synchronous = FULL;
+PRAGMA foreign_keys = ON;
+```
+
+Tables:
+1. `passive_cues`:
+   - `id INTEGER PRIMARY KEY AUTOINCREMENT`
+   - `snow_path TEXT NOT NULL`
+   - `source_host TEXT NOT NULL`
+   - `original_abs_path TEXT NOT NULL`
+   - `mtime_min_ns INTEGER`
+   - `mtime_max_ns INTEGER`
+   - `uploaded_at TEXT NOT NULL`
+   - `total_bytes INTEGER NOT NULL`
+2. `committed_objects`:
+   - `snow_path TEXT PRIMARY KEY`
+   - `name TEXT NOT NULL`
+   - `total_bytes INTEGER NOT NULL`
+   - `committed_at TEXT NOT NULL`
+3. `semantic_state` (Phase 2+ reservation):
+   - `snow_path TEXT PRIMARY KEY`
+   - `status TEXT NOT NULL CHECK(status IN ('pending', 'low_confidence', 'confirmed', 'ignored'))`
+   - `description TEXT`
+   - `tags_json TEXT`
+   - `confidence REAL`
+   - `sample_cache_json TEXT`
+   - `updated_at TEXT NOT NULL`
+4. `fs_tree_cache` (on-demand cross-tree lookup cache):
+   - `tree_key TEXT NOT NULL`
+   - `virtual_path TEXT NOT NULL`
+   - `snow_path TEXT NOT NULL`
+   - `PRIMARY KEY (tree_key, virtual_path)`
+
+Todo queue query: given the current live `SnowPath` set from S3 (`SnowFlake` closure), returns `live_set - { snow_path in semantic_state where status IN ('confirmed', 'ignored') }` (automatically excluding GC'd objects, zero MQ).
+
+`VectorStore` trait (`snowstor-core`): reserved async interface (`upsert_embedding`, `query_similar`, `delete_embedding`) with `NoopVectorStore` default and `VectorBucketConfig` placeholder.
+
+---
+
+## 8. Runtime Configuration & Environment Variables
+
+Configuration loads in precedence: CLI flags > Environment variables > TOML config file (`--config <path>`) > Defaults.
+
+| Env Var | Config Field | Default |
+|---|---|---|
+| `SNOWSTOR_S3_ENDPOINT` | `s3.endpoint` | `http://127.0.0.1:8333` |
+| `SNOWSTOR_S3_BUCKET` | `s3.bucket` | `snowstor` |
+| `SNOWSTOR_S3_REGION` | `s3.region` | `us-east-1` |
+| `SNOWSTOR_S3_ACCESS_KEY` | `s3.access_key_id` | (empty / unsigned dev) |
+| `SNOWSTOR_S3_SECRET_KEY` | `s3.secret_access_key` | (empty / unsigned dev) |
+| `SNOWSTOR_S3_CONDITIONAL_WRITES` | `s3.conditional_writes` | `auto` (`auto\|require\|off`) |
+| `SNOWSTOR_HTTP_BIND` | `server.http_bind` | `[::]:8080` (or `0.0.0.0:8080`) |
+| `SNOWSTOR_TLS_BIND` | `server.tls_bind` | `[::]:8443` (or `0.0.0.0:8443`) |
+| `SNOWSTOR_TLS_CERT_PATH` | `server.tls_cert_path` | (auto self-signed) |
+| `SNOWSTOR_TLS_KEY_PATH` | `server.tls_key_path` | (auto self-signed) |
+| `SNOWSTOR_GC_GRACE_PERIOD_SECS` | `gc.grace_period_secs` | `86400` (24h) |
+| `SNOWSTOR_FLAKE_HISTORY_RETENTION` | `flake.history_retention` | `20` |
+| `SNOWSTOR_SQLITE_PATH` | `sidecar.sqlite_path` | `./snowstor-sidecar.sqlite` |
+
+All secret fields (`secret_access_key`) are redacted (`[REDACTED]`) in `Debug` output and logs.

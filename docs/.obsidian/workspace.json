@@ -15,7 +15,7 @@
               "state": {
                 "file": "README.md",
                 "mode": "source",
-                "source": false
+                "source": true
               },
               "icon": "lucide-file",
               "title": "README"
@@ -190,6 +190,8 @@
   },
   "active": "6499018dd2d3022b",
   "lastOpenFiles": [
+    "DEPLOYMENT-SEAWEEDFS.md",
+    "SPEC-v0.1.md",
     "README.md",
     "roadmap.md",
     "roadmap.md.bak"
