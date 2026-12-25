@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 use bytes::{Buf, Bytes, BytesMut};
 use chrono::{TimeZone, Utc};
@@ -9,8 +10,8 @@ use snowstor_api::{
     install_crypto_provider, AppState, ErrorResponse, RunningServer, ServerBindConfig,
 };
 use snowstor_core::{
-    BlobKey, ConditionalWriteMode, ContentEntry, FlakeConfig, GcConfig, NodeMetadata,
-    SCHEMA_VERSION,
+    sha256_bytes, BlobKey, ConditionalWriteMode, ContentEntry, FlakeConfig, FsTree, GcConfig,
+    NodeMetadata, SCHEMA_VERSION,
 };
 use snowstor_sidecar::SidecarDb;
 use snowstor_storage::{MemoryObjectStore, SnowStore};
@@ -66,6 +67,19 @@ async fn start_env_with_limits(max_json_body_bytes: usize, max_blob_bytes: u64) 
         sidecar,
         server,
     }
+}
+
+async fn start_plain_server(store: Arc<SnowStore>, sidecar: Option<SidecarDb>) -> RunningServer {
+    let state = AppState::new(
+        store,
+        sidecar,
+        "127.0.0.1:0".parse().expect("placeholder addr"),
+        None,
+        None,
+    );
+    RunningServer::start(state, ServerBindConfig::new("127.0.0.1:0"))
+        .await
+        .expect("start plaintext server")
 }
 
 async fn connect_h3(
@@ -175,6 +189,23 @@ async fn h3_request(
         }
     }
     (status, headers, data.freeze())
+}
+
+async fn wait_for_sidecar_condition<F>(mut condition: F)
+where
+    F: FnMut() -> bool,
+{
+    let deadline = std::time::Instant::now() + Duration::from_secs(1);
+    loop {
+        if condition() {
+            return;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "sidecar condition was not satisfied within 1s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
 }
 
 #[tokio::test]
@@ -364,6 +395,18 @@ async fn full_restful_lifecycle() {
     assert_eq!(uploaded.size, payload.len() as u64);
     assert!(!uploaded.deduplicated);
 
+    // A second POST /v1/blobs of identical bytes deduplicates with 200 OK.
+    let response = client
+        .post(format!("{base}/v1/blobs"))
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("POST /v1/blobs dedup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let dedup_post: BlobUploadResult = response.json().await.expect("POST dedup JSON");
+    assert_eq!(dedup_post.blob_key, blob_key);
+    assert!(dedup_post.deduplicated);
+
     let response = client
         .put(format!("{base}/v1/blobs/{}", blob_key.as_str()))
         .body(payload.clone())
@@ -481,6 +524,44 @@ async fn full_restful_lifecycle() {
     assert_eq!(response.status(), StatusCode::CREATED);
     let parent_put: ManifestPutResult = response.json().await.expect("parent put JSON");
     let parent_path = parent_put.snow_path.clone();
+
+    // POST /v1/objects auto-populates committed_objects in the sidecar. The
+    // sidecar write runs on a detached background task, so poll briefly for it.
+    let sidecar = env.sidecar.as_ref().expect("sidecar enabled");
+    wait_for_sidecar_condition(|| {
+        let Ok(committed_records) = sidecar.list_committed_objects() else {
+            return false;
+        };
+        committed_records.iter().any(|record| {
+            record.snow_path == child_path
+                && record.name == "child.bin"
+                && record.total_bytes == payload.len() as u64
+        }) && committed_records.iter().any(|record| {
+            record.snow_path == parent_path
+                && record.name == "parent.bin"
+                && record.total_bytes == 0
+        })
+    })
+    .await;
+    let committed_records = sidecar
+        .list_committed_objects()
+        .expect("list committed objects");
+    assert!(
+        committed_records.iter().any(|record| {
+            record.snow_path == child_path
+                && record.name == "child.bin"
+                && record.total_bytes == payload.len() as u64
+        }),
+        "child manifest should be auto-recorded in sidecar: {committed_records:?}"
+    );
+    assert!(
+        committed_records.iter().any(|record| {
+            record.snow_path == parent_path
+                && record.name == "parent.bin"
+                && record.total_bytes == 0
+        }),
+        "parent manifest should be auto-recorded in sidecar: {committed_records:?}"
+    );
 
     let response = client
         .get(format!("{base}/v1/objects/{}", child_path.as_str()))
@@ -971,6 +1052,15 @@ async fn sidecar_endpoints_return_501_when_disabled() {
     let error: ErrorResponse = response.json().await.expect("error JSON");
     assert_eq!(error.error.code, "sidecar_disabled");
 
+    let response = client
+        .post(format!("{base}/v1/sidecar/trees/cache"))
+        .send()
+        .await
+        .expect("POST sidecar trees cache");
+    assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED);
+    let error: ErrorResponse = response.json().await.expect("error JSON");
+    assert_eq!(error.error.code, "sidecar_disabled");
+
     server.shutdown().await;
 }
 
@@ -1114,10 +1204,11 @@ async fn multi_mib_blob_streams_independently_of_json_cap_over_http1_and_http3()
         Bytes::from(payload.clone()),
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::OK);
     let uploaded: BlobUploadResult = serde_json::from_slice(&body).expect("upload JSON");
     assert_eq!(uploaded.blob_key, expected_key);
     assert_eq!(uploaded.size, payload.len() as u64);
+    assert!(uploaded.deduplicated);
 
     let (status, headers, body) = h3_request(
         &mut send_request,
@@ -1299,6 +1390,848 @@ async fn raw_http_get_never_delivers_complete_corrupted_blob() {
             );
         }
     }
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn derive_object_cascades_and_rejects_stale_generation() {
+    let env = start_env().await;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", env.server.http_addr);
+
+    let child_v1_payload = b"derive child version one payload".to_vec();
+    let response = client
+        .post(format!("{base}/v1/blobs"))
+        .body(child_v1_payload.clone())
+        .send()
+        .await
+        .expect("POST child v1 blob");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let child_v1_blob: BlobUploadResult = response.json().await.expect("blob JSON");
+    let child_v1 = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "child.bin".to_string(),
+        contents: BTreeMap::from([(
+            "child.bin".to_string(),
+            ContentEntry::File {
+                blob: child_v1_blob.blob_key.clone(),
+                size: child_v1_payload.len() as u64,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    };
+    let response = client
+        .post(format!("{base}/v1/objects"))
+        .json(&child_v1)
+        .send()
+        .await
+        .expect("POST child v1 manifest");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let child_v1_put: ManifestPutResult = response.json().await.expect("child v1 put JSON");
+    let child_v1_path = child_v1_put.snow_path;
+
+    let parent_payload = b"derive parent payload".to_vec();
+    let response = client
+        .post(format!("{base}/v1/blobs"))
+        .body(parent_payload.clone())
+        .send()
+        .await
+        .expect("POST parent blob");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let parent_blob: BlobUploadResult = response.json().await.expect("parent blob JSON");
+    let parent_v1 = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "parent.bin".to_string(),
+        contents: BTreeMap::from([(
+            "parent.txt".to_string(),
+            ContentEntry::File {
+                blob: parent_blob.blob_key.clone(),
+                size: parent_payload.len() as u64,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::from([("child.bin".to_string(), child_v1_path.clone())]),
+        metadata: metadata(0o755),
+    };
+    let response = client
+        .post(format!("{base}/v1/objects"))
+        .json(&parent_v1)
+        .send()
+        .await
+        .expect("POST parent v1 manifest");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let parent_v1_put: ManifestPutResult = response.json().await.expect("parent v1 put JSON");
+    let parent_v1_path = parent_v1_put.snow_path;
+
+    let response = client
+        .post(format!("{base}/v1/trees"))
+        .json(&serde_json::json!({
+            "tree_id": "main",
+            "name": "main",
+            "parent_id": null,
+            "compression": "none",
+            "entries": { "/parent": parent_v1_path.as_str() }
+        }))
+        .send()
+        .await
+        .expect("POST tree");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let tree1_put: TreePutResult = response.json().await.expect("tree put JSON");
+    let tree1_key = tree1_put.tree_key;
+
+    let response = client
+        .post(format!("{base}/v1/flake/trees/main"))
+        .json(&serde_json::json!({
+            "expected_generation": 0,
+            "tree_key": tree1_key.as_str()
+        }))
+        .send()
+        .await
+        .expect("POST pin tree");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let child_v2_payload = b"derive child version two payload".to_vec();
+    let response = client
+        .post(format!("{base}/v1/blobs"))
+        .body(child_v2_payload.clone())
+        .send()
+        .await
+        .expect("POST child v2 blob");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    let child_v2_blob: BlobUploadResult = response.json().await.expect("blob JSON");
+    let child_v2 = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "child.bin".to_string(),
+        contents: BTreeMap::from([(
+            "child.bin".to_string(),
+            ContentEntry::File {
+                blob: child_v2_blob.blob_key.clone(),
+                size: child_v2_payload.len() as u64,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    };
+    let child_v2_path = child_v2.snow_path().expect("child v2 snow path");
+
+    let response = client
+        .post(format!(
+            "{base}/v1/objects/{}/derive",
+            child_v1_path.as_str()
+        ))
+        .json(&DeriveObjectRequest {
+            manifest: child_v2.clone(),
+            expected_generation: 1,
+            tree_ids: None,
+        })
+        .send()
+        .await
+        .expect("POST derive");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cascade: CascadeUpdateResult = response.json().await.expect("cascade JSON");
+    assert_eq!(cascade.old_path, child_v1_path);
+    assert_eq!(cascade.new_path, child_v2_path);
+    let parent_v2_path = cascade
+        .derived_objects
+        .get(&parent_v1_path)
+        .cloned()
+        .expect("parent derived object");
+    assert_eq!(cascade.derived_objects.len(), 1);
+    assert_eq!(cascade.flake.generation, 2);
+    let tree2_key = cascade
+        .updated_trees
+        .get("main")
+        .cloned()
+        .expect("updated main tree key");
+    assert_eq!(
+        cascade
+            .flake
+            .pinned_trees
+            .get("main")
+            .expect("main pinned")
+            .tree_key,
+        tree2_key
+    );
+
+    // New parent manifest references the new child.
+    let response = client
+        .get(format!("{base}/v1/objects/{}", parent_v2_path.as_str()))
+        .send()
+        .await
+        .expect("GET new parent manifest");
+    assert_eq!(response.status(), StatusCode::OK);
+    let parent_v2: Manifest = response.json().await.expect("parent v2 JSON");
+    assert_eq!(
+        parent_v2.references.get("child.bin"),
+        Some(&child_v2_path),
+        "derived parent should reference new child"
+    );
+
+    // New FsTree points at the new parent manifest.
+    let response = client
+        .get(format!("{base}/v1/trees"))
+        .query(&[("tree_key", tree2_key.as_str())])
+        .send()
+        .await
+        .expect("GET new tree");
+    assert_eq!(response.status(), StatusCode::OK);
+    let tree2: FsTree = response.json().await.expect("tree2 JSON");
+    assert_eq!(tree2.entries.get("/parent"), Some(&parent_v2_path));
+
+    // Sidecar committed records include both new child and derived parent, and
+    // the updated tree is cached in fs_tree_cache. These writes run on a
+    // detached background task, so poll briefly for them to settle.
+    let sidecar = env.sidecar.as_ref().expect("sidecar enabled");
+    wait_for_sidecar_condition(|| {
+        let Ok(committed) = sidecar.list_committed_objects() else {
+            return false;
+        };
+        let has_child = committed.iter().any(|record| {
+            record.snow_path == child_v2_path
+                && record.name == "child.bin"
+                && record.total_bytes == child_v2_payload.len() as u64
+        });
+        let has_parent = committed.iter().any(|record| {
+            record.snow_path == parent_v2_path
+                && record.name == "parent.bin"
+                && record.total_bytes == parent_payload.len() as u64
+        });
+        let has_tree = sidecar
+            .has_cached_tree(&tree2_key)
+            .expect("has_cached_tree");
+        has_child && has_parent && has_tree
+    })
+    .await;
+    let committed = sidecar
+        .list_committed_objects()
+        .expect("list committed objects");
+    assert!(committed.iter().any(|record| {
+        record.snow_path == child_v2_path
+            && record.name == "child.bin"
+            && record.total_bytes == child_v2_payload.len() as u64
+    }));
+    assert!(committed.iter().any(|record| {
+        record.snow_path == parent_v2_path
+            && record.name == "parent.bin"
+            && record.total_bytes == parent_payload.len() as u64
+    }));
+    assert!(sidecar
+        .has_cached_tree(&tree2_key)
+        .expect("has_cached_tree"));
+    assert!(sidecar
+        .list_cached_tree_keys()
+        .expect("list_cached_tree_keys")
+        .contains(&tree2_key));
+
+    // Stale expected_generation is rejected with 409 Conflict.
+    let response = client
+        .post(format!(
+            "{base}/v1/objects/{}/derive",
+            child_v1_path.as_str()
+        ))
+        .json(&DeriveObjectRequest {
+            manifest: child_v2,
+            expected_generation: 1,
+            tree_ids: None,
+        })
+        .send()
+        .await
+        .expect("POST stale derive");
+    assert_eq!(response.status(), StatusCode::CONFLICT);
+    let error: ErrorResponse = response.json().await.expect("conflict error JSON");
+    assert_eq!(error.error.code, "generation_conflict");
+
+    env.server.shutdown().await;
+}
+
+async fn setup_store_with_two_pinned_trees() -> (Arc<SnowStore>, SnowPath, TreeKey, TreeKey) {
+    let memory = MemoryObjectStore::new();
+    let store = Arc::new(SnowStore::new(
+        Arc::new(memory),
+        GcConfig::default(),
+        FlakeConfig::default(),
+        ConditionalWriteMode::Auto,
+    ));
+    let payload = b"on-demand tree cache lookup payload".to_vec();
+    let blob_key = BlobKey::from_bytes(&payload);
+    store
+        .put_blob_with_key(&blob_key, Bytes::from(payload.clone()))
+        .await
+        .expect("put blob");
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "lookup.bin".to_string(),
+        contents: BTreeMap::from([(
+            "lookup.bin".to_string(),
+            ContentEntry::File {
+                blob: blob_key,
+                size: payload.len() as u64,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    };
+    let put = store.put_manifest(&manifest).await.expect("put manifest");
+    let snow_path = put.snow_path;
+    let timestamp = Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap();
+    let tree_a = FsTree {
+        header: FsTreeHeader {
+            schema_version: SCHEMA_VERSION,
+            id: "main".to_string(),
+            name: "main".to_string(),
+            parent_id: None,
+            timestamp,
+            compression: TreeCompression::None,
+        },
+        entries: BTreeMap::from([("/docs/obj".to_string(), snow_path.clone())]),
+    };
+    let tree_a_key = store.put_tree(&tree_a).await.expect("put tree a").tree_key;
+    let tree_b = FsTree {
+        header: FsTreeHeader {
+            schema_version: SCHEMA_VERSION,
+            id: "archive".to_string(),
+            name: "archive".to_string(),
+            parent_id: None,
+            timestamp,
+            compression: TreeCompression::None,
+        },
+        entries: BTreeMap::from([("/other/obj".to_string(), snow_path.clone())]),
+    };
+    let tree_b_key = store.put_tree(&tree_b).await.expect("put tree b").tree_key;
+    store
+        .pin_tree("main", 0, tree_a_key.clone())
+        .await
+        .expect("pin main");
+    store
+        .pin_tree("archive", 1, tree_b_key.clone())
+        .await
+        .expect("pin archive");
+    (store, snow_path, tree_a_key, tree_b_key)
+}
+
+#[tokio::test]
+async fn sidecar_tree_lookup_populates_cache_on_demand_from_store() {
+    let (store, snow_path, tree_a_key, tree_b_key) = setup_store_with_two_pinned_trees().await;
+    let sidecar = SidecarDb::open_in_memory().expect("open empty sidecar");
+    assert!(sidecar
+        .list_cached_tree_keys()
+        .expect("list cached tree keys")
+        .is_empty());
+    let server = start_plain_server(Arc::clone(&store), Some(sidecar.clone())).await;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", server.http_addr);
+
+    let response = client
+        .get(format!(
+            "{base}/v1/sidecar/trees/lookup/{}",
+            snow_path.as_str()
+        ))
+        .send()
+        .await
+        .expect("GET tree lookup");
+    assert_eq!(response.status(), StatusCode::OK);
+    let locations: Vec<CachedTreeLocation> = response.json().await.expect("locations JSON");
+    assert!(locations
+        .iter()
+        .any(|loc| loc.tree_key == tree_a_key && loc.virtual_path == "/docs/obj"));
+    assert!(locations
+        .iter()
+        .any(|loc| loc.tree_key == tree_b_key && loc.virtual_path == "/other/obj"));
+
+    assert!(sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+    assert!(sidecar.has_cached_tree(&tree_b_key).expect("has tree b"));
+    let cached_keys = sidecar.list_cached_tree_keys().expect("list cached keys");
+    assert!(cached_keys.contains(&tree_a_key));
+    assert!(cached_keys.contains(&tree_b_key));
+
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn sidecar_tree_cache_endpoint_caches_explicit_and_all_active_trees() {
+    let (store, _snow_path, tree_a_key, tree_b_key) = setup_store_with_two_pinned_trees().await;
+    let sidecar = SidecarDb::open_in_memory().expect("open empty sidecar");
+    let server = start_plain_server(Arc::clone(&store), Some(sidecar.clone())).await;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", server.http_addr);
+
+    // Explicit tree key caches only that tree.
+    let response = client
+        .post(format!("{base}/v1/sidecar/trees/cache"))
+        .json(&CacheTreesRequest {
+            tree_key: Some(tree_a_key.clone()),
+        })
+        .send()
+        .await
+        .expect("POST explicit cache");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cached: CacheTreesResponse = response.json().await.expect("cache JSON");
+    assert_eq!(cached.cached_tree_keys, vec![tree_a_key.clone()]);
+    assert!(sidecar.has_cached_tree(&tree_a_key).expect("has tree a"));
+    assert!(!sidecar.has_cached_tree(&tree_b_key).expect("has tree b"));
+
+    // Empty body caches all active pinned trees.
+    let response = client
+        .post(format!("{base}/v1/sidecar/trees/cache"))
+        .send()
+        .await
+        .expect("POST cache all");
+    assert_eq!(response.status(), StatusCode::OK);
+    let cached_all: CacheTreesResponse = response.json().await.expect("cache all JSON");
+    assert!(cached_all.cached_tree_keys.contains(&tree_a_key));
+    assert!(cached_all.cached_tree_keys.contains(&tree_b_key));
+    assert_eq!(cached_all.cached_tree_keys.len(), 2);
+    assert!(sidecar.has_cached_tree(&tree_b_key).expect("has tree b"));
+    let cached_keys = sidecar.list_cached_tree_keys().expect("list cached keys");
+    assert!(cached_keys.contains(&tree_a_key));
+    assert!(cached_keys.contains(&tree_b_key));
+
+    server.shutdown().await;
+}
+
+async fn post_test_blob(client: &reqwest::Client, base: &str, payload: &[u8]) -> BlobUploadResult {
+    let response = client
+        .post(format!("{base}/v1/blobs"))
+        .body(payload.to_vec())
+        .send()
+        .await
+        .expect("POST /v1/blobs");
+    assert_eq!(response.status(), StatusCode::CREATED);
+    response.json().await.expect("blob upload JSON")
+}
+
+fn test_file_manifest(name: &str, file_name: &str, blob: &BlobKey, size: u64) -> Manifest {
+    Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: name.to_string(),
+        contents: BTreeMap::from([(
+            file_name.to_string(),
+            ContentEntry::File {
+                blob: blob.clone(),
+                size,
+                metadata: metadata(0o644),
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    }
+}
+
+fn test_empty_manifest(name: &str) -> Manifest {
+    Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: name.to_string(),
+        contents: BTreeMap::new(),
+        references: BTreeMap::new(),
+        metadata: metadata(0o755),
+    }
+}
+
+#[tokio::test]
+async fn tree_raw_format_returns_verified_persisted_bytes() {
+    let env = start_env().await;
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", env.server.http_addr);
+
+    for compression in ["none", "zstd"] {
+        let response = client
+            .post(format!("{base}/v1/trees"))
+            .json(&serde_json::json!({
+                "tree_id": format!("raw-tree-{compression}"),
+                "name": format!("raw-tree-{compression}"),
+                "parent_id": null,
+                "compression": compression,
+                "entries": {}
+            }))
+            .send()
+            .await
+            .expect("POST tree");
+        assert_eq!(response.status(), StatusCode::CREATED);
+        let put: TreePutResult = response.json().await.expect("tree put JSON");
+        let tree_key = put.tree_key.clone();
+        assert_eq!(
+            tree_key.compression().to_string(),
+            compression,
+            "tree compression mismatch"
+        );
+
+        // Raw export via path wildcard route.
+        let response = client
+            .get(format!("{base}/v1/trees/{}?format=raw", tree_key.as_str()))
+            .send()
+            .await
+            .expect("GET tree raw by path");
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(
+            response
+                .headers()
+                .get("content-type")
+                .expect("content-type")
+                .to_str()
+                .expect("content-type ASCII"),
+            "application/octet-stream"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get("x-snowstor-digest")
+                .expect("digest header")
+                .to_str()
+                .expect("digest header ASCII"),
+            format!("sha256-{}", tree_key.digest())
+        );
+        let raw_bytes = response.bytes().await.expect("raw tree bytes");
+        assert_eq!(
+            sha256_bytes(&raw_bytes).as_str(),
+            tree_key.digest().as_str()
+        );
+        let decoded =
+            FsTree::from_verified_bytes(&raw_bytes, &tree_key).expect("verified tree bytes");
+        assert_eq!(decoded.header.compression, tree_key.compression());
+        assert!(decoded.entries.is_empty());
+        let expected_bytes = raw_bytes.clone();
+
+        // Raw export via query route.
+        let response = client
+            .get(format!("{base}/v1/trees"))
+            .query(&[("tree_key", tree_key.as_str()), ("format", "raw")])
+            .send()
+            .await
+            .expect("GET tree raw by query");
+        assert_eq!(response.status(), StatusCode::OK);
+        let query_bytes = response.bytes().await.expect("raw tree bytes via query");
+        assert_eq!(query_bytes, expected_bytes);
+
+        // Default and explicit json remain backwards compatible.
+        let response = client
+            .get(format!("{base}/v1/trees/{}", tree_key.as_str()))
+            .send()
+            .await
+            .expect("GET tree default JSON");
+        assert_eq!(response.status(), StatusCode::OK);
+        let tree_json: FsTree = response.json().await.expect("tree JSON");
+        assert_eq!(tree_json, decoded);
+
+        let response = client
+            .get(format!("{base}/v1/trees/{}?format=json", tree_key.as_str()))
+            .send()
+            .await
+            .expect("GET tree explicit JSON");
+        assert_eq!(response.status(), StatusCode::OK);
+
+        // Unknown format is rejected with 400 Bad Request.
+        let response = client
+            .get(format!("{base}/v1/trees/{}?format=xml", tree_key.as_str()))
+            .send()
+            .await
+            .expect("GET tree unknown format");
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+        let error: ErrorResponse = response.json().await.expect("error JSON");
+        assert_eq!(error.error.code, "bad_request");
+    }
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stalled_sidecar_does_not_fail_committed_object_or_derive() {
+    let memory = MemoryObjectStore::new();
+    let store = Arc::new(SnowStore::new(
+        Arc::new(memory.clone()),
+        GcConfig::default(),
+        FlakeConfig::default(),
+        ConditionalWriteMode::Auto,
+    ));
+    let sidecar = SidecarDb::open_in_memory().expect("open in-memory sidecar");
+    let shared_sidecar = Arc::new(tokio::sync::Mutex::new(sidecar));
+    let state = AppState::new(
+        Arc::clone(&store),
+        None,
+        "127.0.0.1:0".parse().expect("placeholder addr"),
+        None,
+        None,
+    )
+    .with_shared_sidecar(Arc::clone(&shared_sidecar))
+    .with_limits(DEFAULT_MAX_JSON_BODY_BYTES, DEFAULT_MAX_BLOB_BYTES, 1)
+    .with_sidecar_best_effort_timeout(Duration::from_secs(5));
+    assert!(
+        state.request_timeout_secs == 1
+            && state.sidecar_best_effort_timeout > Duration::from_secs(state.request_timeout_secs),
+        "test requires request timeout (1s) shorter than sidecar best-effort timeout (5s)"
+    );
+    let server = RunningServer::start(
+        state,
+        ServerBindConfig {
+            http_bind: "127.0.0.1:0".to_string(),
+            tls_bind: Some("127.0.0.1:0".to_string()),
+            tls_cert_path: None,
+            tls_key_path: None,
+            enable_h3: true,
+        },
+    )
+    .await
+    .expect("start multi-protocol server");
+    let env = TestEnv {
+        memory,
+        store: Arc::clone(&store),
+        sidecar: None,
+        server,
+    };
+    let client = reqwest::Client::builder()
+        .http1_only()
+        .build()
+        .expect("HTTP/1.1 client");
+    let base = format!("http://{}", env.server.http_addr);
+
+    // Hold the sidecar lock for the entire test so all sidecar work stalls.
+    let _sidecar_guard = shared_sidecar.lock().await;
+
+    // --- HTTP/1.1: POST /v1/objects and derive finish before the 1s timeout --
+    let v1_payload = b"stalled sidecar http1 v1 payload".to_vec();
+    let v1_blob = post_test_blob(&client, &base, &v1_payload).await;
+    let v1_manifest = test_file_manifest(
+        "stalled-http1-v1",
+        "stalled.txt",
+        &v1_blob.blob_key,
+        v1_payload.len() as u64,
+    );
+    let v1_path = v1_manifest.snow_path().expect("v1 snow path");
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .post(format!("{base}/v1/objects"))
+            .json(&v1_manifest)
+            .send(),
+    )
+    .await
+    .expect("HTTP/1.1 POST /v1/objects must not hang on a stalled sidecar")
+    .expect("HTTP/1.1 POST /v1/objects transport");
+    let elapsed = started.elapsed();
+    assert_ne!(
+        response.status(),
+        StatusCode::REQUEST_TIMEOUT,
+        "stalled sidecar must never turn HTTP/1.1 POST /v1/objects into HTTP 408"
+    );
+    assert_eq!(response.status(), StatusCode::CREATED);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "HTTP/1.1 POST /v1/objects took {elapsed:?}, not well before the 1s request timeout"
+    );
+    let put: ManifestPutResult = response.json().await.expect("HTTP/1.1 put JSON");
+    assert_eq!(put.snow_path, v1_path);
+    assert_eq!(
+        store
+            .get_manifest(&v1_path)
+            .await
+            .expect("manifest committed to S3"),
+        v1_manifest
+    );
+
+    // Pin the object so it is an active derive root.
+    let response = client
+        .post(format!("{base}/v1/flake/pins"))
+        .json(&serde_json::json!({
+            "expected_generation": 0,
+            "snow_path": v1_path.as_str()
+        }))
+        .send()
+        .await
+        .expect("HTTP/1.1 POST pin object");
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let v2_payload = b"stalled sidecar http1 v2 payload".to_vec();
+    let v2_blob = post_test_blob(&client, &base, &v2_payload).await;
+    let v2_manifest = test_file_manifest(
+        "stalled-http1-v2",
+        "stalled.txt",
+        &v2_blob.blob_key,
+        v2_payload.len() as u64,
+    );
+    let v2_path = v2_manifest.snow_path().expect("v2 snow path");
+    let started = std::time::Instant::now();
+    let response = tokio::time::timeout(
+        Duration::from_secs(2),
+        client
+            .post(format!("{base}/v1/objects/{}/derive", v1_path.as_str()))
+            .json(&DeriveObjectRequest {
+                manifest: v2_manifest.clone(),
+                expected_generation: 1,
+                tree_ids: None,
+            })
+            .send(),
+    )
+    .await
+    .expect("HTTP/1.1 POST derive must not hang on a stalled sidecar")
+    .expect("HTTP/1.1 POST derive transport");
+    let elapsed = started.elapsed();
+    assert_ne!(
+        response.status(),
+        StatusCode::REQUEST_TIMEOUT,
+        "stalled sidecar must never turn HTTP/1.1 POST derive into HTTP 408"
+    );
+    assert_eq!(response.status(), StatusCode::OK);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "HTTP/1.1 POST derive took {elapsed:?}, not well before the 1s request timeout"
+    );
+    let cascade: CascadeUpdateResult = response.json().await.expect("HTTP/1.1 cascade JSON");
+    assert_eq!(cascade.old_path, v1_path);
+    assert_eq!(cascade.new_path, v2_path);
+    assert_eq!(cascade.flake.generation, 2);
+    assert_eq!(
+        store
+            .get_manifest(&v2_path)
+            .await
+            .expect("derived manifest committed to S3"),
+        v2_manifest
+    );
+
+    // --- HTTP/3: same stalled-sidecar flow over QUIC ------------------------
+    let (endpoint, driver_task, mut send_request, authority) = connect_h3(&env).await;
+    let v3_manifest = test_empty_manifest("stalled-http3-v1");
+    let v3_path = v3_manifest.snow_path().expect("v3 snow path");
+    let body = serde_json::to_vec(&v3_manifest).expect("serialize v3 manifest");
+    let started = std::time::Instant::now();
+    let (status, _, response_body) = h3_request(
+        &mut send_request,
+        Method::POST,
+        format!("{authority}/v1/objects"),
+        Bytes::from(body),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_ne!(
+        status,
+        StatusCode::REQUEST_TIMEOUT,
+        "stalled sidecar must never turn HTTP/3 POST /v1/objects into HTTP 408"
+    );
+    assert_eq!(status, StatusCode::CREATED);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "HTTP/3 POST /v1/objects took {elapsed:?}, not well before the 1s request timeout"
+    );
+    let put: ManifestPutResult = serde_json::from_slice(&response_body).expect("HTTP/3 put JSON");
+    assert_eq!(put.snow_path, v3_path);
+    assert_eq!(
+        store
+            .get_manifest(&v3_path)
+            .await
+            .expect("manifest committed to S3"),
+        v3_manifest
+    );
+
+    let pin_body = serde_json::to_vec(&serde_json::json!({
+        "expected_generation": 2,
+        "snow_path": v3_path.as_str()
+    }))
+    .expect("serialize pin request");
+    let (status, _, _) = h3_request(
+        &mut send_request,
+        Method::POST,
+        format!("{authority}/v1/flake/pins"),
+        Bytes::from(pin_body),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    let v4_manifest = test_empty_manifest("stalled-http3-v2");
+    let v4_path = v4_manifest.snow_path().expect("v4 snow path");
+    let derive_body = serde_json::to_vec(&DeriveObjectRequest {
+        manifest: v4_manifest.clone(),
+        expected_generation: 3,
+        tree_ids: None,
+    })
+    .expect("serialize derive request");
+    let started = std::time::Instant::now();
+    let (status, _, response_body) = h3_request(
+        &mut send_request,
+        Method::POST,
+        format!("{authority}/v1/objects/{}/derive", v3_path.as_str()),
+        Bytes::from(derive_body),
+    )
+    .await;
+    let elapsed = started.elapsed();
+    assert_ne!(
+        status,
+        StatusCode::REQUEST_TIMEOUT,
+        "stalled sidecar must never turn HTTP/3 POST derive into HTTP 408"
+    );
+    assert_eq!(status, StatusCode::OK);
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "HTTP/3 POST derive took {elapsed:?}, not well before the 1s request timeout"
+    );
+    let cascade: CascadeUpdateResult =
+        serde_json::from_slice(&response_body).expect("HTTP/3 cascade JSON");
+    assert_eq!(cascade.old_path, v3_path);
+    assert_eq!(cascade.new_path, v4_path);
+    assert_eq!(cascade.flake.generation, 4);
+    assert_eq!(
+        store
+            .get_manifest(&v4_path)
+            .await
+            .expect("derived manifest committed to S3"),
+        v4_manifest
+    );
+    let (flake, _etag) = store.get_flake().await.expect("committed flake");
+    assert_eq!(flake.generation, 4);
+
+    drop(send_request);
+    driver_task.abort();
+    endpoint.close(quinn::VarInt::from_u32(0), b"done");
+    env.server.shutdown().await;
+}
+
+#[tokio::test]
+async fn put_blob_corrupted_existing_object_returns_500_not_400() {
+    let env = start_env().await;
+    let client = reqwest::Client::new();
+    let base = format!("http://{}", env.server.http_addr);
+
+    let payload = b"valid payload for dedup integrity test".to_vec();
+    let blob_key = BlobKey::from_bytes(&payload);
+
+    let first = client
+        .put(format!("{base}/v1/blobs/{}", blob_key.as_str()))
+        .body(payload.clone())
+        .send()
+        .await
+        .expect("initial PUT blob");
+    assert_eq!(first.status(), StatusCode::CREATED);
+
+    // Corrupt persisted blob bytes on the backend.
+    env.memory
+        .corrupt_raw_bytes(blob_key.s3_key(), b"corrupted persisted bytes")
+        .expect("corrupt stored blob");
+
+    // Valid incoming upload against corrupted backend object must return 500 integrity_mismatch.
+    let dedup = client
+        .put(format!("{base}/v1/blobs/{}", blob_key.as_str()))
+        .body(payload)
+        .send()
+        .await
+        .expect("dedup PUT against corrupted stored blob");
+    assert_eq!(dedup.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    let err: ErrorResponse = dedup.json().await.expect("error JSON");
+    assert_eq!(err.error.code, "integrity_mismatch");
 
     env.server.shutdown().await;
 }

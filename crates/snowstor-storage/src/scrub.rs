@@ -202,7 +202,7 @@ pub async fn run_scrub(store: &SnowStore) -> StorageResult<ScrubReport> {
                     });
                     continue;
                 }
-                match Manifest::from_verified_bytes(&response.body, snow_path.digest()) {
+                match Manifest::from_verified_snow_path(&response.body, &snow_path) {
                     Ok(manifest) => {
                         blobs.extend(manifest.referenced_blobs());
                         let child_depth = depth.saturating_add(1);

@@ -195,6 +195,124 @@ pub fn compute_referrers(
     referrers
 }
 
+/// Compute the deterministic bottom-up cascade order for every manifest that
+/// directly or transitively references `target`.
+///
+/// `manifests` must form an acyclic graph; any cycle anywhere in the supplied
+/// map is rejected with [`CoreError::CycleDetected`]. The returned vector
+/// excludes `target` itself and is ordered so that whenever an ancestor `P`
+/// references another ancestor `C`, `C` appears strictly before `P`. Ties are
+/// broken lexicographically by [`SnowPath`].
+pub fn compute_ancestor_cascade_order(
+    target: &SnowPath,
+    manifests: &BTreeMap<SnowPath, Manifest>,
+) -> CoreResult<Vec<SnowPath>> {
+    // 1. Detect any cycle in the supplied manifest graph and build reverse edges.
+    let mut indegree: BTreeMap<SnowPath, usize> = manifests
+        .keys()
+        .map(|path| (path.clone(), 0usize))
+        .collect();
+    let mut parents_of: BTreeMap<SnowPath, Vec<SnowPath>> = BTreeMap::new();
+
+    for (snow_path, manifest) in manifests {
+        let children: BTreeSet<SnowPath> = manifest.references.values().cloned().collect();
+        for child in children {
+            if manifests.contains_key(&child) {
+                *indegree.entry(snow_path.clone()).or_insert(0) += 1;
+            }
+            parents_of.entry(child).or_default().push(snow_path.clone());
+        }
+    }
+
+    let mut ready: BTreeSet<SnowPath> = indegree
+        .iter()
+        .filter_map(|(path, degree)| (*degree == 0).then_some(path.clone()))
+        .collect();
+    let mut processed = 0usize;
+    while let Some(path) = ready.iter().next().cloned() {
+        ready.remove(&path);
+        processed += 1;
+        if let Some(parents) = parents_of.get(&path) {
+            for parent in parents {
+                let degree = indegree
+                    .get_mut(parent)
+                    .expect("parent is a known manifest");
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert(parent.clone());
+                }
+            }
+        }
+    }
+    if processed != manifests.len() {
+        return Err(CoreError::CycleDetected);
+    }
+
+    // 2. Find all ancestors of `target` via reverse reachability.
+    let mut ancestors: BTreeSet<SnowPath> = BTreeSet::new();
+    let mut stack: Vec<SnowPath> = vec![target.clone()];
+    while let Some(node) = stack.pop() {
+        if let Some(parents) = parents_of.get(&node) {
+            for parent in parents {
+                if parent != target && ancestors.insert(parent.clone()) {
+                    stack.push(parent.clone());
+                }
+            }
+        }
+    }
+
+    // 3. Topologically sort the induced ancestor subgraph bottom-up with
+    //    lexicographic tie-breaking.
+    let mut ancestor_indegree: BTreeMap<SnowPath, usize> = ancestors
+        .iter()
+        .map(|path| (path.clone(), 0usize))
+        .collect();
+    let mut ancestor_parents: BTreeMap<SnowPath, Vec<SnowPath>> = BTreeMap::new();
+    for ancestor in &ancestors {
+        let manifest = manifests.get(ancestor).ok_or(CoreError::Validation)?;
+        let mut children: BTreeSet<SnowPath> = BTreeSet::new();
+        for child in manifest.references.values() {
+            if ancestors.contains(child) {
+                children.insert(child.clone());
+            }
+        }
+        for child in children {
+            ancestor_parents
+                .entry(child)
+                .or_default()
+                .push(ancestor.clone());
+            *ancestor_indegree
+                .get_mut(ancestor)
+                .expect("ancestor degree exists") += 1;
+        }
+    }
+
+    let mut ready: BTreeSet<SnowPath> = ancestor_indegree
+        .iter()
+        .filter_map(|(path, degree)| (*degree == 0).then_some(path.clone()))
+        .collect();
+    let mut ordered = Vec::with_capacity(ancestors.len());
+    while let Some(path) = ready.iter().next().cloned() {
+        ready.remove(&path);
+        ordered.push(path.clone());
+        if let Some(parents) = ancestor_parents.get(&path) {
+            for parent in parents {
+                let degree = ancestor_indegree
+                    .get_mut(parent)
+                    .expect("ancestor parent degree exists");
+                *degree -= 1;
+                if *degree == 0 {
+                    ready.insert(parent.clone());
+                }
+            }
+        }
+    }
+    if ordered.len() != ancestors.len() {
+        return Err(CoreError::CycleDetected);
+    }
+    Ok(ordered)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -467,6 +585,59 @@ mod tests {
         assert_eq!(
             check_acyclic(&root, &root_manifest, |_| Ok(empty_manifest.clone())),
             Err(CoreError::Validation)
+        );
+    }
+
+    #[test]
+    fn ancestor_cascade_order_returns_bottom_up_deterministic_order() {
+        let target = indexed_path(0);
+        let mid_a = indexed_path(1);
+        let mid_b = indexed_path(2);
+        let root = indexed_path(3);
+        let direct = indexed_path(4);
+        let unrelated = indexed_path(5);
+
+        let mut manifests = BTreeMap::new();
+        manifests.insert(mid_a.clone(), manifest_with_refs(&[("target", &target)]));
+        manifests.insert(mid_b.clone(), manifest_with_refs(&[("target", &target)]));
+        manifests.insert(
+            root.clone(),
+            manifest_with_refs(&[("a", &mid_a), ("b", &mid_b)]),
+        );
+        manifests.insert(direct.clone(), manifest_with_refs(&[("target", &target)]));
+        manifests.insert(unrelated.clone(), manifest_with_refs(&[]));
+
+        let first = compute_ancestor_cascade_order(&target, &manifests).unwrap();
+        let second = compute_ancestor_cascade_order(&target, &manifests).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(first, vec![mid_a, mid_b, root, direct]);
+        assert!(!first.contains(&target));
+        assert!(!first.contains(&unrelated));
+
+        // A lexicographically smaller parent must still follow its child.
+        let child = indexed_path(2);
+        let parent = indexed_path(1);
+        let mut reversed = BTreeMap::new();
+        reversed.insert(child.clone(), manifest_with_refs(&[("target", &target)]));
+        reversed.insert(parent.clone(), manifest_with_refs(&[("child", &child)]));
+        assert_eq!(
+            compute_ancestor_cascade_order(&target, &reversed).unwrap(),
+            vec![child, parent]
+        );
+    }
+
+    #[test]
+    fn ancestor_cascade_order_rejects_cycles() {
+        let target = indexed_path(0);
+        let a = indexed_path(1);
+        let b = indexed_path(2);
+        let mut manifests = BTreeMap::new();
+        manifests.insert(target.clone(), manifest_with_refs(&[]));
+        manifests.insert(a.clone(), manifest_with_refs(&[("b", &b)]));
+        manifests.insert(b.clone(), manifest_with_refs(&[("a", &a)]));
+        assert_eq!(
+            compute_ancestor_cascade_order(&target, &manifests),
+            Err(CoreError::CycleDetected)
         );
     }
 

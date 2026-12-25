@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::Engine as _;
 use serde::{Deserialize, Serialize};
 
 use crate::canonical::{sha256_bytes, to_canonical_json_bytes};
@@ -106,6 +107,13 @@ impl Manifest {
             validate_relative_path(path)?;
         }
 
+        validate_path_conflicts(self)?;
+
+        validate_xattr_map(&self.metadata.xattr)?;
+        for entry in self.contents.values() {
+            validate_xattr_map(&entry.metadata().xattr)?;
+        }
+
         for (path, entry) in &self.contents {
             if let ContentEntry::Hardlink {
                 hardlink_target, ..
@@ -145,7 +153,9 @@ impl Manifest {
     /// Verify `sha256(bytes) == expected_digest`, then parse and validate.
     ///
     /// Digest verification happens strictly before parsing so corrupted bytes
-    /// are always reported as [`CoreError::DigestMismatch`].
+    /// are always reported as [`CoreError::DigestMismatch`]. The persisted bytes
+    /// must also exactly match the canonical serialization of the parsed
+    /// manifest; non-canonical bytes are rejected with [`CoreError::Validation`].
     pub fn from_verified_bytes(bytes: &[u8], expected_digest: &Sha256Hex) -> CoreResult<Self> {
         let actual = sha256_bytes(bytes);
         if actual != *expected_digest {
@@ -154,6 +164,22 @@ impl Manifest {
         let manifest: Manifest =
             serde_json::from_slice(bytes).map_err(|_| CoreError::Serialization)?;
         manifest.validate()?;
+        if manifest.canonical_bytes()? != bytes {
+            return Err(CoreError::Validation);
+        }
+        Ok(manifest)
+    }
+
+    /// Verify `bytes` against `expected_path`'s digest and display name.
+    ///
+    /// In addition to [`Manifest::from_verified_bytes`], this rejects manifests
+    /// whose embedded `name` does not match the `SnowPath` name suffix (which
+    /// would otherwise allow a forged suffix to address the same bytes).
+    pub fn from_verified_snow_path(bytes: &[u8], expected_path: &SnowPath) -> CoreResult<Self> {
+        let manifest = Self::from_verified_bytes(bytes, expected_path.digest())?;
+        if manifest.snow_path()? != *expected_path {
+            return Err(CoreError::Validation);
+        }
         Ok(manifest)
     }
 
@@ -172,6 +198,81 @@ impl Manifest {
     pub fn referenced_objects(&self) -> BTreeSet<SnowPath> {
         self.references.values().cloned().collect()
     }
+}
+
+/// Validate cross-map `contents`/`references` path conflicts and structural
+/// nesting rules.
+///
+/// * Exact `contents`/`references` collisions are rejected.
+/// * A `references` path may live inside a `contents` `Dir` (so references can
+///   be mounted under an explicit directory), but not under a `File`,
+///   `Symlink`, or `Hardlink`.
+/// * Nothing may live under a `references` path, and no `references` path may
+///   be nested under another `references` path.
+/// * No `contents` entry may live under a non-directory `contents` entry.
+fn validate_path_conflicts(manifest: &Manifest) -> CoreResult<()> {
+    for path in manifest.contents.keys() {
+        if manifest.references.contains_key(path) {
+            return Err(CoreError::Validation);
+        }
+    }
+
+    for reference_path in manifest.references.keys() {
+        // No reference may be nested under another reference.
+        for ancestor in path_ancestors(reference_path) {
+            if manifest.references.contains_key(ancestor) {
+                return Err(CoreError::Validation);
+            }
+        }
+        // A reference may only be nested under an explicit contents `Dir`.
+        for ancestor in path_ancestors(reference_path) {
+            if let Some(entry) = manifest.contents.get(ancestor) {
+                if !matches!(entry, ContentEntry::Dir { .. }) {
+                    return Err(CoreError::Validation);
+                }
+            }
+        }
+    }
+
+    for content_path in manifest.contents.keys() {
+        for ancestor in path_ancestors(content_path) {
+            // Nothing may be nested under a reference.
+            if manifest.references.contains_key(ancestor) {
+                return Err(CoreError::Validation);
+            }
+            // No contents entry may be nested under a non-directory entry.
+            if let Some(entry) = manifest.contents.get(ancestor) {
+                if !matches!(entry, ContentEntry::Dir { .. }) {
+                    return Err(CoreError::Validation);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Iterate over every proper ancestor directory prefix of a normalized path.
+///
+/// Each `/` index directly yields the corresponding prefix slice, so iterating
+/// all ancestors is O(L) instead of re-checking `starts_with` per prefix.
+fn path_ancestors(path: &str) -> impl Iterator<Item = &str> {
+    path.match_indices('/').filter_map(move |(index, _)| {
+        (index > 0 && index + 1 < path.len()).then_some(&path[..index])
+    })
+}
+
+/// Validate xattr keys and standard-base64 values.
+fn validate_xattr_map(xattr: &BTreeMap<String, String>) -> CoreResult<()> {
+    for (key, value) in xattr {
+        if key.is_empty() || key.contains('\0') {
+            return Err(CoreError::Validation);
+        }
+        base64::engine::general_purpose::STANDARD
+            .decode(value)
+            .map_err(|_| CoreError::Validation)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -404,6 +505,162 @@ mod tests {
             Manifest::from_verified_bytes(&invalid_bytes, &invalid_digest),
             Err(CoreError::Validation)
         );
+    }
+
+    #[test]
+    fn validation_enforces_xattr_keys_and_base64_values() {
+        let mut manifest = golden_manifest(false);
+        manifest
+            .metadata
+            .xattr
+            .insert("user.valid".to_string(), "aGVsbG8=".to_string());
+        if let Some(ContentEntry::Dir { metadata }) = manifest.contents.get_mut("dir/empty") {
+            metadata
+                .xattr
+                .insert("user.entry".to_string(), "d29ybGQ=".to_string());
+        }
+        assert_eq!(manifest.validate(), Ok(()));
+
+        let mut bad_root = manifest.clone();
+        bad_root
+            .metadata
+            .xattr
+            .insert("user.bad".to_string(), "not base64!!!".to_string());
+        assert_eq!(bad_root.validate(), Err(CoreError::Validation));
+
+        let mut bad_entry = manifest.clone();
+        if let Some(ContentEntry::File { metadata, .. }) =
+            bad_entry.contents.get_mut("dir/file.txt")
+        {
+            metadata
+                .xattr
+                .insert("user.bad".to_string(), "%%%".to_string());
+        }
+        assert_eq!(bad_entry.validate(), Err(CoreError::Validation));
+
+        let mut empty_key = manifest.clone();
+        empty_key
+            .metadata
+            .xattr
+            .insert(String::new(), "aGVsbG8=".to_string());
+        assert_eq!(empty_key.validate(), Err(CoreError::Validation));
+
+        let mut nul_key = manifest.clone();
+        nul_key
+            .metadata
+            .xattr
+            .insert("user.a\0b".to_string(), "aGVsbG8=".to_string());
+        assert_eq!(nul_key.validate(), Err(CoreError::Validation));
+    }
+
+    #[test]
+    fn verified_manifest_requires_canonical_bytes_and_matching_snow_path_name() {
+        let manifest = golden_manifest(false);
+        let canonical = manifest.canonical_bytes().unwrap();
+        let digest = manifest.digest().unwrap();
+        let snow_path = manifest.snow_path().unwrap();
+
+        // Non-canonical bytes (pretty JSON) with a matching digest are rejected.
+        let pretty = serde_json::to_vec_pretty(&manifest).unwrap();
+        assert_ne!(pretty, canonical);
+        let pretty_digest = sha256_bytes(&pretty);
+        assert_eq!(
+            Manifest::from_verified_bytes(&pretty, &pretty_digest),
+            Err(CoreError::Validation)
+        );
+
+        // Valid canonical bytes verify against the full snow path.
+        assert_eq!(
+            Manifest::from_verified_snow_path(&canonical, &snow_path).unwrap(),
+            manifest
+        );
+
+        // The same digest with a forged name suffix is rejected.
+        let forged = SnowPath::new(digest.clone(), "forged-display-name").unwrap();
+        assert_eq!(
+            Manifest::from_verified_snow_path(&canonical, &forged),
+            Err(CoreError::Validation)
+        );
+
+        // Digest mismatch still takes precedence over canonical/name checks.
+        let wrong_digest = Sha256Hex::from_hex(&"0".repeat(64)).unwrap();
+        let wrong_path = SnowPath::new(wrong_digest, "original-display-name").unwrap();
+        assert_eq!(
+            Manifest::from_verified_snow_path(&canonical, &wrong_path),
+            Err(CoreError::DigestMismatch)
+        );
+    }
+
+    #[test]
+    fn validation_rejects_cross_map_and_nested_path_conflicts() {
+        // Exact contents/references collision.
+        let mut exact = golden_manifest(false);
+        exact.references.insert(
+            "dir/empty".to_string(),
+            SnowPath::parse(&format!("sha256-{}-dep", "2".repeat(64))).unwrap(),
+        );
+        assert_eq!(exact.validate(), Err(CoreError::Validation));
+
+        // Reference nested under a contents File.
+        let mut ref_under_file = golden_manifest(false);
+        ref_under_file.references.insert(
+            "dir/file.txt/child".to_string(),
+            SnowPath::parse(&format!("sha256-{}-dep", "2".repeat(64))).unwrap(),
+        );
+        assert_eq!(ref_under_file.validate(), Err(CoreError::Validation));
+
+        // Reference nested under a contents Symlink and Hardlink.
+        let mut ref_under_symlink = golden_manifest(false);
+        ref_under_symlink.references.insert(
+            "dir/sym/child".to_string(),
+            SnowPath::parse(&format!("sha256-{}-dep", "2".repeat(64))).unwrap(),
+        );
+        assert_eq!(ref_under_symlink.validate(), Err(CoreError::Validation));
+
+        let mut ref_under_hardlink = golden_manifest(false);
+        ref_under_hardlink.references.insert(
+            "dir/hardlink.txt/child".to_string(),
+            SnowPath::parse(&format!("sha256-{}-dep", "2".repeat(64))).unwrap(),
+        );
+        assert_eq!(ref_under_hardlink.validate(), Err(CoreError::Validation));
+
+        // Contents entry nested under a references path.
+        let mut contents_under_ref = golden_manifest(false);
+        contents_under_ref.contents.insert(
+            "sub/dep/child".to_string(),
+            ContentEntry::Dir {
+                metadata: metadata(0o755),
+            },
+        );
+        assert_eq!(contents_under_ref.validate(), Err(CoreError::Validation));
+
+        // Nested references (one reference path is an ancestor of another).
+        let mut nested_refs = golden_manifest(false);
+        nested_refs.references.insert(
+            "sub/dep/child".to_string(),
+            SnowPath::parse(&format!("sha256-{}-dep", "2".repeat(64))).unwrap(),
+        );
+        assert_eq!(nested_refs.validate(), Err(CoreError::Validation));
+
+        // Contents file nested under another contents file.
+        let mut contents_under_file = golden_manifest(false);
+        contents_under_file.contents.insert(
+            "dir/file.txt/child".to_string(),
+            ContentEntry::Dir {
+                metadata: metadata(0o755),
+            },
+        );
+        assert_eq!(contents_under_file.validate(), Err(CoreError::Validation));
+
+        // A reference mounted inside an explicit contents Dir is allowed.
+        let mut ref_in_dir = golden_manifest(false);
+        ref_in_dir.contents.insert(
+            "sub".to_string(),
+            ContentEntry::Dir {
+                metadata: metadata(0o755),
+            },
+        );
+        assert_eq!(ref_in_dir.validate(), Ok(()));
     }
 
     #[test]

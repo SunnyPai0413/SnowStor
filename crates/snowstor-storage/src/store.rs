@@ -1,7 +1,7 @@
 //! High-level SnowStor storage facade over an [`ObjectStore`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use base64::Engine as _;
 use bytes::{Bytes, BytesMut};
@@ -10,12 +10,12 @@ use futures::StreamExt;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snowstor_core::{
-    check_acyclic, compute_closure as core_compute_closure,
+    check_acyclic, compute_ancestor_cascade_order, compute_closure as core_compute_closure,
     compute_referrers as core_compute_referrers, sha256_base64, sha256_bytes, AppConfig, BlobKey,
     ClosureResult, ConditionalWriteMode, CoreError, FlakeConfig, FlakeHistoryEntry,
-    FlakeHistoryKey, FsTree, GcConfig, Manifest, PinnedObject, PinnedTree, PinnedTreeHistory,
-    Sha256Hex, SnowFlake, SnowPath, TreeDiff, TreeKey, ACTIVE_FLAKE_KEY, MAX_DAG_DEPTH,
-    MAX_DAG_NODES,
+    FlakeHistoryKey, FsTree, FsTreeHeader, GcConfig, Manifest, PinnedObject, PinnedTree,
+    PinnedTreeHistory, Sha256Hex, SnowFlake, SnowPath, TreeDiff, TreeKey, ACTIVE_FLAKE_KEY,
+    MAX_DAG_DEPTH, MAX_DAG_NODES,
 };
 use uuid::Uuid;
 
@@ -40,77 +40,195 @@ pub const FLAKE_HISTORY_PREFIX: &str = "meta/flake-history/";
 /// SHA-256 hex digest of an empty byte sequence.
 pub const EMPTY_SHA256_HEX: &str =
     "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+/// Default in-memory staging buffer size before flushing a `.uploads/` part.
+pub const DEFAULT_STAGE_CHUNK_BYTES: usize = 8 * 1024 * 1024;
 
 /// Injectable clock function type.
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 
-struct SpooledUpload {
-    temp: tempfile::NamedTempFile,
-    file: tokio::fs::File,
-    digest_bytes: Vec<u8>,
+/// A single staged `.uploads/<uuid>/part-*` object with its verified length and
+/// SHA-256 digest, used to detect mutation between staging and replay.
+#[derive(Debug, Clone)]
+struct StagedPart {
+    key: String,
     size: u64,
+    sha256: [u8; 32],
 }
 
-async fn spool_stream<S>(mut stream: S, max_bytes: Option<u64>) -> StorageResult<SpooledUpload>
-where
-    S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
-{
-    use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+/// RAII guard registering an in-flight upload protection in `SnowStore`'s
+/// active set so concurrent GC never sweeps staging parts or final targets.
+///
+/// A protection entry ending in `/` covers every key under that part prefix;
+/// any other entry protects exactly that staging key.
+struct ActiveUploadGuard {
+    active_uploads: Arc<Mutex<HashSet<String>>>,
+    protected: String,
+}
 
-    let temp = tempfile::NamedTempFile::new()?;
-    let std_file = temp.as_file().try_clone()?;
-    let mut file = tokio::fs::File::from_std(std_file);
+impl Drop for ActiveUploadGuard {
+    fn drop(&mut self) {
+        let mut active = self
+            .active_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.remove(&self.protected);
+    }
+}
+
+/// Intermediate staging result before the active-upload guard is attached.
+enum RawStagedPayload {
+    /// Small payload that fit within one `stage_chunk_bytes` buffer.
+    Inline {
+        bytes: Bytes,
+        digest_bytes: Vec<u8>,
+        size: u64,
+    },
+    /// Large payload split into sequential `.uploads/<uuid>/part-*` objects.
+    S3Parts {
+        parts: Vec<StagedPart>,
+        digest_bytes: Vec<u8>,
+        size: u64,
+    },
+}
+
+/// Payload staged for a blob commit, either held inline in memory or spilled to
+/// immutable `.uploads/<uuid>/part-*` S3 staging objects.
+enum StagedPayload {
+    /// Small payload that fit within one `stage_chunk_bytes` buffer.
+    Inline {
+        bytes: Bytes,
+        digest_bytes: Vec<u8>,
+        size: u64,
+    },
+    /// Large payload split into sequential `.uploads/<uuid>/part-*` objects.
+    S3Parts {
+        parts: Vec<StagedPart>,
+        digest_bytes: Vec<u8>,
+        size: u64,
+        /// Keeps the upload prefix visible to GC until cleanup completes.
+        guard: ActiveUploadGuard,
+    },
+}
+
+/// Read one staged part, enforcing both its recorded byte length and SHA-256
+/// digest before returning its bytes for replay.
+async fn read_and_verify_staged_part(
+    store: &Arc<dyn ObjectStore>,
+    part: &StagedPart,
+) -> StorageResult<Bytes> {
+    let response = store.get_object_stream(&part.key).await?;
+    let mut stream = response.body;
+    let mut buffer = Vec::new();
     let mut hasher = Sha256::new();
-    let mut size: u64 = 0;
-
+    let mut total: u64 = 0;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk?;
-        let chunk_len = chunk.len() as u64;
-        if let Some(limit) = max_bytes {
-            let exceeded = match size.checked_add(chunk_len) {
-                Some(total) => total > limit,
-                None => true,
-            };
-            if exceeded {
-                return Err(StorageError::PayloadTooLarge { limit });
+        total = total.checked_add(chunk.len() as u64).ok_or_else(|| {
+            StorageError::IntegrityMismatch {
+                key: part.key.clone(),
+                expected: hex::encode(part.sha256),
+                actual: "length overflow".to_string(),
             }
-        }
+        })?;
         hasher.update(&chunk);
-        file.write_all(&chunk).await?;
-        size += chunk_len;
+        if total > part.size {
+            return Err(StorageError::IntegrityMismatch {
+                key: part.key.clone(),
+                expected: hex::encode(part.sha256),
+                actual: hex::encode(hasher.finalize()),
+            });
+        }
+        buffer.extend_from_slice(&chunk);
     }
-
-    file.flush().await?;
-    file.seek(std::io::SeekFrom::Start(0)).await?;
-    let digest_bytes = hasher.finalize().to_vec();
-    Ok(SpooledUpload {
-        temp,
-        file,
-        digest_bytes,
-        size,
-    })
+    let actual = hasher.finalize();
+    if total != part.size || actual.as_slice() != part.sha256.as_slice() {
+        return Err(StorageError::IntegrityMismatch {
+            key: part.key.clone(),
+            expected: hex::encode(part.sha256),
+            actual: hex::encode(actual),
+        });
+    }
+    Ok(Bytes::from(buffer))
 }
 
-fn stream_file_chunks(file: tokio::fs::File) -> ByteStream {
-    use tokio::io::AsyncReadExt;
-
-    const CHUNK_SIZE: usize = 64 * 1024;
+/// Stream the concatenation of already-staged S3 objects in order, verifying
+/// every part's length and SHA-256 digest before yielding its bytes and
+/// enforcing that the total matches `expected_total_size`.
+fn concatenated_part_stream(
+    store: Arc<dyn ObjectStore>,
+    parts: Vec<StagedPart>,
+    expected_total_size: u64,
+) -> ByteStream {
+    struct State {
+        store: Arc<dyn ObjectStore>,
+        parts: VecDeque<StagedPart>,
+        total: u64,
+        failed: bool,
+    }
     Box::pin(futures::stream::unfold(
-        (file, vec![0u8; CHUNK_SIZE], false),
-        |(mut file, mut buf, finished)| async move {
-            if finished {
+        State {
+            store,
+            parts: VecDeque::from(parts),
+            total: 0,
+            failed: false,
+        },
+        move |mut state| async move {
+            if state.failed {
                 return None;
             }
-            match file.read(&mut buf).await {
-                Ok(0) => None,
-                Ok(n) => {
-                    let chunk = Bytes::copy_from_slice(&buf[..n]);
-                    Some((Ok(chunk), (file, buf, false)))
+            let Some(part) = state.parts.pop_front() else {
+                if state.total != expected_total_size {
+                    state.failed = true;
+                    return Some((
+                        Err(StorageError::IntegrityMismatch {
+                            key: "staged-upload".to_string(),
+                            expected: expected_total_size.to_string(),
+                            actual: state.total.to_string(),
+                        }),
+                        state,
+                    ));
                 }
-                Err(err) => Some((Err(StorageError::Io(err)), (file, buf, true))),
+                return None;
+            };
+            match read_and_verify_staged_part(&state.store, &part).await {
+                Ok(bytes) => match state.total.checked_add(bytes.len() as u64) {
+                    Some(next_total) if next_total <= expected_total_size => {
+                        state.total = next_total;
+                        Some((Ok(bytes), state))
+                    }
+                    _ => {
+                        state.failed = true;
+                        Some((
+                            Err(StorageError::IntegrityMismatch {
+                                key: part.key.clone(),
+                                expected: expected_total_size.to_string(),
+                                actual: format!("exceeds {expected_total_size} bytes"),
+                            }),
+                            state,
+                        ))
+                    }
+                },
+                Err(err) => {
+                    state.failed = true;
+                    Some((Err(err), state))
+                }
             }
         },
     ))
+}
+
+/// Map a persisted-object canonical/parse failure (after any raw digest check
+/// has already succeeded) to [`StorageError::IntegrityMismatch`] so callers
+/// observe corrupted persisted data as an integrity failure.
+fn map_persisted_parse_error(key: &str, expected: &str, err: CoreError) -> StorageError {
+    match &err {
+        CoreError::Config => StorageError::Core(err),
+        _ => StorageError::IntegrityMismatch {
+            key: key.to_string(),
+            expected: expected.to_string(),
+            actual: err.to_string(),
+        },
+    }
 }
 
 /// Result of a blob upload.
@@ -150,6 +268,23 @@ pub struct TreePutResult {
     pub deduplicated: bool,
 }
 
+/// Result of an ancestor cascade derivation for an updated snow object.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CascadeUpdateResult {
+    /// The previous snow path that was updated.
+    pub old_path: SnowPath,
+    /// The new snow path derived from the updated manifest.
+    pub new_path: SnowPath,
+    /// Newly derived ancestor manifests (`old_ancestor -> new_ancestor`),
+    /// excluding the direct `old_path -> new_path` replacement.
+    pub derived_objects: BTreeMap<SnowPath, SnowPath>,
+    /// Newly persisted tree keys for trees whose entries were rewritten.
+    pub updated_trees: BTreeMap<String, TreeKey>,
+    /// The committed active flake after the cascade (or the unchanged active
+    /// flake when `new_path == old_path`).
+    pub flake: SnowFlake,
+}
+
 /// High-level SnowStor storage facade.
 pub struct SnowStore {
     /// Underlying object store backend.
@@ -164,6 +299,11 @@ pub struct SnowStore {
     pub conditional_mode: ConditionalWriteMode,
     /// Injectable clock.
     pub now: Clock,
+    /// Maximum in-memory staging buffer before flushing a `.uploads/` part.
+    pub stage_chunk_bytes: usize,
+    /// Active upload protections: `.uploads/<uuid>/` part prefixes and exact
+    /// `.uploads/<uuid>` staging target keys currently in flight.
+    active_uploads: Arc<Mutex<HashSet<String>>>,
 }
 
 impl SnowStore {
@@ -198,7 +338,45 @@ impl SnowStore {
             flake_config,
             conditional_mode,
             now,
+            stage_chunk_bytes: DEFAULT_STAGE_CHUNK_BYTES,
+            active_uploads: Arc::new(Mutex::new(HashSet::new())),
         }
+    }
+
+    /// Register an in-flight upload protection entry and return an RAII guard
+    /// that removes it after the protected operation completes.
+    fn begin_active_upload_entry(&self, protected: String) -> ActiveUploadGuard {
+        let mut active = self
+            .active_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.insert(protected.clone());
+        ActiveUploadGuard {
+            active_uploads: Arc::clone(&self.active_uploads),
+            protected,
+        }
+    }
+
+    /// Register an in-flight `.uploads/<uuid>/` part prefix and return an RAII
+    /// guard that removes it after staging cleanup completes.
+    fn begin_active_upload(&self, upload_id: &str) -> ActiveUploadGuard {
+        self.begin_active_upload_entry(format!("{UPLOADS_PREFIX}{upload_id}/"))
+    }
+
+    /// Register an exact `.uploads/<uuid>` staging target key and return an RAII
+    /// guard that keeps it protected from concurrent GC until dropped.
+    fn begin_active_staging_key(&self, key: &str) -> ActiveUploadGuard {
+        self.begin_active_upload_entry(key.to_string())
+    }
+
+    /// Snapshot the upload protection entries (`.uploads/<uuid>/` prefixes and
+    /// exact `.uploads/<uuid>` target keys) currently in flight.
+    pub(crate) fn active_upload_protections(&self) -> Vec<String> {
+        let active = self
+            .active_uploads
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        active.iter().cloned().collect()
     }
 
     /// Create a store facade from an [`AppConfig`].
@@ -229,6 +407,12 @@ impl SnowStore {
     /// Builder: replace the clock.
     pub fn with_clock(mut self, now: Clock) -> Self {
         self.now = now;
+        self
+    }
+
+    /// Builder: set the in-memory staging chunk size (minimum 1 byte).
+    pub fn with_stage_chunk_bytes(mut self, bytes: usize) -> Self {
+        self.stage_chunk_bytes = bytes.max(1);
         self
     }
 
@@ -376,7 +560,7 @@ impl SnowStore {
     ) -> StorageResult<BlobUploadResult> {
         let actual = sha256_bytes(&data);
         if actual.as_str() != key.hex() {
-            return Err(StorageError::IntegrityMismatch {
+            return Err(StorageError::UploadDigestMismatch {
                 key: key.s3_key(),
                 expected: key.hex().to_string(),
                 actual: actual.as_str().to_string(),
@@ -400,6 +584,10 @@ impl SnowStore {
 
     /// Stream a blob with a known key, verifying the SHA-256 digest matches the
     /// key before committing it to object storage.
+    ///
+    /// Payloads larger than `stage_chunk_bytes` are staged as immutable
+    /// `.uploads/<uuid>/part-*` S3 objects (never local `/tmp`) and committed
+    /// by streaming the parts back in order.
     pub async fn put_blob_with_key_stream<S>(
         &self,
         key: &BlobKey,
@@ -409,9 +597,11 @@ impl SnowStore {
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
     {
-        let spooled = spool_stream(stream, max_bytes).await?;
-        let size = spooled.size;
-        let deduplicated = self.put_spooled_blob_stream(key, spooled).await?;
+        let staged = self.stage_stream_to_s3(stream, max_bytes).await?;
+        let size = match &staged {
+            StagedPayload::Inline { size, .. } | StagedPayload::S3Parts { size, .. } => *size,
+        };
+        let deduplicated = self.commit_staged_blob(key, staged).await?;
         Ok(BlobUploadResult {
             blob_key: key.clone(),
             size,
@@ -419,56 +609,249 @@ impl SnowStore {
         })
     }
 
-    async fn put_spooled_blob_stream(
+    async fn cleanup_staged_parts(&self, parts: &[StagedPart]) {
+        for part in parts {
+            if let Err(err) = self.cleanup_staging(&part.key).await {
+                tracing::warn!(
+                    key = %part.key,
+                    error = %err,
+                    "failed to clean up staging object"
+                );
+            }
+        }
+    }
+
+    async fn stage_stream_to_s3<S>(
+        &self,
+        mut stream: S,
+        max_bytes: Option<u64>,
+    ) -> StorageResult<StagedPayload>
+    where
+        S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
+    {
+        let upload_id = Uuid::new_v4().to_string();
+        let guard = self.begin_active_upload(&upload_id);
+        let mut staged_parts: Vec<StagedPart> = Vec::new();
+        match self
+            .stage_stream_to_s3_inner(&upload_id, &mut stream, max_bytes, &mut staged_parts)
+            .await
+        {
+            Ok(RawStagedPayload::Inline {
+                bytes,
+                digest_bytes,
+                size,
+            }) => Ok(StagedPayload::Inline {
+                bytes,
+                digest_bytes,
+                size,
+            }),
+            Ok(RawStagedPayload::S3Parts {
+                parts,
+                digest_bytes,
+                size,
+            }) => Ok(StagedPayload::S3Parts {
+                parts,
+                digest_bytes,
+                size,
+                guard,
+            }),
+            Err(err) => {
+                self.cleanup_staged_parts(&staged_parts).await;
+                Err(err)
+            }
+        }
+    }
+
+    async fn stage_stream_to_s3_inner<S>(
+        &self,
+        upload_id: &str,
+        stream: &mut S,
+        max_bytes: Option<u64>,
+        staged_parts: &mut Vec<StagedPart>,
+    ) -> StorageResult<RawStagedPayload>
+    where
+        S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
+    {
+        let chunk_limit = self.stage_chunk_bytes.max(1);
+        let mut hasher = Sha256::new();
+        let mut total_size: u64 = 0;
+        let mut buffer: Vec<u8> = Vec::new();
+        let mut part_index: usize = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk?;
+            let chunk_len = chunk.len() as u64;
+            if let Some(limit) = max_bytes {
+                let exceeded = match total_size.checked_add(chunk_len) {
+                    Some(total) => total > limit,
+                    None => true,
+                };
+                if exceeded {
+                    return Err(StorageError::PayloadTooLarge { limit });
+                }
+            }
+            total_size = total_size
+                .checked_add(chunk_len)
+                .ok_or_else(|| StorageError::InvalidState("upload size overflow".to_string()))?;
+            hasher.update(&chunk);
+
+            let mut offset = 0usize;
+            while offset < chunk.len() {
+                if buffer.len() == chunk_limit {
+                    self.flush_staging_part(upload_id, &mut part_index, &mut buffer, staged_parts)
+                        .await?;
+                }
+                let space = chunk_limit - buffer.len();
+                let take = space.min(chunk.len() - offset);
+                buffer.extend_from_slice(&chunk[offset..offset + take]);
+                offset += take;
+            }
+        }
+
+        let digest_bytes = hasher.finalize().to_vec();
+        if staged_parts.is_empty() {
+            return Ok(RawStagedPayload::Inline {
+                bytes: Bytes::from(buffer),
+                digest_bytes,
+                size: total_size,
+            });
+        }
+        if !buffer.is_empty() {
+            self.flush_staging_part(upload_id, &mut part_index, &mut buffer, staged_parts)
+                .await?;
+        }
+        Ok(RawStagedPayload::S3Parts {
+            parts: std::mem::take(staged_parts),
+            digest_bytes,
+            size: total_size,
+        })
+    }
+
+    async fn flush_staging_part(
+        &self,
+        upload_id: &str,
+        part_index: &mut usize,
+        buffer: &mut Vec<u8>,
+        staged_parts: &mut Vec<StagedPart>,
+    ) -> StorageResult<()> {
+        let part_key = format!("{UPLOADS_PREFIX}{upload_id}/part-{:08}", *part_index);
+        let body = Bytes::from(std::mem::take(buffer));
+        let size = body.len() as u64;
+        let digest = Sha256::digest(&body);
+        let mut sha256 = [0u8; 32];
+        sha256.copy_from_slice(&digest);
+        // Register the part for cleanup BEFORE the PUT so an ambiguous PUT
+        // failure (object persisted but transport error returned) still
+        // triggers cleanup of this key.
+        staged_parts.push(StagedPart {
+            key: part_key.clone(),
+            size,
+            sha256,
+        });
+        let checksum = Some(sha256_base64(&body));
+        let (condition, checksum) = self
+            .prepare_put(&part_key, PutCondition::Unconditional, checksum)
+            .await?;
+        let request = PutObjectRequest {
+            key: part_key,
+            body,
+            content_type: Some("application/octet-stream".to_string()),
+            checksum_sha256_b64: checksum,
+            condition,
+        };
+        self.store.put_object(request).await?;
+        *part_index += 1;
+        Ok(())
+    }
+
+    async fn commit_staged_blob(
         &self,
         key: &BlobKey,
-        spooled: SpooledUpload,
+        staged: StagedPayload,
     ) -> StorageResult<bool> {
-        let SpooledUpload {
-            temp,
-            file,
-            digest_bytes,
-            size,
-        } = spooled;
+        let (digest_bytes, size, parts, inline_bytes, _guard) = match staged {
+            StagedPayload::Inline {
+                bytes,
+                digest_bytes,
+                size,
+            } => (digest_bytes, size, Vec::new(), Some(bytes), None),
+            StagedPayload::S3Parts {
+                parts,
+                digest_bytes,
+                size,
+                guard,
+            } => (digest_bytes, size, parts, None, Some(guard)),
+        };
         let actual_hex = hex::encode(&digest_bytes);
         if actual_hex != key.hex() {
-            drop(temp);
-            return Err(StorageError::IntegrityMismatch {
+            self.cleanup_staged_parts(&parts).await;
+            return Err(StorageError::UploadDigestMismatch {
                 key: key.s3_key(),
                 expected: key.hex().to_string(),
                 actual: actual_hex,
             });
         }
-        let checksum_b64 = base64::engine::general_purpose::STANDARD.encode(&digest_bytes);
+        match inline_bytes {
+            Some(bytes) => {
+                self.put_immutable_bytes(
+                    &key.s3_key(),
+                    bytes,
+                    "application/octet-stream",
+                    key.digest(),
+                )
+                .await
+            }
+            None => {
+                let result = self
+                    .commit_staged_parts(key, &parts, &digest_bytes, size)
+                    .await;
+                self.cleanup_staged_parts(&parts).await;
+                result
+            }
+        }
+    }
+
+    async fn commit_staged_parts(
+        &self,
+        key: &BlobKey,
+        parts: &[StagedPart],
+        digest_bytes: &[u8],
+        size: u64,
+    ) -> StorageResult<bool> {
+        if self.head_blob(key).await?.is_some() {
+            return match self.verify_blob_integrity(key).await? {
+                Some(_) => Ok(true),
+                None => Err(StorageError::NotFound(key.s3_key())),
+            };
+        }
+        let checksum_b64 = base64::engine::general_purpose::STANDARD.encode(digest_bytes);
         let s3_key = key.s3_key();
         let (condition, checksum) = self
             .prepare_put(&s3_key, PutCondition::IfNoneMatchStar, Some(checksum_b64))
             .await?;
         let request = PutObjectStreamRequest {
             key: s3_key.clone(),
-            body: stream_file_chunks(file),
+            body: concatenated_part_stream(Arc::clone(&self.store), parts.to_vec(), size),
             content_length: size,
             content_sha256_hex: key.hex().to_string(),
             content_type: Some("application/octet-stream".to_string()),
             checksum_sha256_b64: checksum,
             condition,
         };
-        let result = self.store.put_object_stream(request).await;
-        drop(temp);
-        match result {
+        match self.store.put_object_stream(request).await {
             Ok(_) => Ok(false),
             Err(StorageError::PreconditionFailed(_)) => {
                 match self.verify_blob_integrity(key).await? {
                     Some(_) => Ok(true),
-                    None => Err(StorageError::NotFound(key.s3_key())),
+                    None => Err(StorageError::NotFound(s3_key)),
                 }
             }
             Err(err) => Err(err),
         }
     }
 
-    /// Spool a non-seekable stream to a temporary file, hash it incrementally,
-    /// enforce `max_bytes`, and stream it to object storage.
+    /// Stage a non-seekable stream in S3 `.uploads/` parts, hash it
+    /// incrementally, enforce `max_bytes`, and commit it to object storage.
     pub async fn put_blob_stream_bounded<S>(
         &self,
         stream: S,
@@ -477,11 +860,17 @@ impl SnowStore {
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
     {
-        let spooled = spool_stream(stream, max_bytes).await?;
-        let digest_hex = hex::encode(&spooled.digest_bytes);
+        let staged = self.stage_stream_to_s3(stream, max_bytes).await?;
+        let digest_bytes = match &staged {
+            StagedPayload::Inline { digest_bytes, .. }
+            | StagedPayload::S3Parts { digest_bytes, .. } => digest_bytes,
+        };
+        let digest_hex = hex::encode(digest_bytes);
         let key = BlobKey::parse(&format!("sha256-{digest_hex}"))?;
-        let size = spooled.size;
-        let deduplicated = self.put_spooled_blob_stream(&key, spooled).await?;
+        let size = match &staged {
+            StagedPayload::Inline { size, .. } | StagedPayload::S3Parts { size, .. } => *size,
+        };
+        let deduplicated = self.commit_staged_blob(&key, staged).await?;
         Ok(BlobUploadResult {
             blob_key: key,
             size,
@@ -489,7 +878,7 @@ impl SnowStore {
         })
     }
 
-    /// Spool a non-seekable stream to a temporary file, hash it, and commit it.
+    /// Stage a non-seekable stream in S3 `.uploads/` parts, hash it, and commit it.
     pub async fn put_blob_stream<S>(&self, stream: S) -> StorageResult<BlobUploadResult>
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
@@ -501,6 +890,7 @@ impl SnowStore {
     pub async fn stage_upload(&self, data: impl AsRef<[u8]>) -> StorageResult<String> {
         let bytes = Bytes::copy_from_slice(data.as_ref());
         let key = format!("{UPLOADS_PREFIX}{}", Uuid::new_v4());
+        let target_guard = self.begin_active_staging_key(&key);
         let checksum = Some(sha256_base64(&bytes));
         let (condition, checksum) = self
             .prepare_put(&key, PutCondition::Unconditional, checksum)
@@ -513,39 +903,86 @@ impl SnowStore {
             condition,
         };
         self.store.put_object(request).await?;
+        drop(target_guard);
         Ok(key)
     }
 
-    /// Spool a stream and upload it to a unique `.uploads/<uuid>` staging key.
+    /// Stage a stream and upload it to a unique `.uploads/<uuid>` staging key.
+    ///
+    /// Large payloads are staged in `.uploads/<uuid>/part-*` S3 objects and
+    /// then concatenated into a single `.uploads/<uuid>` object before the
+    /// temporary parts are cleaned up. No local disk is used.
     pub async fn stage_upload_stream<S>(&self, stream: S) -> StorageResult<String>
     where
         S: futures::Stream<Item = Result<Bytes, StorageError>> + Send + Unpin,
     {
-        let spooled = spool_stream(stream, None).await?;
-        let SpooledUpload {
-            temp,
-            file,
-            digest_bytes,
-            size,
-        } = spooled;
-        let key = format!("{UPLOADS_PREFIX}{}", Uuid::new_v4());
-        let checksum_b64 = base64::engine::general_purpose::STANDARD.encode(&digest_bytes);
+        let staged = self.stage_stream_to_s3(stream, None).await?;
+        match staged {
+            StagedPayload::Inline {
+                bytes,
+                digest_bytes,
+                size: _,
+            } => {
+                let key = format!("{UPLOADS_PREFIX}{}", Uuid::new_v4());
+                let target_guard = self.begin_active_staging_key(&key);
+                let checksum =
+                    Some(base64::engine::general_purpose::STANDARD.encode(&digest_bytes));
+                let (condition, checksum) = self
+                    .prepare_put(&key, PutCondition::Unconditional, checksum)
+                    .await?;
+                let request = PutObjectRequest {
+                    key: key.clone(),
+                    body: bytes,
+                    content_type: Some("application/octet-stream".to_string()),
+                    checksum_sha256_b64: checksum,
+                    condition,
+                };
+                self.store.put_object(request).await?;
+                drop(target_guard);
+                Ok(key)
+            }
+            StagedPayload::S3Parts {
+                parts,
+                digest_bytes,
+                size,
+                guard,
+            } => {
+                let key = format!("{UPLOADS_PREFIX}{}", Uuid::new_v4());
+                let target_guard = self.begin_active_staging_key(&key);
+                let result = self
+                    .commit_concatenated_staging(&key, &parts, &digest_bytes, size)
+                    .await;
+                self.cleanup_staged_parts(&parts).await;
+                drop(guard);
+                result?;
+                drop(target_guard);
+                Ok(key)
+            }
+        }
+    }
+
+    async fn commit_concatenated_staging(
+        &self,
+        key: &str,
+        parts: &[StagedPart],
+        digest_bytes: &[u8],
+        size: u64,
+    ) -> StorageResult<()> {
+        let checksum = Some(base64::engine::general_purpose::STANDARD.encode(digest_bytes));
         let (condition, checksum) = self
-            .prepare_put(&key, PutCondition::Unconditional, Some(checksum_b64))
+            .prepare_put(key, PutCondition::Unconditional, checksum)
             .await?;
         let request = PutObjectStreamRequest {
-            key: key.clone(),
-            body: stream_file_chunks(file),
+            key: key.to_string(),
+            body: concatenated_part_stream(Arc::clone(&self.store), parts.to_vec(), size),
             content_length: size,
-            content_sha256_hex: hex::encode(&digest_bytes),
+            content_sha256_hex: hex::encode(digest_bytes),
             content_type: Some("application/octet-stream".to_string()),
             checksum_sha256_b64: checksum,
             condition,
         };
-        let result = self.store.put_object_stream(request).await;
-        drop(temp);
-        result?;
-        Ok(key)
+        self.store.put_object_stream(request).await?;
+        Ok(())
     }
 
     /// Remove a `.uploads/` staging object, treating a missing object as success.
@@ -692,10 +1129,8 @@ impl SnowStore {
                 actual: actual.as_str().to_string(),
             });
         }
-        Ok(Manifest::from_verified_bytes(
-            &response.body,
-            snow_path.digest(),
-        )?)
+        Manifest::from_verified_snow_path(&response.body, snow_path)
+            .map_err(|err| map_persisted_parse_error(&key, snow_path.as_str(), err))
     }
 
     /// Load manifests breadth-first while enforcing [`MAX_DAG_NODES`] and
@@ -769,6 +1204,22 @@ impl SnowStore {
 
     /// Validate, deduplicate-check, and persist a manifest.
     pub async fn put_manifest(&self, manifest: &Manifest) -> StorageResult<ManifestPutResult> {
+        let (result, _loaded) = self
+            .put_manifest_with_known_graph(manifest, BTreeMap::new())
+            .await?;
+        Ok(result)
+    }
+
+    /// Validate and persist a manifest, reusing `known` manifests instead of
+    /// re-fetching them from S3. Any referenced manifests absent from `known`
+    /// are loaded (bounded by [`MAX_DAG_NODES`]/[`MAX_DAG_DEPTH`]) so the
+    /// returned map is the complete reachable closure including the new
+    /// manifest.
+    async fn put_manifest_with_known_graph(
+        &self,
+        manifest: &Manifest,
+        mut known: BTreeMap<SnowPath, Manifest>,
+    ) -> StorageResult<(ManifestPutResult, BTreeMap<SnowPath, Manifest>)> {
         manifest.validate()?;
         let bytes = manifest.canonical_bytes()?;
         let digest = sha256_bytes(&bytes);
@@ -783,13 +1234,11 @@ impl SnowStore {
             }
         }
 
-        let mut loaded = BTreeMap::new();
-        loaded.insert(snow_path.clone(), manifest.clone());
+        known.insert(snow_path.clone(), manifest.clone());
         let mut queued = HashSet::new();
-        queued.insert(snow_path.clone());
         let mut queue = VecDeque::new();
         for child in manifest.referenced_objects() {
-            if loaded.contains_key(&child) {
+            if known.contains_key(&child) {
                 continue;
             }
             if queued.insert(child.clone()) {
@@ -800,7 +1249,7 @@ impl SnowStore {
             }
         }
         let loaded = self
-            .load_manifests_bounded(loaded, queue, queued, true)
+            .load_manifests_bounded(known, queue, queued, true)
             .await?;
 
         match check_acyclic(&snow_path, manifest, |path| {
@@ -823,12 +1272,15 @@ impl SnowStore {
             )
             .await?;
 
-        Ok(ManifestPutResult {
-            snow_path,
-            digest,
-            manifest_key,
-            deduplicated,
-        })
+        Ok((
+            ManifestPutResult {
+                snow_path,
+                digest,
+                manifest_key,
+                deduplicated,
+            },
+            loaded,
+        ))
     }
 
     /// Fetch and verify a manifest.
@@ -869,8 +1321,9 @@ impl SnowStore {
         })
     }
 
-    /// Fetch and verify an `FsTree` snapshot.
-    pub async fn get_tree(&self, tree_key: &TreeKey) -> StorageResult<FsTree> {
+    /// Fetch the exact persisted bytes of an `FsTree` snapshot and verify them
+    /// against the tree key digest and canonical tree format.
+    pub async fn get_tree_persisted_bytes(&self, tree_key: &TreeKey) -> StorageResult<Bytes> {
         let key = tree_key.as_str();
         let response = self.store.get_object(key).await?;
         let actual = sha256_bytes(&response.body);
@@ -881,7 +1334,16 @@ impl SnowStore {
                 actual: actual.as_str().to_string(),
             });
         }
-        Ok(FsTree::from_verified_bytes(&response.body, tree_key)?)
+        FsTree::from_verified_bytes(&response.body, tree_key)
+            .map_err(|err| map_persisted_parse_error(key, key, err))?;
+        Ok(response.body)
+    }
+
+    /// Fetch and verify an `FsTree` snapshot.
+    pub async fn get_tree(&self, tree_key: &TreeKey) -> StorageResult<FsTree> {
+        let bytes = self.get_tree_persisted_bytes(tree_key).await?;
+        FsTree::from_verified_bytes(&bytes, tree_key)
+            .map_err(|err| map_persisted_parse_error(tree_key.as_str(), tree_key.as_str(), err))
     }
 
     /// Compute the deterministic diff between two tree snapshots.
@@ -900,7 +1362,9 @@ impl SnowStore {
     ) -> StorageResult<Option<(SnowFlake, Option<String>)>> {
         match self.store.get_object(ACTIVE_FLAKE_KEY).await {
             Ok(response) => {
-                let flake = SnowFlake::from_bytes(&response.body)?;
+                let flake = SnowFlake::from_bytes(&response.body).map_err(|err| {
+                    map_persisted_parse_error(ACTIVE_FLAKE_KEY, ACTIVE_FLAKE_KEY, err)
+                })?;
                 Ok(Some((flake, response.etag)))
             }
             Err(StorageError::NotFound(_)) => Ok(None),
@@ -1100,7 +1564,8 @@ impl SnowStore {
                 actual: actual.as_str().to_string(),
             });
         }
-        Ok(SnowFlake::from_verified_history_bytes(&response.body, key)?)
+        SnowFlake::from_verified_history_bytes(&response.body, key)
+            .map_err(|err| map_persisted_parse_error(key_str, key_str, err))
     }
 
     async fn commit_flake(
@@ -1110,10 +1575,24 @@ impl SnowStore {
         mut next: SnowFlake,
     ) -> StorageResult<SnowFlake> {
         debug_assert_eq!(next.generation, current.generation + 1);
+        // Construct both the immutable historical snapshot and the final active
+        // `next` flake (with this generation's history entry already applied)
+        // and validate both before writing either to S3.
         let snapshot = next.clone();
         let snapshot_bytes = snapshot.canonical_bytes()?;
         let snapshot_digest = sha256_bytes(&snapshot_bytes);
         let history_key = FlakeHistoryKey::new(next.generation, snapshot_digest.clone());
+        let timestamp = next.updated_at;
+        next.record_history_entry(
+            FlakeHistoryEntry {
+                generation: next.generation,
+                flake_key: history_key.clone(),
+                timestamp,
+            },
+            self.flake_config.history_retention,
+        );
+        snapshot.validate()?;
+        next.validate()?;
         self.put_immutable_bytes(
             history_key.as_str(),
             Bytes::from(snapshot_bytes),
@@ -1121,16 +1600,6 @@ impl SnowStore {
             &snapshot_digest,
         )
         .await?;
-
-        let timestamp = next.updated_at;
-        next.record_history_entry(
-            FlakeHistoryEntry {
-                generation: next.generation,
-                flake_key: history_key,
-                timestamp,
-            },
-            self.flake_config.history_retention,
-        );
 
         let active_bytes = next.canonical_bytes()?;
         let condition = match prev_etag {
@@ -1164,6 +1633,9 @@ impl SnowStore {
         expected_generation: u64,
         tree_key: TreeKey,
     ) -> StorageResult<SnowFlake> {
+        if tree_id.is_empty() {
+            return Err(StorageError::Core(CoreError::Validation));
+        }
         let _guard = self.flake_lock.lock().await;
         let (current, etag) = self.load_active_flake_for_mutation().await?;
         Self::check_generation(expected_generation, &current)?;
@@ -1190,17 +1662,16 @@ impl SnowStore {
             Some(existing) => {
                 existing.generation = generation;
                 existing.tree_key = tree_key;
-                existing.history.push(entry);
+                existing.record_history_entry(entry, self.flake_config.history_retention);
             }
             None => {
-                next.pinned_trees.insert(
-                    tree_id.to_string(),
-                    PinnedTree {
-                        generation,
-                        tree_key,
-                        history: vec![entry],
-                    },
-                );
+                let mut pinned = PinnedTree {
+                    generation,
+                    tree_key,
+                    history: Vec::new(),
+                };
+                pinned.record_history_entry(entry, self.flake_config.history_retention);
+                next.pinned_trees.insert(tree_id.to_string(), pinned);
             }
         }
         self.commit_flake(&current, etag, next).await
@@ -1298,6 +1769,224 @@ impl SnowStore {
         next.pinned_trees = historical.pinned_trees;
         next.pinned_objects = historical.pinned_objects;
         self.commit_flake(&current, etag, next).await
+    }
+
+    /// Derive and commit an ancestor cascade after updating a snow object.
+    ///
+    /// The new manifest is persisted first, then every active manifest that
+    /// directly or transitively references `old_path` is rewritten bottom-up to
+    /// reference the new child. Any target tree containing a replaced root is
+    /// snapshotted as a new immutable `FsTree` (with `parent_id` pointing at the
+    /// previous tree id), and the active `SnowFlake` is advanced by one
+    /// generation atomically under the flake lock.
+    ///
+    /// `derived_objects` contains only newly derived ancestors and excludes the
+    /// direct `old_path -> new_path` mapping.
+    pub async fn derive_object_cascade(
+        &self,
+        old_path: &SnowPath,
+        new_manifest: &Manifest,
+        expected_generation: u64,
+        tree_ids: Option<&[String]>,
+    ) -> StorageResult<CascadeUpdateResult> {
+        new_manifest.validate()?;
+        let new_path = new_manifest.snow_path()?;
+
+        let _guard = self.flake_lock.lock().await;
+        let (current, etag) = self.load_active_flake_for_mutation().await?;
+        Self::check_generation(expected_generation, &current)?;
+
+        let target_tree_ids: BTreeSet<String> = match tree_ids {
+            Some(ids) => {
+                for tree_id in ids {
+                    if !current.pinned_trees.contains_key(tree_id) {
+                        return Err(StorageError::NotFound(format!("pinned tree {tree_id}")));
+                    }
+                }
+                ids.iter().cloned().collect()
+            }
+            None => current.pinned_trees.keys().cloned().collect(),
+        };
+
+        let mut target_trees: BTreeMap<String, FsTree> = BTreeMap::new();
+        for tree_id in &target_tree_ids {
+            let pinned = current
+                .pinned_trees
+                .get(tree_id)
+                .ok_or_else(|| StorageError::NotFound(format!("pinned tree {tree_id}")))?;
+            let tree = self.get_tree(&pinned.tree_key).await?;
+            target_trees.insert(tree_id.clone(), tree);
+        }
+
+        let mut root_set: BTreeSet<SnowPath> = BTreeSet::new();
+        for tree in target_trees.values() {
+            for snow_path in tree.entries.values() {
+                root_set.insert(snow_path.clone());
+            }
+        }
+        if tree_ids.is_none() {
+            for snow_path in current.pinned_objects.keys() {
+                root_set.insert(snow_path.clone());
+            }
+        }
+        let roots: Vec<SnowPath> = root_set.into_iter().collect();
+        let loaded = self.preload_manifests(&roots, false).await?;
+        if !loaded.contains_key(old_path) {
+            return Err(StorageError::NotFound(format!(
+                "active object {}",
+                old_path.as_str()
+            )));
+        }
+
+        let ancestors = if new_path == *old_path {
+            Vec::new()
+        } else {
+            compute_ancestor_cascade_order(old_path, &loaded)?
+        };
+        let (new_put, mut known) = self
+            .put_manifest_with_known_graph(new_manifest, loaded)
+            .await?;
+        debug_assert_eq!(new_put.snow_path, new_path);
+        if new_path == *old_path {
+            return Ok(CascadeUpdateResult {
+                old_path: old_path.clone(),
+                new_path,
+                derived_objects: BTreeMap::new(),
+                updated_trees: BTreeMap::new(),
+                flake: current,
+            });
+        }
+
+        let mut replacements: BTreeMap<SnowPath, SnowPath> = BTreeMap::new();
+        replacements.insert(old_path.clone(), new_path.clone());
+        let mut derived_objects: BTreeMap<SnowPath, SnowPath> = BTreeMap::new();
+
+        for old_ancestor in ancestors {
+            let mut ancestor_manifest = known.get(&old_ancestor).cloned().ok_or_else(|| {
+                StorageError::InvalidState(format!(
+                    "ancestor {} missing from loaded manifests",
+                    old_ancestor.as_str()
+                ))
+            })?;
+            for child_path in ancestor_manifest.references.values_mut() {
+                if let Some(replacement) = replacements.get(child_path) {
+                    *child_path = replacement.clone();
+                }
+            }
+            let (put, updated_known) = self
+                .put_manifest_with_known_graph(&ancestor_manifest, known)
+                .await?;
+            known = updated_known;
+            replacements.insert(old_ancestor.clone(), put.snow_path.clone());
+            derived_objects.insert(old_ancestor, put.snow_path);
+        }
+
+        let now = self.current_time();
+        let mut rewritten_trees: Vec<(String, FsTree)> = Vec::new();
+        for (tree_id, old_tree) in &target_trees {
+            let has_replacement = old_tree
+                .entries
+                .values()
+                .any(|snow_path| replacements.contains_key(snow_path));
+            if !has_replacement {
+                continue;
+            }
+            let mut entries = BTreeMap::new();
+            for (virtual_path, snow_path) in &old_tree.entries {
+                let mapped = replacements
+                    .get(snow_path)
+                    .cloned()
+                    .unwrap_or_else(|| snow_path.clone());
+                entries.insert(virtual_path.clone(), mapped);
+            }
+            let new_tree = FsTree {
+                header: FsTreeHeader {
+                    schema_version: old_tree.header.schema_version,
+                    id: old_tree.header.id.clone(),
+                    name: old_tree.header.name.clone(),
+                    parent_id: Some(old_tree.header.id.clone()),
+                    timestamp: now,
+                    compression: old_tree.header.compression,
+                },
+                entries,
+            };
+            rewritten_trees.push((tree_id.clone(), new_tree));
+        }
+
+        let generation = current.generation + 1;
+        let mut next = current.clone();
+        next.generation = generation;
+        next.updated_at = now;
+        if tree_ids.is_none() {
+            // Rebuild the direct-pin map from scratch so overlapping mappings
+            // (for example `A -> B` and `B -> B'`) keep every pinned target.
+            let mut pinned_objects: BTreeMap<SnowPath, PinnedObject> = BTreeMap::new();
+            for (old_pin, pinned_obj) in &current.pinned_objects {
+                if let Some(replacement) = replacements.get(old_pin) {
+                    pinned_objects
+                        .entry(replacement.clone())
+                        .or_insert(PinnedObject { pinned_at: now });
+                } else {
+                    pinned_objects
+                        .entry(old_pin.clone())
+                        .or_insert_with(|| pinned_obj.clone());
+                }
+            }
+            next.pinned_objects = pinned_objects;
+        }
+
+        // Verify that the new object, every derived ancestor, every entry of
+        // every rewritten FsTree (including unaffected sibling roots), and
+        // every affected direct pin in `next.pinned_objects` have complete
+        // transitive manifest and blob dependency closures before writing any
+        // rewritten tree or advancing the active flake.
+        let mut roots_to_verify: Vec<SnowPath> =
+            Vec::with_capacity(1 + derived_objects.len() + rewritten_trees.len());
+        roots_to_verify.push(new_path.clone());
+        roots_to_verify.extend(derived_objects.values().cloned());
+        for (_tree_id, tree) in &rewritten_trees {
+            roots_to_verify.extend(tree.entries.values().cloned());
+        }
+        for old_pin in current.pinned_objects.keys() {
+            if let Some(replacement) = replacements.get(old_pin) {
+                if next.pinned_objects.contains_key(replacement) {
+                    roots_to_verify.push(replacement.clone());
+                }
+            }
+        }
+        roots_to_verify.sort();
+        roots_to_verify.dedup();
+        self.verify_closure_dependencies(&roots_to_verify).await?;
+
+        let mut updated_trees: BTreeMap<String, TreeKey> = BTreeMap::new();
+        for (tree_id, new_tree) in rewritten_trees {
+            let put_tree = self.put_tree(&new_tree).await?;
+            updated_trees.insert(tree_id, put_tree.tree_key);
+        }
+        for (tree_id, new_tree_key) in &updated_trees {
+            let pinned = next
+                .pinned_trees
+                .get_mut(tree_id)
+                .ok_or_else(|| StorageError::NotFound(format!("pinned tree {tree_id}")))?;
+            pinned.generation = generation;
+            pinned.tree_key = new_tree_key.clone();
+            pinned.record_history_entry(
+                PinnedTreeHistory {
+                    generation,
+                    tree_key: new_tree_key.clone(),
+                    timestamp: now,
+                },
+                self.flake_config.history_retention,
+            );
+        }
+        let flake = self.commit_flake(&current, etag, next).await?;
+        Ok(CascadeUpdateResult {
+            old_path: old_path.clone(),
+            new_path,
+            derived_objects,
+            updated_trees,
+            flake,
+        })
     }
 
     // ---------------------------------------------------------------------

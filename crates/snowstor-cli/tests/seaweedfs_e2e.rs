@@ -17,11 +17,15 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
+use chrono::{TimeZone, Utc};
 use serde::de::DeserializeOwned;
 use snowstor_api::dto::*;
 use snowstor_api::{AppState, RunningServer, ServerBindConfig};
 use snowstor_cli::client::{ClientConfig, ClientError, ProtocolMode, ResponseMeta, SnowClient};
-use snowstor_cli::fs_ops::{export_object, ExportReport, FsError, ImportResult};
+use snowstor_cli::fs_ops::{
+    derive_path, export_object, export_tree, import_path, DeriveOptions, ExportReport, FsError,
+    ImportOptions, ImportResult, TreeExportReport,
+};
 use snowstor_core::{
     BlobKey, ConditionalWriteMode, ContentEntry, CoreError, FlakeConfig, GcConfig, Manifest,
     NodeMetadata, S3Config, SnowFlake, SnowPath, TreeCompression, SCHEMA_VERSION,
@@ -32,6 +36,10 @@ use tempfile::TempDir;
 use tokio::process::Command as TokioCommand;
 
 const WEED_PORTS: usize = 8;
+
+/// Serializes SeaweedFS startup so concurrent E2E tests never race ephemeral
+/// port selection between dropping probe listeners and `weed server` binding.
+static SEAWEED_START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// RAII harness managing a real temporary SeaweedFS `weed server` process.
 struct SeaweedFsHarness {
@@ -51,6 +59,7 @@ impl SeaweedFsHarness {
     }
 
     async fn start_with_auth(auth: Option<(&str, &str)>) -> Self {
+        let _start_guard = SEAWEED_START_LOCK.lock().await;
         let version = weed_version();
         println!("weed version:\n{version}");
 
@@ -1799,6 +1808,777 @@ async fn e2e_composite_references_special_names_and_hardlink_safety() {
         2,
         "pre-existing hardlink must remain linked to the sentinel"
     );
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_chunked_streaming_uploads_stage_through_uploads_prefix() {
+    let harness = SeaweedFsHarness::start().await;
+    let bucket = unique_bucket("chunked");
+    let s3_config = S3Config {
+        endpoint: harness.endpoint().to_string(),
+        bucket,
+        conditional_writes: ConditionalWriteMode::Auto,
+        ..S3Config::default()
+    };
+    let s3 = S3ObjectStore::from_config(&s3_config).expect("build S3 object store");
+    s3.ensure_bucket().await.expect("ensure S3 bucket");
+    let backend: Arc<dyn ObjectStore> = Arc::new(s3.clone());
+    let store = Arc::new(
+        SnowStore::new(
+            backend,
+            GcConfig::default(),
+            FlakeConfig::default(),
+            ConditionalWriteMode::Auto,
+        )
+        .with_stage_chunk_bytes(4096),
+    );
+    let env = start_server(Arc::clone(&store), None, false).await;
+    let http_endpoint = format!("http://{}", env.server.http_addr);
+    let client = SnowClient::new(
+        ClientConfig::new(http_endpoint.clone()).with_protocol(ProtocolMode::Http1),
+    )
+    .expect("build HTTP/1.1 client");
+
+    // POST /v1/blobs with > 16 KiB forces .uploads/<uuid>/part-* S3 staging.
+    let post_payload: Vec<u8> = (0..40 * 1024).map(|index| (index % 251) as u8).collect();
+    let post_result = client
+        .post_blob(Bytes::from(post_payload.clone()))
+        .await
+        .expect("POST chunked blob");
+    assert_eq!(post_result.blob_key, BlobKey::from_bytes(&post_payload));
+    assert_eq!(post_result.size, post_payload.len() as u64);
+    assert!(!post_result.deduplicated);
+    assert_eq!(
+        client
+            .get_blob(&post_result.blob_key)
+            .await
+            .expect("GET POSTed chunked blob")
+            .as_ref(),
+        post_payload.as_slice()
+    );
+    let post_dedup = client
+        .post_blob(Bytes::from(post_payload.clone()))
+        .await
+        .expect("POST dedup chunked blob");
+    assert_eq!(post_dedup.blob_key, post_result.blob_key);
+    assert!(post_dedup.deduplicated);
+
+    // PUT /v1/blobs/{key} with > 16 KiB also stages through .uploads/.
+    let put_payload: Vec<u8> = (0..36 * 1024)
+        .map(|index| ((index * 7 + 3) % 253) as u8)
+        .collect();
+    let put_key = BlobKey::from_bytes(&put_payload);
+    let put_result = client
+        .put_blob(&put_key, Bytes::from(put_payload.clone()))
+        .await
+        .expect("PUT chunked blob");
+    assert_eq!(put_result.blob_key, put_key);
+    assert_eq!(put_result.size, put_payload.len() as u64);
+    assert!(!put_result.deduplicated);
+    assert_eq!(
+        client
+            .get_blob(&put_key)
+            .await
+            .expect("GET PUT chunked blob")
+            .as_ref(),
+        put_payload.as_slice()
+    );
+
+    // Zero leftover .uploads/ objects after both commits.
+    let leftovers = s3
+        .list_objects(".uploads/")
+        .await
+        .expect("list .uploads/ objects");
+    assert!(
+        leftovers.is_empty(),
+        "expected zero leftover .uploads/ objects, found {:?}",
+        leftovers
+            .iter()
+            .map(|object| object.key.clone())
+            .collect::<Vec<_>>()
+    );
+    let blobs = s3
+        .list_objects("blobs/")
+        .await
+        .expect("list blobs/ objects");
+    assert!(blobs
+        .iter()
+        .any(|object| object.key == post_result.blob_key.s3_key()));
+    assert!(blobs.iter().any(|object| object.key == put_key.s3_key()));
+
+    // Sidecar-disabled warnings are explicit when no local --sqlite-path is given.
+    let artifacts = tempfile::tempdir().expect("artifacts temp dir");
+    let warn_v1 = artifacts.path().join("warn_v1");
+    fs::create_dir_all(&warn_v1).expect("create warn_v1");
+    fs::write(warn_v1.join("warn.txt"), b"warn version one").expect("write warn v1");
+    let import = import_path(
+        &client,
+        &ImportOptions {
+            path: warn_v1,
+            name: Some("warn-object".to_string()),
+            pin: false,
+            tree_id: Some("warn".to_string()),
+            virtual_path: Some("/warn".to_string()),
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("import with disabled sidecar");
+    assert!(
+        import.warnings.iter().any(|warning| {
+            warning
+                == "passive cue not recorded: server sidecar is disabled and no --sqlite-path was provided"
+        }),
+        "missing passive cue disabled warning: {:?}",
+        import.warnings
+    );
+    assert!(
+        import.warnings.iter().any(|warning| {
+            warning
+                == "committed record not recorded: server sidecar is disabled and no --sqlite-path was provided"
+        }),
+        "missing committed record disabled warning: {:?}",
+        import.warnings
+    );
+    let warn_v2 = artifacts.path().join("warn_v2");
+    fs::create_dir_all(&warn_v2).expect("create warn_v2");
+    fs::write(warn_v2.join("warn.txt"), b"warn version two").expect("write warn v2");
+    let derived = derive_path(
+        &client,
+        &import.snow_path,
+        &warn_v2,
+        &DeriveOptions {
+            name: Some("warn-object".to_string()),
+            tree_ids: None,
+            references: BTreeMap::new(),
+            sqlite_path: None,
+        },
+    )
+    .await
+    .expect("derive with disabled sidecar");
+    assert!(
+        derived.warnings.iter().any(|warning| {
+            warning
+                == "passive cue not recorded: server sidecar is disabled and no --sqlite-path was provided"
+        }),
+        "missing derive passive cue disabled warning: {:?}",
+        derived.warnings
+    );
+    assert!(
+        derived.warnings.iter().any(|warning| {
+            warning
+                == "committed record not recorded: server sidecar is disabled and no --sqlite-path was provided"
+        }),
+        "missing derive committed record disabled warning: {:?}",
+        derived.warnings
+    );
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_derive_path_cascades_and_rolls_back_losslessly() {
+    let harness = SeaweedFsHarness::start().await;
+    let bucket = unique_bucket("derive");
+    let (_s3, store) = setup_store(&harness, &bucket, 20).await;
+    let sidecar = SidecarDb::open_in_memory().expect("open in-memory sidecar");
+    let env = start_server(Arc::clone(&store), Some(sidecar.clone()), false).await;
+    let http_endpoint = format!("http://{}", env.server.http_addr);
+    let client = SnowClient::new(
+        ClientConfig::new(http_endpoint.clone()).with_protocol(ProtocolMode::Http1),
+    )
+    .expect("build HTTP/1.1 client");
+
+    let artifacts = tempfile::tempdir().expect("artifacts temp dir");
+    let child_v1_dir = artifacts.path().join("v1");
+    let child_v2_dir = artifacts.path().join("v2");
+    fs::create_dir_all(&child_v1_dir).expect("create v1 dir");
+    fs::create_dir_all(&child_v2_dir).expect("create v2 dir");
+    let child_v1_content = b"child version one payload\n".to_vec();
+    let child_v2_content = b"child version two replacement payload\n".to_vec();
+    fs::write(child_v1_dir.join("child.bin"), &child_v1_content).expect("write child v1");
+    fs::write(child_v2_dir.join("child.bin"), &child_v2_content).expect("write child v2");
+
+    let child_import = import_path(
+        &client,
+        &ImportOptions {
+            path: child_v1_dir.join("child.bin"),
+            name: Some("child-object".to_string()),
+            pin: false,
+            tree_id: None,
+            virtual_path: None,
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("import child v1");
+    let old_child_path = child_import.snow_path.clone();
+
+    let parent_dir = artifacts.path().join("parent_src");
+    fs::create_dir_all(&parent_dir).expect("create parent_src");
+    let parent_content = b"parent payload stays stable\n".to_vec();
+    fs::write(parent_dir.join("parent.txt"), &parent_content).expect("write parent.txt");
+    let parent_import = import_path(
+        &client,
+        &ImportOptions {
+            path: parent_dir,
+            name: Some("parent-object".to_string()),
+            pin: false,
+            tree_id: Some("main".to_string()),
+            virtual_path: Some("/parent".to_string()),
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::from([("sub/child".to_string(), old_child_path.clone())]),
+        },
+    )
+    .await
+    .expect("import parent into tree main");
+    let old_parent_path = parent_import.snow_path.clone();
+    let old_tree_key = parent_import.tree_key.clone().expect("old tree key");
+    let flake_before = client.get_flake().await.expect("get flake").flake;
+    assert_eq!(flake_before.generation, 1);
+
+    let local_sqlite = artifacts.path().join("derive-sidecar.sqlite");
+    let derive_result = derive_path(
+        &client,
+        &old_child_path,
+        &child_v2_dir.join("child.bin"),
+        &DeriveOptions {
+            name: Some("child-object".to_string()),
+            tree_ids: None,
+            references: BTreeMap::new(),
+            sqlite_path: Some(local_sqlite.clone()),
+        },
+    )
+    .await
+    .expect("derive child v2");
+    assert_eq!(derive_result.old_path, old_child_path);
+    assert_ne!(derive_result.new_path, old_child_path);
+    assert_eq!(derive_result.flake_generation, 2);
+    assert_eq!(derive_result.flake.generation, 2);
+    let new_parent_path = derive_result
+        .derived_objects
+        .get(&old_parent_path)
+        .cloned()
+        .expect("derived parent manifest");
+    let new_tree_key = derive_result
+        .updated_trees
+        .get("main")
+        .cloned()
+        .expect("updated main tree");
+    assert_eq!(
+        derive_result
+            .flake
+            .pinned_trees
+            .get("main")
+            .expect("main pinned")
+            .tree_key,
+        new_tree_key
+    );
+
+    let new_parent = client
+        .get_object(&new_parent_path)
+        .await
+        .expect("fetch new parent manifest");
+    assert_eq!(
+        new_parent.references.get("sub/child"),
+        Some(&derive_result.new_path)
+    );
+    let new_tree = client
+        .get_tree(&new_tree_key)
+        .await
+        .expect("fetch new tree");
+    assert_eq!(new_tree.entries.get("/parent"), Some(&new_parent_path));
+
+    // Server sidecar asynchronously records the new child, derived parent, and cached tree.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        let committed = sidecar
+            .list_committed_objects()
+            .expect("list committed objects");
+        let has_child = committed
+            .iter()
+            .any(|record| record.snow_path == derive_result.new_path);
+        let has_parent = committed
+            .iter()
+            .any(|record| record.snow_path == new_parent_path);
+        let has_tree = sidecar
+            .has_cached_tree(&new_tree_key)
+            .expect("has cached new tree");
+        if has_child && has_parent && has_tree {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timed out waiting for async sidecar derive bookkeeping (child={has_child}, parent={has_parent}, tree={has_tree})"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+
+    // Local --sqlite-path recorded the cue and committed record for the new child.
+    let local_db = SidecarDb::open(&local_sqlite).expect("reopen local derive sidecar");
+    let cues = local_db
+        .list_passive_cues(&derive_result.new_path)
+        .expect("list local derive cues");
+    assert_eq!(cues.len(), 1);
+    assert_eq!(cues[0].total_bytes, child_v2_content.len() as u64);
+    assert!(local_db
+        .list_committed_objects()
+        .expect("list local committed")
+        .iter()
+        .any(|record| record.snow_path == derive_result.new_path));
+
+    // Export new parent before rollback: nested child has new content.
+    let new_export_dir = artifacts.path().join("export_new");
+    let new_export = export_object(&client, &new_parent_path, &new_export_dir)
+        .await
+        .expect("export new parent");
+    assert_eq!(new_export.files_written, 2);
+    assert_eq!(
+        fs::read(new_export_dir.join("parent.txt")).expect("read new parent.txt"),
+        parent_content
+    );
+    assert_eq!(
+        fs::read(new_export_dir.join("sub/child/child.bin")).expect("read new child"),
+        child_v2_content
+    );
+
+    // Roll back to generation 1: old tree and old child are restored losslessly.
+    let rolled_back = client
+        .rollback_flake(2, 1)
+        .await
+        .expect("rollback to generation 1");
+    assert_eq!(rolled_back.generation, 3);
+    assert_eq!(
+        rolled_back
+            .pinned_trees
+            .get("main")
+            .expect("main pinned after rollback")
+            .tree_key,
+        old_tree_key
+    );
+    let old_export_dir = artifacts.path().join("export_old_after_rollback");
+    let old_export = export_object(&client, &old_parent_path, &old_export_dir)
+        .await
+        .expect("export old parent after rollback");
+    assert_eq!(old_export.files_written, 2);
+    assert_eq!(
+        fs::read(old_export_dir.join("parent.txt")).expect("read old parent.txt"),
+        parent_content
+    );
+    assert_eq!(
+        fs::read(old_export_dir.join("sub/child/child.bin"))
+            .expect("read old child after rollback"),
+        child_v1_content
+    );
+
+    let scrub = client.scrub().await.expect("scrub after cascade/rollback");
+    assert!(scrub.ok, "scrub should be clean: {scrub:?}");
+    assert!(scrub.corrupted.is_empty());
+    let gc = client
+        .gc_with_options(false, Some(0), false)
+        .await
+        .expect("GC after cascade/rollback");
+    assert!(
+        gc.deleted_keys.is_empty(),
+        "GC should not delete any reachable live object: {:?}",
+        gc.deleted_keys
+    );
+    assert!(!gc.deleted_keys.contains(&derive_result.new_path.s3_key()));
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_export_tree_full_subtree_and_exact_entry() {
+    let harness = SeaweedFsHarness::start().await;
+    let bucket = unique_bucket("tree-export");
+    let (_s3, store) = setup_store(&harness, &bucket, 20).await;
+    let env = start_server(Arc::clone(&store), None, false).await;
+    let http_endpoint = format!("http://{}", env.server.http_addr);
+    let client = SnowClient::new(
+        ClientConfig::new(http_endpoint.clone()).with_protocol(ProtocolMode::Http1),
+    )
+    .expect("build HTTP/1.1 client");
+
+    let artifacts = tempfile::tempdir().expect("artifacts temp dir");
+    let child_src = artifacts.path().join("child_src");
+    fs::create_dir_all(child_src.join("nested")).expect("create child_src/nested");
+    let child_content = b"nested child payload for tree export\n".to_vec();
+    let child_file = child_src.join("nested/child.txt");
+    fs::write(&child_file, &child_content).expect("write child.txt");
+    fs::set_permissions(&child_file, fs::Permissions::from_mode(0o600)).expect("set child mode");
+    let child_mtime_ns: i64 = 1_710_000_000_222_333_444;
+    set_times(&child_file, child_mtime_ns, child_mtime_ns).expect("set child times");
+    let child_import = import_path(
+        &client,
+        &ImportOptions {
+            path: child_src,
+            name: Some("child-object".to_string()),
+            pin: false,
+            tree_id: None,
+            virtual_path: None,
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("import child tree");
+
+    let parent_src = artifacts.path().join("parent_src");
+    fs::create_dir_all(&parent_src).expect("create parent_src");
+    let parent_content = b"parent payload for tree export\n".to_vec();
+    let parent_file = parent_src.join("parent.txt");
+    fs::write(&parent_file, &parent_content).expect("write parent.txt");
+    fs::set_permissions(&parent_file, fs::Permissions::from_mode(0o640)).expect("set parent mode");
+    let parent_mtime_ns: i64 = 1_720_000_000_111_222_333;
+    set_times(&parent_file, parent_mtime_ns, parent_mtime_ns).expect("set parent times");
+    let parent_import = import_path(
+        &client,
+        &ImportOptions {
+            path: parent_src,
+            name: Some("parent-object".to_string()),
+            pin: false,
+            tree_id: None,
+            virtual_path: None,
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::from([("sub/dep".to_string(), child_import.snow_path.clone())]),
+        },
+    )
+    .await
+    .expect("import parent with reference");
+
+    let other_src = artifacts.path().join("other_src");
+    fs::create_dir_all(&other_src).expect("create other_src");
+    let other_content = b"other object payload for tree export\n".to_vec();
+    fs::write(other_src.join("other.bin"), &other_content).expect("write other.bin");
+    let other_import = import_path(
+        &client,
+        &ImportOptions {
+            path: other_src,
+            name: Some("other-object".to_string()),
+            pin: false,
+            tree_id: None,
+            virtual_path: None,
+            compression: TreeCompression::None,
+            sqlite_path: None,
+            references: BTreeMap::new(),
+        },
+    )
+    .await
+    .expect("import other object");
+
+    let tree_result = client
+        .create_tree(&CreateTreeRequest {
+            tree_id: "main".to_string(),
+            name: "main".to_string(),
+            parent_id: None,
+            compression: TreeCompression::None,
+            timestamp: None,
+            entries: BTreeMap::from([
+                ("/docs/import".to_string(), parent_import.snow_path.clone()),
+                ("/docs/other".to_string(), other_import.snow_path.clone()),
+                ("/single".to_string(), other_import.snow_path.clone()),
+            ]),
+        })
+        .await
+        .expect("create tree main");
+    let tree_key = tree_result.tree_key.clone();
+    client
+        .pin_tree("main", 0, &tree_key)
+        .await
+        .expect("pin tree main");
+
+    // Full tree export resolved by active tree id.
+    let full_dir = artifacts.path().join("full_export");
+    let full_report = export_tree(&client, "main", None, &full_dir)
+        .await
+        .expect("export full tree");
+    assert_eq!(full_report.tree_key, tree_key);
+    assert_eq!(full_report.entries_exported, 3);
+    assert_eq!(full_report.files_written, 4);
+    assert_eq!(
+        fs::read(full_dir.join("docs/import/parent.txt")).expect("read parent.txt"),
+        parent_content
+    );
+    assert_eq!(
+        fs::read(full_dir.join("docs/import/sub/dep/nested/child.txt")).expect("read child.txt"),
+        child_content
+    );
+    assert_eq!(
+        fs::read(full_dir.join("docs/other/other.bin")).expect("read docs other.bin"),
+        other_content
+    );
+    assert_eq!(
+        fs::read(full_dir.join("single/other.bin")).expect("read single other.bin"),
+        other_content
+    );
+    let exported_parent = full_dir.join("docs/import/parent.txt");
+    let parent_meta = fs::symlink_metadata(&exported_parent).expect("stat exported parent.txt");
+    assert_eq!(parent_meta.mode() & 0o7777, 0o640);
+    assert_eq!(
+        parent_meta.mtime(),
+        parent_mtime_ns.div_euclid(1_000_000_000)
+    );
+    assert_eq!(
+        parent_meta.mtime_nsec(),
+        parent_mtime_ns.rem_euclid(1_000_000_000)
+    );
+    let exported_child = full_dir.join("docs/import/sub/dep/nested/child.txt");
+    let child_meta = fs::symlink_metadata(&exported_child).expect("stat exported child.txt");
+    assert_eq!(child_meta.mode() & 0o7777, 0o600);
+    assert_eq!(child_meta.mtime(), child_mtime_ns.div_euclid(1_000_000_000));
+    assert_eq!(
+        BlobKey::from_bytes(&fs::read(&exported_parent).expect("read parent bytes")),
+        BlobKey::from_bytes(&parent_content)
+    );
+    assert_eq!(
+        BlobKey::from_bytes(&fs::read(&exported_child).expect("read child bytes")),
+        BlobKey::from_bytes(&child_content)
+    );
+
+    // Subtree export with --virtual-path filter, resolved by persisted tree key.
+    let subtree_dir = artifacts.path().join("subtree_export");
+    let subtree_report = export_tree(&client, tree_key.as_str(), Some("/docs"), &subtree_dir)
+        .await
+        .expect("export subtree /docs");
+    assert_eq!(subtree_report.virtual_path_prefix.as_deref(), Some("/docs"));
+    assert_eq!(subtree_report.entries_exported, 2);
+    assert_eq!(
+        fs::read(subtree_dir.join("import/parent.txt")).expect("read subtree parent.txt"),
+        parent_content
+    );
+    assert_eq!(
+        fs::read(subtree_dir.join("import/sub/dep/nested/child.txt"))
+            .expect("read subtree child.txt"),
+        child_content
+    );
+    assert_eq!(
+        fs::read(subtree_dir.join("other/other.bin")).expect("read subtree other.bin"),
+        other_content
+    );
+    assert!(!subtree_dir.join("docs").exists());
+    assert!(!subtree_dir.join("single").exists());
+
+    // Exact single-entry match exports the object directly into output_dir.
+    let exact_dir = artifacts.path().join("exact_export");
+    let exact_report = export_tree(&client, "main", Some("/docs/import"), &exact_dir)
+        .await
+        .expect("export exact entry /docs/import");
+    assert_eq!(exact_report.entries_exported, 1);
+    assert_eq!(exact_report.files_written, 2);
+    assert_eq!(
+        fs::read(exact_dir.join("parent.txt")).expect("read exact parent.txt"),
+        parent_content
+    );
+    assert_eq!(
+        fs::read(exact_dir.join("sub/dep/nested/child.txt")).expect("read exact child.txt"),
+        child_content
+    );
+    assert!(!exact_dir.join("docs").exists());
+
+    // CLI `snow export --tree ... --virtual-path ...` exercises the same path.
+    let cli_dir = artifacts.path().join("cli_tree_export");
+    let cli_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "export",
+        "--tree",
+        "main",
+        "--virtual-path",
+        "/docs",
+        "--output",
+        cli_dir.to_str().expect("cli output dir UTF-8"),
+    ]);
+    let cli_report: TreeExportReport =
+        snow_json(&cli_args, "snow export --tree main --virtual-path /docs").await;
+    assert_eq!(cli_report.tree_key, tree_key);
+    assert_eq!(cli_report.entries_exported, 2);
+    assert_eq!(
+        fs::read(cli_dir.join("import/sub/dep/nested/child.txt")).expect("read CLI tree child.txt"),
+        child_content
+    );
+
+    // Overlapping tree entries (/a and /a/b) are rejected cleanly.
+    let overlap_tree = client
+        .create_tree(&CreateTreeRequest {
+            tree_id: "overlap".to_string(),
+            name: "overlap".to_string(),
+            parent_id: None,
+            compression: TreeCompression::None,
+            timestamp: None,
+            entries: BTreeMap::from([
+                ("/a".to_string(), parent_import.snow_path.clone()),
+                ("/a/b".to_string(), other_import.snow_path.clone()),
+            ]),
+        })
+        .await
+        .expect("create overlap tree");
+    let overlap_dir = artifacts.path().join("overlap_export");
+    let overlap_err = export_tree(&client, overlap_tree.tree_key.as_str(), None, &overlap_dir)
+        .await
+        .expect_err("overlapping tree entries must be rejected");
+    assert!(
+        matches!(overlap_err, FsError::Validation(_)),
+        "unexpected overlap error: {overlap_err:?}"
+    );
+
+    // Missing virtual path prefix is a clear error.
+    let missing_dir = artifacts.path().join("missing_export");
+    let missing_err = export_tree(&client, "main", Some("/does-not-exist"), &missing_dir)
+        .await
+        .expect_err("missing prefix must be rejected");
+    assert!(
+        matches!(missing_err, FsError::Validation(_)),
+        "unexpected missing-prefix error: {missing_err:?}"
+    );
+
+    env.server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn e2e_on_demand_fs_tree_cache_lookup_with_fresh_sidecar() {
+    let harness = SeaweedFsHarness::start().await;
+    let bucket = unique_bucket("tree-cache");
+    let (_s3, store) = setup_store(&harness, &bucket, 20).await;
+    let payload = b"on-demand fs_tree_cache SeaweedFS payload\n".to_vec();
+    let blob_key = BlobKey::from_bytes(&payload);
+    store
+        .put_blob_with_key(&blob_key, Bytes::from(payload.clone()))
+        .await
+        .expect("put blob");
+    let manifest = Manifest {
+        schema_version: SCHEMA_VERSION,
+        name: "cached-object".to_string(),
+        contents: BTreeMap::from([(
+            "cached-object.bin".to_string(),
+            ContentEntry::File {
+                blob: blob_key,
+                size: payload.len() as u64,
+                metadata: NodeMetadata {
+                    mode: 0o644,
+                    ..NodeMetadata::default()
+                },
+            },
+        )]),
+        references: BTreeMap::new(),
+        metadata: NodeMetadata {
+            mode: 0o755,
+            ..NodeMetadata::default()
+        },
+    };
+    let put = store
+        .put_manifest(&manifest)
+        .await
+        .expect("put manifest directly in store");
+    let snow_path = put.snow_path;
+    let tree = FsTree {
+        header: FsTreeHeader {
+            schema_version: SCHEMA_VERSION,
+            id: "main".to_string(),
+            name: "main".to_string(),
+            parent_id: None,
+            timestamp: Utc.with_ymd_and_hms(2026, 12, 24, 0, 0, 0).unwrap(),
+            compression: TreeCompression::None,
+        },
+        entries: BTreeMap::from([("/docs/cached".to_string(), snow_path.clone())]),
+    };
+    let tree_key = store.put_tree(&tree).await.expect("put tree").tree_key;
+    store
+        .pin_tree("main", 0, tree_key.clone())
+        .await
+        .expect("pin main tree");
+
+    let artifacts = tempfile::tempdir().expect("artifacts temp dir");
+    let sidecar_path = artifacts.path().join("fresh-sidecar.sqlite");
+    let sidecar = SidecarDb::open(&sidecar_path).expect("open fresh sidecar");
+    assert!(
+        sidecar
+            .list_cached_tree_keys()
+            .expect("list cached keys")
+            .is_empty(),
+        "fresh sidecar must start with no cached trees"
+    );
+    let env = start_server(Arc::clone(&store), Some(sidecar.clone()), false).await;
+    let http_endpoint = format!("http://{}", env.server.http_addr);
+    let client = SnowClient::new(
+        ClientConfig::new(http_endpoint.clone()).with_protocol(ProtocolMode::Http1),
+    )
+    .expect("build HTTP/1.1 client");
+
+    // Lookup on an empty sidecar loads the active pinned tree from SeaweedFS on demand.
+    let locations = client
+        .lookup_trees(&snow_path)
+        .await
+        .expect("lookup trees on demand");
+    assert!(
+        locations
+            .iter()
+            .any(|location| location.tree_key == tree_key
+                && location.virtual_path == "/docs/cached"
+                && location.snow_path == snow_path),
+        "expected on-demand cached location, got {locations:?}"
+    );
+    assert!(sidecar
+        .has_cached_tree(&tree_key)
+        .expect("has_cached_tree after lookup"));
+    assert!(sidecar
+        .list_cached_tree_keys()
+        .expect("list cached keys")
+        .contains(&tree_key));
+
+    // CLI tree list / tree cache / sidecar lookup exercise the new commands.
+    let list_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "tree",
+        "list",
+    ]);
+    let flake: SnowFlake = snow_json(&list_args, "snow tree list").await;
+    assert!(flake.pinned_trees.contains_key("main"));
+
+    let cache_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "tree",
+        "cache",
+        tree_key.as_str(),
+    ]);
+    let cache_response: CacheTreesResponse = snow_json(&cache_args, "snow tree cache").await;
+    assert_eq!(cache_response.cached_tree_keys, vec![tree_key.clone()]);
+
+    let lookup_args = strings(&[
+        "--endpoint",
+        &http_endpoint,
+        "--protocol",
+        "http1",
+        "--json",
+        "sidecar",
+        "lookup",
+        snow_path.as_str(),
+    ]);
+    let cli_locations: Vec<CachedTreeLocation> =
+        snow_json(&lookup_args, "snow sidecar lookup").await;
+    assert!(cli_locations.iter().any(|location| {
+        location.tree_key == tree_key && location.virtual_path == "/docs/cached"
+    }));
 
     env.server.shutdown().await;
 }

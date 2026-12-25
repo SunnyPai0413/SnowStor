@@ -47,6 +47,24 @@ pub struct PinnedTree {
     pub history: Vec<PinnedTreeHistory>,
 }
 
+impl PinnedTree {
+    /// Record a history entry, keeping the newest `retention` entries sorted
+    /// by generation ascending.
+    ///
+    /// When `retention` is zero the history is cleared while `self.tree_key`
+    /// remains the active tree.
+    pub fn record_history_entry(&mut self, entry: PinnedTreeHistory, retention: usize) {
+        self.history.push(entry);
+        self.history.sort_by_key(|item| item.generation);
+        if retention == 0 {
+            self.history.clear();
+        } else if self.history.len() > retention {
+            let excess = self.history.len() - retention;
+            self.history.drain(0..excess);
+        }
+    }
+}
+
 /// A directly pinned snow object.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PinnedObject {
@@ -89,6 +107,44 @@ impl SnowFlake {
         if self.schema_version != SCHEMA_VERSION {
             return Err(CoreError::Validation);
         }
+
+        let mut previous_generation: Option<u64> = None;
+        for entry in &self.history {
+            if entry.generation > self.generation {
+                return Err(CoreError::Validation);
+            }
+            if entry.flake_key.generation() != entry.generation {
+                return Err(CoreError::Validation);
+            }
+            if let Some(previous) = previous_generation {
+                if entry.generation <= previous {
+                    return Err(CoreError::Validation);
+                }
+            }
+            previous_generation = Some(entry.generation);
+        }
+
+        for (tree_id, pinned) in &self.pinned_trees {
+            if tree_id.is_empty() {
+                return Err(CoreError::Validation);
+            }
+            if pinned.generation > self.generation {
+                return Err(CoreError::Validation);
+            }
+            let mut previous_generation: Option<u64> = None;
+            for entry in &pinned.history {
+                if entry.generation > pinned.generation {
+                    return Err(CoreError::Validation);
+                }
+                if let Some(previous) = previous_generation {
+                    if entry.generation <= previous {
+                        return Err(CoreError::Validation);
+                    }
+                }
+                previous_generation = Some(entry.generation);
+            }
+        }
+
         Ok(())
     }
 
@@ -103,17 +159,25 @@ impl SnowFlake {
     }
 
     /// Parse and validate a flake from canonical JSON bytes.
+    ///
+    /// Persisted flake bytes must be exactly the canonical serialization;
+    /// pretty-printed or otherwise non-canonical bytes are rejected with
+    /// [`CoreError::Validation`].
     pub fn from_bytes(bytes: &[u8]) -> CoreResult<Self> {
         let flake: SnowFlake =
             serde_json::from_slice(bytes).map_err(|_| CoreError::Serialization)?;
         flake.validate()?;
+        if flake.canonical_bytes()? != bytes {
+            return Err(CoreError::Validation);
+        }
         Ok(flake)
     }
 
     /// Verify bytes against an immutable history key and parse the flake.
     ///
-    /// Verifies `sha256(bytes) == expected_key.digest()` and that the parsed
-    /// flake generation matches `expected_key.generation()`.
+    /// Verifies `sha256(bytes) == expected_key.digest()`, then parses and
+    /// validates the flake (including canonical byte verification), and
+    /// finally checks that its generation matches `expected_key.generation()`.
     pub fn from_verified_history_bytes(
         bytes: &[u8],
         expected_key: &FlakeHistoryKey,
@@ -325,6 +389,155 @@ mod tests {
             SnowFlake::from_bytes(b"not json"),
             Err(CoreError::Serialization)
         );
+    }
+
+    #[test]
+    fn validation_rejects_invalid_history_and_pinned_trees() {
+        // Golden flake is valid.
+        assert_eq!(golden_flake(false).validate(), Ok(()));
+
+        // Duplicate history generation is rejected.
+        let mut duplicate = golden_flake(false);
+        duplicate.history.push(duplicate.history[0].clone());
+        assert_eq!(duplicate.validate(), Err(CoreError::Validation));
+
+        // Descending history generations are rejected.
+        let mut descending = golden_flake(false);
+        descending.generation = 2;
+        descending.history = vec![
+            FlakeHistoryEntry {
+                generation: 2,
+                flake_key: FlakeHistoryKey::new(2, digest('3')),
+                timestamp: timestamp(),
+            },
+            FlakeHistoryEntry {
+                generation: 1,
+                flake_key: FlakeHistoryKey::new(1, digest('3')),
+                timestamp: timestamp(),
+            },
+        ];
+        assert_eq!(descending.validate(), Err(CoreError::Validation));
+
+        // History entry newer than the flake itself is rejected.
+        let mut future = golden_flake(false);
+        future.history.push(FlakeHistoryEntry {
+            generation: 2,
+            flake_key: FlakeHistoryKey::new(2, digest('4')),
+            timestamp: timestamp(),
+        });
+        assert_eq!(future.validate(), Err(CoreError::Validation));
+
+        // History entry whose key generation disagrees is rejected.
+        let mut key_mismatch = golden_flake(false);
+        key_mismatch.history = vec![FlakeHistoryEntry {
+            generation: 1,
+            flake_key: FlakeHistoryKey::new(2, digest('3')),
+            timestamp: timestamp(),
+        }];
+        assert_eq!(key_mismatch.validate(), Err(CoreError::Validation));
+
+        // Pinned tree generation newer than the flake is rejected.
+        let mut pinned_future = golden_flake(false);
+        pinned_future
+            .pinned_trees
+            .get_mut("main")
+            .unwrap()
+            .generation = 2;
+        assert_eq!(pinned_future.validate(), Err(CoreError::Validation));
+
+        // Pinned history entry newer than its pinned tree is rejected.
+        let mut pinned_history_future = golden_flake(false);
+        pinned_history_future
+            .pinned_trees
+            .get_mut("main")
+            .unwrap()
+            .history
+            .push(PinnedTreeHistory {
+                generation: 2,
+                tree_key: TreeKey::new(digest('2'), crate::tree::TreeCompression::None),
+                timestamp: timestamp(),
+            });
+        assert_eq!(pinned_history_future.validate(), Err(CoreError::Validation));
+
+        // Duplicate/non-ascending pinned history generations are rejected.
+        let mut pinned_history_duplicate = golden_flake(false);
+        pinned_history_duplicate
+            .pinned_trees
+            .get_mut("main")
+            .unwrap()
+            .history
+            .push(PinnedTreeHistory {
+                generation: 1,
+                tree_key: TreeKey::new(digest('2'), crate::tree::TreeCompression::None),
+                timestamp: timestamp(),
+            });
+        assert_eq!(
+            pinned_history_duplicate.validate(),
+            Err(CoreError::Validation)
+        );
+
+        // Empty tree identifiers are rejected.
+        let mut empty_tree_id = golden_flake(false);
+        let pinned = empty_tree_id.pinned_trees.remove("main").unwrap();
+        empty_tree_id.pinned_trees.insert(String::new(), pinned);
+        assert_eq!(empty_tree_id.validate(), Err(CoreError::Validation));
+    }
+
+    #[test]
+    fn pinned_tree_record_history_entry_sorts_and_trims() {
+        let tree_key = TreeKey::new(digest('2'), crate::tree::TreeCompression::None);
+        let mut pinned = PinnedTree {
+            generation: 5,
+            tree_key: tree_key.clone(),
+            history: Vec::new(),
+        };
+        for generation in [3u64, 1, 4, 2] {
+            pinned.record_history_entry(
+                PinnedTreeHistory {
+                    generation,
+                    tree_key: tree_key.clone(),
+                    timestamp: timestamp(),
+                },
+                2,
+            );
+        }
+        let generations: Vec<u64> = pinned.history.iter().map(|item| item.generation).collect();
+        assert_eq!(generations, vec![3, 4]);
+        assert_eq!(pinned.tree_key, tree_key);
+
+        pinned.record_history_entry(
+            PinnedTreeHistory {
+                generation: 5,
+                tree_key: tree_key.clone(),
+                timestamp: timestamp(),
+            },
+            0,
+        );
+        assert!(pinned.history.is_empty());
+        assert_eq!(pinned.tree_key, tree_key);
+    }
+
+    #[test]
+    fn from_verified_history_bytes_rejects_non_canonical_bytes() {
+        let flake = golden_flake(false);
+        let pretty = serde_json::to_vec_pretty(&flake).unwrap();
+        let key = FlakeHistoryKey::new(flake.generation, sha256_bytes(&pretty));
+        assert_eq!(
+            SnowFlake::from_verified_history_bytes(&pretty, &key),
+            Err(CoreError::Validation)
+        );
+    }
+
+    #[test]
+    fn from_bytes_rejects_non_canonical_active_flake_bytes() {
+        let flake = golden_flake(false);
+        let pretty = serde_json::to_vec_pretty(&flake).unwrap();
+        assert_ne!(pretty, flake.canonical_bytes().unwrap());
+        assert_eq!(SnowFlake::from_bytes(&pretty), Err(CoreError::Validation));
+
+        // Canonical bytes still parse cleanly.
+        let canonical = flake.canonical_bytes().unwrap();
+        assert_eq!(SnowFlake::from_bytes(&canonical).unwrap(), flake);
     }
 
     #[test]

@@ -210,7 +210,11 @@ impl FsTree {
             entries.insert(virtual_path, snow_path);
         }
 
-        Ok(Self { header, entries })
+        let tree = Self { header, entries };
+        if tree.serialize_jsonl()? != decompressed {
+            return Err(CoreError::Validation);
+        }
+        Ok(tree)
     }
 
     /// Compute the deterministic diff from `self` to `other`.
@@ -416,6 +420,26 @@ mod tests {
         assert_eq!(
             FsTree::from_verified_bytes(&bytes, &key),
             Err(CoreError::InvalidSnowPath)
+        );
+    }
+
+    #[test]
+    fn from_verified_bytes_rejects_non_canonical_jsonl() {
+        let tree = sample_tree(TreeCompression::None);
+        let (bytes, _key) = tree.serialize_persisted().unwrap();
+        let text = String::from_utf8(bytes).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let non_canonical = format!(
+            "{}\n{}\n{}\n",
+            lines[0],
+            lines[1].replacen(',', ", ", 1),
+            lines[2]
+        );
+        let bytes = non_canonical.into_bytes();
+        let key = TreeKey::new(sha256_bytes(&bytes), TreeCompression::None);
+        assert_eq!(
+            FsTree::from_verified_bytes(&bytes, &key),
+            Err(CoreError::Validation)
         );
     }
 

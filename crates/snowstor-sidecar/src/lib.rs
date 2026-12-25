@@ -415,6 +415,34 @@ mod tests {
     }
 
     #[test]
+    fn cached_tree_helpers_track_empty_and_populated_trees() {
+        let db = SidecarDb::open_in_memory().unwrap();
+        let shared = snow_path('1', "shared.bin");
+        let nonempty = tree(&[("/a/shared.bin", &shared)]);
+        let (_, nonempty_key) = nonempty.serialize_persisted().unwrap();
+        let empty = tree(&[]);
+        let (_, empty_key) = empty.serialize_persisted().unwrap();
+        assert_ne!(nonempty_key, empty_key);
+
+        assert!(!db.has_cached_tree(&nonempty_key).unwrap());
+        assert!(!db.has_cached_tree(&empty_key).unwrap());
+        assert!(db.list_cached_tree_keys().unwrap().is_empty());
+
+        assert_eq!(db.cache_fs_tree(&nonempty_key, &nonempty).unwrap(), 1);
+        assert!(db.has_cached_tree(&nonempty_key).unwrap());
+        assert!(!db.has_cached_tree(&empty_key).unwrap());
+
+        // Caching an empty tree still records it as cached.
+        assert_eq!(db.cache_fs_tree(&empty_key, &empty).unwrap(), 0);
+        assert!(db.has_cached_tree(&empty_key).unwrap());
+
+        let listed = db.list_cached_tree_keys().unwrap();
+        let mut expected = vec![nonempty_key, empty_key];
+        expected.sort_by(|left, right| left.as_str().cmp(right.as_str()));
+        assert_eq!(listed, expected);
+    }
+
+    #[test]
     fn semantic_status_strings_roundtrip_and_serde_matches_sql() {
         for (status, text) in [
             (SemanticStatus::Pending, "pending"),

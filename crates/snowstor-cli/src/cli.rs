@@ -9,13 +9,16 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
 use serde::Serialize;
 use snowstor_api::{AppState, RunningServer, ServerBindConfig};
 use snowstor_core::{
-    validate_relative_path, AppConfig, ConditionalWriteMode, SnowPath, TreeCompression, TreeKey,
+    validate_relative_path, AppConfig, CliConfigOverrides, ConditionalWriteMode, SnowPath,
+    TreeCompression, TreeKey,
 };
 use snowstor_sidecar::SidecarDb;
 use snowstor_storage::{ObjectStore, S3ObjectStore, SnowStore, StorageError};
 
 use crate::client::{ClientConfig, ProtocolMode, SnowClient};
-use crate::fs_ops::{export_object, import_path, ImportOptions};
+use crate::fs_ops::{
+    derive_path, export_object, export_tree, import_path, DeriveOptions, ImportOptions,
+};
 
 /// SnowStor v0.1 command-line interface.
 #[derive(Debug, Parser)]
@@ -78,16 +81,112 @@ impl From<CompressionArg> for TreeCompression {
     }
 }
 
+/// Conditional-write mode accepted by `snow serve`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ConditionalWritesArg {
+    /// Probe capability and fall back with warnings when unsupported.
+    #[value(name = "auto")]
+    Auto,
+    /// Fail closed when conditional writes are unsupported.
+    #[value(name = "require")]
+    Require,
+    /// Do not use conditional write headers.
+    #[value(name = "off")]
+    Off,
+}
+
+impl From<ConditionalWritesArg> for ConditionalWriteMode {
+    fn from(value: ConditionalWritesArg) -> Self {
+        match value {
+            ConditionalWritesArg::Auto => ConditionalWriteMode::Auto,
+            ConditionalWritesArg::Require => ConditionalWriteMode::Require,
+            ConditionalWritesArg::Off => ConditionalWriteMode::Off,
+        }
+    }
+}
+
+/// Optional command-line overrides for `snow serve`.
+///
+/// Precedence is CLI flags > environment variables > TOML config file >
+/// built-in defaults. Credentials are intentionally not accepted as CLI flags
+/// so they never appear in process arguments.
+#[derive(Debug, Clone, Default, Args)]
+pub struct ServeArgs {
+    /// S3 endpoint URL override.
+    #[arg(long = "s3-endpoint", value_name = "URL")]
+    pub s3_endpoint: Option<String>,
+    /// S3 bucket override.
+    #[arg(long = "s3-bucket", value_name = "BUCKET")]
+    pub s3_bucket: Option<String>,
+    /// S3 region override.
+    #[arg(long = "s3-region", value_name = "REGION")]
+    pub s3_region: Option<String>,
+    /// Conditional-write mode override.
+    #[arg(long = "conditional-writes", value_enum, value_name = "MODE")]
+    pub conditional_writes: Option<ConditionalWritesArg>,
+    /// Plaintext HTTP/1.1 + h2c bind address override.
+    #[arg(long = "http-bind", value_name = "ADDR")]
+    pub http_bind: Option<String>,
+    /// HTTPS/HTTP/2/HTTP/3 bind address override.
+    #[arg(long = "tls-bind", value_name = "ADDR")]
+    pub tls_bind: Option<String>,
+    /// TLS certificate PEM path override.
+    #[arg(long = "tls-cert-path", value_name = "PATH")]
+    pub tls_cert_path: Option<PathBuf>,
+    /// TLS private key PEM path override.
+    #[arg(long = "tls-key-path", value_name = "PATH")]
+    pub tls_key_path: Option<PathBuf>,
+    /// GC grace-period override in seconds.
+    #[arg(long = "gc-grace-period-secs", value_name = "SECS")]
+    pub gc_grace_period_secs: Option<u64>,
+    /// Flake history retention override.
+    #[arg(long = "flake-history-retention", value_name = "N")]
+    pub flake_history_retention: Option<usize>,
+    /// Sidecar SQLite database path override.
+    #[arg(long = "sqlite-path", value_name = "PATH")]
+    pub sqlite_path: Option<PathBuf>,
+}
+
+impl ServeArgs {
+    /// Convert parsed CLI flags into configuration overrides applied before
+    /// environment variables and validation.
+    pub fn to_overrides(&self) -> CliConfigOverrides {
+        CliConfigOverrides {
+            s3_endpoint: self.s3_endpoint.clone(),
+            s3_bucket: self.s3_bucket.clone(),
+            s3_region: self.s3_region.clone(),
+            conditional_writes: self.conditional_writes.map(Into::into),
+            http_bind: self.http_bind.clone(),
+            tls_bind: self.tls_bind.clone(),
+            tls_cert_path: self.tls_cert_path.clone(),
+            tls_key_path: self.tls_key_path.clone(),
+            gc_grace_period_secs: self.gc_grace_period_secs,
+            flake_history_retention: self.flake_history_retention,
+            sqlite_path: self.sqlite_path.clone(),
+        }
+    }
+}
+
+/// Load the effective `serve` configuration with CLI flags taking precedence
+/// over environment variables and the TOML config file, validating only after
+/// all overrides have been applied.
+pub fn load_serve_config(global: &GlobalArgs, serve: &ServeArgs) -> Result<AppConfig> {
+    AppConfig::load_with_overrides(global.config.as_deref(), &serve.to_overrides())
+        .context("failed to load SnowStor configuration")
+}
+
 /// Top-level subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Start the multi-protocol SnowStor API server.
-    Serve,
+    Serve(ServeArgs),
     /// Query server health and capabilities.
     Health,
     /// Import a local file or directory.
     Import(ImportArgs),
-    /// Export a snow object to a local directory.
+    /// Derive an updated object and cascade through referencing ancestors.
+    Derive(DeriveArgs),
+    /// Export a snow object or FS tree to a local directory.
     Export(ExportArgs),
     /// Inspect and mutate the active SnowFlake.
     Flake {
@@ -151,11 +250,38 @@ pub struct ImportArgs {
     pub references: Vec<String>,
 }
 
+/// Arguments for `snow derive`.
+#[derive(Debug, Args)]
+pub struct DeriveArgs {
+    /// Existing snow path to replace.
+    pub old_snow_path: String,
+    /// Local file or directory with the replacement contents.
+    pub path: PathBuf,
+    /// Optional manifest display name.
+    #[arg(long)]
+    pub name: Option<String>,
+    /// Restrict cascade updates to this tree identifier; repeatable.
+    #[arg(long = "tree")]
+    pub tree: Vec<String>,
+    /// Attach a child snow object reference (`<rel_path>=<snow_path>`); repeatable.
+    #[arg(long = "reference", value_name = "REL_PATH=SNOW_PATH")]
+    pub references: Vec<String>,
+    /// Local SQLite sidecar path for passive cues/committed records.
+    #[arg(long = "sqlite-path")]
+    pub sqlite_path: Option<PathBuf>,
+}
+
 /// Arguments for `snow export`.
 #[derive(Debug, Args)]
 pub struct ExportArgs {
-    /// Snow path to export.
-    pub snow_path: String,
+    /// Snow path to export (mutually exclusive with `--tree`).
+    pub snow_path: Option<String>,
+    /// Active tree id or persisted tree key to export (mutually exclusive with `<snow_path>`).
+    #[arg(long)]
+    pub tree: Option<String>,
+    /// Optional virtual path prefix filter (requires `--tree`).
+    #[arg(long = "virtual-path")]
+    pub virtual_path: Option<String>,
     /// Output directory root.
     #[arg(long)]
     pub output: PathBuf,
@@ -212,6 +338,13 @@ pub enum TreeCommand {
         /// Target tree key.
         to_tree_key: String,
     },
+    /// List active pinned trees from the SnowFlake.
+    List,
+    /// Cache an explicit tree key or all active pinned trees in the sidecar.
+    Cache {
+        /// Optional persisted tree key to cache.
+        tree_key: Option<String>,
+    },
 }
 
 /// Arguments for `snow gc`.
@@ -238,12 +371,17 @@ pub enum SidecarCommand {
     },
     /// Fetch the live sidecar todo queue.
     Todo,
+    /// Lookup cached tree locations that reference a snow path.
+    Lookup {
+        /// Snow path to query.
+        snow_path: String,
+    },
 }
 
 /// Execute a parsed CLI invocation.
 pub async fn run(cli: Cli) -> Result<()> {
     match cli.command {
-        Command::Serve => run_serve(&cli.global).await,
+        Command::Serve(args) => run_serve(&cli.global, args).await,
         Command::Health => {
             let client = build_client(&cli.global)?;
             let (health, meta) = client.health_with_meta().await?;
@@ -270,6 +408,7 @@ pub async fn run(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Import(args) => run_import(&cli.global, args).await,
+        Command::Derive(args) => run_derive(&cli.global, args).await,
         Command::Export(args) => run_export(&cli.global, args).await,
         Command::Flake { command } => run_flake(&cli.global, command).await,
         Command::Tree { command } => run_tree(&cli.global, command).await,
@@ -386,30 +525,29 @@ pub async fn run(cli: Cli) -> Result<()> {
                 }
                 Ok(())
             }
+            SidecarCommand::Lookup { snow_path } => {
+                let client = build_client(&cli.global)?;
+                let snow_path = parse_snow_path(&snow_path)?;
+                let locations = client.lookup_trees(&snow_path).await?;
+                if cli.global.json {
+                    print_json(&locations)?;
+                } else {
+                    for location in &locations {
+                        println!(
+                            "{} {} -> {}",
+                            location.tree_key, location.virtual_path, location.snow_path
+                        );
+                    }
+                }
+                Ok(())
+            }
         },
     }
 }
 
 async fn run_import(global: &GlobalArgs, args: ImportArgs) -> Result<()> {
     let client = build_client(global)?;
-    let mut references = BTreeMap::new();
-    for spec in &args.references {
-        let (relative_path, snow_path_text) = spec.split_once('=').ok_or_else(|| {
-            anyhow!("invalid --reference `{spec}`: expected `<rel_path>=<snow_path>`")
-        })?;
-        validate_relative_path(relative_path)
-            .with_context(|| format!("invalid --reference relative path `{relative_path}`"))?;
-        let snow_path = parse_snow_path(snow_path_text)
-            .with_context(|| format!("invalid --reference snow path `{snow_path_text}`"))?;
-        if references
-            .insert(relative_path.to_string(), snow_path)
-            .is_some()
-        {
-            return Err(anyhow!(
-                "duplicate --reference relative path `{relative_path}`"
-            ));
-        }
-    }
+    let references = parse_references(&args.references)?;
     let options = ImportOptions {
         path: args.path,
         name: args.name,
@@ -448,9 +586,105 @@ async fn run_import(global: &GlobalArgs, args: ImportArgs) -> Result<()> {
     Ok(())
 }
 
-async fn run_export(global: &GlobalArgs, args: ExportArgs) -> Result<()> {
+async fn run_derive(global: &GlobalArgs, args: DeriveArgs) -> Result<()> {
     let client = build_client(global)?;
-    let snow_path = parse_snow_path(&args.snow_path)?;
+    let old_snow_path = parse_snow_path(&args.old_snow_path)?;
+    let references = parse_references(&args.references)?;
+    let tree_ids = if args.tree.is_empty() {
+        None
+    } else {
+        Some(args.tree)
+    };
+    let options = DeriveOptions {
+        name: args.name,
+        tree_ids,
+        references,
+        sqlite_path: args.sqlite_path,
+    };
+    let result = derive_path(&client, &old_snow_path, &args.path, &options).await?;
+    if global.json {
+        print_json(&result)?;
+    } else {
+        println!("old_path: {}", result.old_path);
+        println!("new_path: {}", result.new_path);
+        println!("name: {}", result.name);
+        println!("total_bytes: {}", result.total_bytes);
+        println!(
+            "files: {} directories: {} symlinks: {} hardlinks: {}",
+            result.file_count, result.directory_count, result.symlink_count, result.hardlink_count
+        );
+        println!(
+            "blobs: uploaded={} deduplicated={}",
+            result.uploaded_blobs, result.deduplicated_blobs
+        );
+        println!("derived_objects: {}", result.derived_objects.len());
+        for (old_path, new_path) in &result.derived_objects {
+            println!("  {old_path} -> {new_path}");
+        }
+        println!("updated_trees: {}", result.updated_trees.len());
+        for (tree_id, tree_key) in &result.updated_trees {
+            println!("  {tree_id}: {tree_key}");
+        }
+        println!("flake_generation: {}", result.flake_generation);
+        for warning in &result.warnings {
+            eprintln!("warning: {warning}");
+        }
+    }
+    Ok(())
+}
+
+async fn run_export(global: &GlobalArgs, args: ExportArgs) -> Result<()> {
+    if args.snow_path.is_some() && args.tree.is_some() {
+        return Err(anyhow!(
+            "specify exactly one of <snow_path> or --tree, not both"
+        ));
+    }
+    if args.snow_path.is_none() && args.tree.is_none() {
+        return Err(anyhow!("specify either <snow_path> or --tree"));
+    }
+    if args.virtual_path.is_some() && args.tree.is_none() {
+        return Err(anyhow!("--virtual-path requires --tree"));
+    }
+    let client = build_client(global)?;
+    if let Some(tree_spec) = args.tree.as_deref() {
+        let report = export_tree(
+            &client,
+            tree_spec,
+            args.virtual_path.as_deref(),
+            &args.output,
+        )
+        .await?;
+        if global.json {
+            print_json(&report)?;
+        } else {
+            println!("tree_key: {}", report.tree_key);
+            if let Some(prefix) = &report.virtual_path_prefix {
+                println!("virtual_path_prefix: {prefix}");
+            }
+            println!("output_dir: {}", report.output_dir.display());
+            println!("entries_exported: {}", report.entries_exported);
+            println!(
+                "files_written: {} directories_created: {} symlinks_created: {} hardlinks_created: {} xattrs_restored: {}",
+                report.files_written,
+                report.directories_created,
+                report.symlinks_created,
+                report.hardlinks_created,
+                report.xattrs_restored
+            );
+            for skipped in &report.unprivileged_metadata_skipped {
+                eprintln!("metadata skipped: {skipped}");
+            }
+            for warning in &report.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        return Ok(());
+    }
+    let snow_path_text = args
+        .snow_path
+        .as_deref()
+        .ok_or_else(|| anyhow!("specify either <snow_path> or --tree"))?;
+    let snow_path = parse_snow_path(snow_path_text)?;
     let report = export_object(&client, &snow_path, &args.output).await?;
     if global.json {
         print_json(&report)?;
@@ -603,13 +837,37 @@ async fn run_tree(global: &GlobalArgs, command: TreeCommand) -> Result<()> {
                 }
             }
         }
+        TreeCommand::List => {
+            let flake = client.get_flake().await?.flake;
+            if global.json {
+                print_json(&flake)?;
+            } else {
+                println!("pinned_trees: {}", flake.pinned_trees.len());
+                for (tree_id, pinned) in &flake.pinned_trees {
+                    println!(
+                        "  {tree_id}: {} (generation {})",
+                        pinned.tree_key, pinned.generation
+                    );
+                }
+            }
+        }
+        TreeCommand::Cache { tree_key } => {
+            let parsed = tree_key.as_deref().map(parse_tree_key).transpose()?;
+            let response = client.cache_trees(parsed.as_ref()).await?;
+            if global.json {
+                print_json(&response)?;
+            } else {
+                for key in &response.cached_tree_keys {
+                    println!("{key}");
+                }
+            }
+        }
     }
     Ok(())
 }
 
-async fn run_serve(global: &GlobalArgs) -> Result<()> {
-    let config = AppConfig::load(global.config.as_deref())
-        .context("failed to load SnowStor configuration")?;
+async fn run_serve(global: &GlobalArgs, args: ServeArgs) -> Result<()> {
+    let config = load_serve_config(global, &args)?;
     let s3 =
         S3ObjectStore::from_config(&config.s3).context("failed to construct S3 object store")?;
     s3.ensure_bucket()
@@ -746,6 +1004,28 @@ fn build_client(global: &GlobalArgs) -> Result<SnowClient> {
     SnowClient::new(config).context("failed to build SnowStor client")
 }
 
+fn parse_references(specs: &[String]) -> Result<BTreeMap<String, SnowPath>> {
+    let mut references = BTreeMap::new();
+    for spec in specs {
+        let (relative_path, snow_path_text) = spec.split_once('=').ok_or_else(|| {
+            anyhow!("invalid --reference `{spec}`: expected `<rel_path>=<snow_path>`")
+        })?;
+        validate_relative_path(relative_path)
+            .with_context(|| format!("invalid --reference relative path `{relative_path}`"))?;
+        let snow_path = parse_snow_path(snow_path_text)
+            .with_context(|| format!("invalid --reference snow path `{snow_path_text}`"))?;
+        if references
+            .insert(relative_path.to_string(), snow_path)
+            .is_some()
+        {
+            return Err(anyhow!(
+                "duplicate --reference relative path `{relative_path}`"
+            ));
+        }
+    }
+    Ok(references)
+}
+
 fn parse_snow_path(value: &str) -> Result<SnowPath> {
     SnowPath::parse(value).with_context(|| format!("invalid snow path `{value}`"))
 }
@@ -757,4 +1037,151 @@ fn parse_tree_key(value: &str) -> Result<TreeKey> {
 fn print_json<T: Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::CommandFactory;
+    use std::sync::Mutex;
+
+    static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    const ENV_NAMES: [&str; 16] = [
+        "SNOWSTOR_S3_ENDPOINT",
+        "SNOWSTOR_S3_BUCKET",
+        "SNOWSTOR_S3_REGION",
+        "SNOWSTOR_S3_ACCESS_KEY",
+        "SNOWSTOR_S3_SECRET_KEY",
+        "SNOWSTOR_S3_CONDITIONAL_WRITES",
+        "SNOWSTOR_HTTP_BIND",
+        "SNOWSTOR_TLS_BIND",
+        "SNOWSTOR_TLS_CERT_PATH",
+        "SNOWSTOR_TLS_KEY_PATH",
+        "SNOWSTOR_GC_GRACE_PERIOD_SECS",
+        "SNOWSTOR_FLAKE_HISTORY_RETENTION",
+        "SNOWSTOR_SQLITE_PATH",
+        "SNOWSTOR_MAX_JSON_BODY_BYTES",
+        "SNOWSTOR_MAX_BLOB_BYTES",
+        "SNOWSTOR_REQUEST_TIMEOUT_SECS",
+    ];
+
+    fn clear_env() {
+        for name in ENV_NAMES {
+            std::env::remove_var(name);
+        }
+    }
+
+    #[test]
+    fn serve_cli_flags_override_env_and_toml_before_validation() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+
+        let toml_path = std::env::temp_dir().join(format!(
+            "snowstor-cli-serve-precedence-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &toml_path,
+            r#"
+[s3]
+endpoint = "http://toml.test:8333"
+bucket = "toml-bucket"
+region = "toml-region"
+conditional_writes = "require"
+
+[gc]
+grace_period_secs = 99
+
+[flake]
+history_retention = 5
+
+[sidecar]
+sqlite_path = "/tmp/toml-sidecar.sqlite"
+"#,
+        )
+        .expect("write TOML config");
+        let toml_path_text = toml_path.to_str().expect("toml path UTF-8").to_string();
+
+        // Invalid env values for fields supplied on the CLI must be skipped
+        // entirely rather than failing validation.
+        std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://user:pass@host:8333");
+        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
+        std::env::set_var("SNOWSTOR_S3_REGION", "env-region");
+        std::env::set_var("SNOWSTOR_S3_CONDITIONAL_WRITES", "sometimes");
+        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "not-a-number");
+        std::env::set_var("SNOWSTOR_FLAKE_HISTORY_RETENTION", "-1");
+        std::env::set_var("SNOWSTOR_SQLITE_PATH", "/env/sidecar.sqlite");
+
+        let cli = Cli::try_parse_from([
+            "snow",
+            "--config",
+            toml_path_text.as_str(),
+            "serve",
+            "--s3-endpoint",
+            "http://127.0.0.1:9333",
+            "--s3-bucket",
+            "cli-bucket",
+            "--conditional-writes",
+            "off",
+            "--http-bind",
+            "127.0.0.1:18080",
+            "--tls-bind",
+            "127.0.0.1:18443",
+            "--tls-cert-path",
+            "/cli/cert.pem",
+            "--tls-key-path",
+            "/cli/key.pem",
+            "--gc-grace-period-secs",
+            "42",
+            "--flake-history-retention",
+            "7",
+            "--sqlite-path",
+            "/cli/sidecar.sqlite",
+        ])
+        .expect("parse serve with CLI overrides");
+        let Command::Serve(serve) = cli.command else {
+            panic!("expected serve subcommand");
+        };
+        let config = load_serve_config(&cli.global, &serve).expect("load serve config");
+        assert_eq!(config.s3.endpoint, "http://127.0.0.1:9333");
+        assert_eq!(config.s3.bucket, "cli-bucket");
+        // Not overridden by CLI: environment variable beats TOML.
+        assert_eq!(config.s3.region, "env-region");
+        assert_eq!(config.s3.conditional_writes, ConditionalWriteMode::Off);
+        assert_eq!(config.server.http_bind, "127.0.0.1:18080");
+        assert_eq!(config.server.tls_bind, "127.0.0.1:18443");
+        assert_eq!(
+            config.server.tls_cert_path,
+            Some(PathBuf::from("/cli/cert.pem"))
+        );
+        assert_eq!(
+            config.server.tls_key_path,
+            Some(PathBuf::from("/cli/key.pem"))
+        );
+        assert_eq!(config.gc.grace_period_secs, 42);
+        assert_eq!(config.flake.history_retention, 7);
+        assert_eq!(
+            config.sidecar.sqlite_path,
+            PathBuf::from("/cli/sidecar.sqlite")
+        );
+
+        let _ = std::fs::remove_file(&toml_path);
+        clear_env();
+    }
+
+    #[test]
+    fn serve_rejects_s3_credential_flags() {
+        for flag in ["--s3-access-key", "--s3-secret-key"] {
+            let parsed = Cli::try_parse_from(["snow", "serve", flag, "dummy"]);
+            assert!(parsed.is_err(), "`snow serve {flag}` must be rejected");
+        }
+        let mut cmd = Cli::command();
+        let serve = cmd
+            .find_subcommand_mut("serve")
+            .expect("serve subcommand exists");
+        let help = serve.render_help().to_string();
+        assert!(!help.contains("s3-access-key"));
+        assert!(!help.contains("s3-secret-key"));
+    }
 }

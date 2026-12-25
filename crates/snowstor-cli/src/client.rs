@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use snowstor_api::dto::*;
 use snowstor_api::{install_crypto_provider, ErrorResponse};
-use snowstor_core::{sha256_bytes, BlobKey, Manifest, SnowFlake, SnowPath, TreeKey};
+use snowstor_core::{sha256_bytes, BlobKey, FsTree, Manifest, SnowFlake, SnowPath, TreeKey};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
 use tokio::sync::Mutex;
@@ -639,18 +639,37 @@ impl SnowClient {
         decode_json(&response)
     }
 
-    /// Fetch a manifest and verify that its digest matches `snow_path`.
+    /// Submit an updated manifest for an existing object, cascading through
+    /// all referencing ancestors, trees, and the active flake.
+    pub async fn derive_object(
+        &self,
+        old_snow_path: &SnowPath,
+        request: &DeriveObjectRequest,
+    ) -> ClientResult<CascadeUpdateResult> {
+        let body = json_body(request)?;
+        let path = format!(
+            "/v1/objects/{}/derive",
+            encode_component(old_snow_path.as_str())
+        );
+        let response = self
+            .send_raw(Method::POST, &path, Some(body), Some("application/json"))
+            .await?;
+        decode_json(&response)
+    }
+
+    /// Fetch a manifest and verify both its digest and decoded name suffix
+    /// match `snow_path`.
     pub async fn get_object(&self, snow_path: &SnowPath) -> ClientResult<Manifest> {
         let path = format!("/v1/objects/{}", encode_component(snow_path.as_str()));
         let response = self.send_raw(Method::GET, &path, None, None).await?;
         let manifest: Manifest = decode_json(&response)?;
-        let digest = manifest.digest()?;
-        if digest != *snow_path.digest() {
+        manifest.validate()?;
+        let actual = manifest.snow_path()?;
+        if actual != *snow_path {
             return Err(ClientError::Integrity(format!(
-                "manifest {} digest mismatch: expected {}, actual {}",
-                snow_path.as_str(),
-                snow_path.digest().as_str(),
-                digest.as_str()
+                "manifest {} does not match requested snow path {} (digest or name mismatch)",
+                actual.as_str(),
+                snow_path.as_str()
             )));
         }
         Ok(manifest)
@@ -694,11 +713,28 @@ impl SnowClient {
         decode_json(&response)
     }
 
-    /// Fetch an `FsTree` snapshot by tree key via `GET /v1/trees?tree_key=...`.
+    /// Fetch an `FsTree` snapshot as persisted bytes via
+    /// `GET /v1/trees/{tree_key}?format=raw` and independently verify the
+    /// SHA-256 digest and canonical JSONL against `tree_key`.
     pub async fn get_tree(&self, tree_key: &TreeKey) -> ClientResult<FsTree> {
-        let path = format!("/v1/trees?tree_key={}", encode_component(tree_key.as_str()));
+        let path = format!("/v1/trees/{}?format=raw", tree_key.as_str());
         let response = self.send_raw(Method::GET, &path, None, None).await?;
-        decode_json(&response)
+        check_status(&response)?;
+        let actual = sha256_bytes(&response.body);
+        if actual != *tree_key.digest() {
+            return Err(ClientError::Integrity(format!(
+                "tree {} digest mismatch: expected {}, actual {}",
+                tree_key.as_str(),
+                tree_key.digest().as_str(),
+                actual.as_str()
+            )));
+        }
+        FsTree::from_verified_bytes(&response.body, tree_key).map_err(|err| {
+            ClientError::Integrity(format!(
+                "tree {} persisted bytes failed verification: {err}",
+                tree_key.as_str()
+            ))
+        })
     }
 
     /// Compute the diff between two tree snapshots.
@@ -916,6 +952,41 @@ impl SnowClient {
         let response = self
             .send_raw(Method::GET, "/v1/sidecar/todo", None, None)
             .await?;
+        decode_json(&response)
+    }
+
+    /// Cache an explicit `FsTree` (or all active pinned trees when `None`) in
+    /// the server sidecar `fs_tree_cache`.
+    pub async fn cache_trees(
+        &self,
+        tree_key: Option<&TreeKey>,
+    ) -> ClientResult<CacheTreesResponse> {
+        let request = CacheTreesRequest {
+            tree_key: tree_key.cloned(),
+        };
+        let body = json_body(&request)?;
+        let response = self
+            .send_raw(
+                Method::POST,
+                "/v1/sidecar/trees/cache",
+                Some(body),
+                Some("application/json"),
+            )
+            .await?;
+        decode_json(&response)
+    }
+
+    /// Reverse-lookup all cached tree locations that reference `snow_path`,
+    /// loading any uncached active pinned trees on demand.
+    pub async fn lookup_trees(
+        &self,
+        snow_path: &SnowPath,
+    ) -> ClientResult<Vec<CachedTreeLocation>> {
+        let path = format!(
+            "/v1/sidecar/trees/lookup/{}",
+            encode_component(snow_path.as_str())
+        );
+        let response = self.send_raw(Method::GET, &path, None, None).await?;
         decode_json(&response)
     }
 }
@@ -1517,4 +1588,156 @@ fn encode_component(input: &str) -> String {
         }
     }
     output
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use snowstor_core::{
+        FsTree, FsTreeHeader, NodeMetadata, Sha256Hex, TreeCompression, SCHEMA_VERSION,
+    };
+    use std::collections::{BTreeMap, HashMap};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    async fn start_mock_http(
+        routes: HashMap<String, Vec<u8>>,
+    ) -> (SocketAddr, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind mock HTTP listener");
+        let addr = listener.local_addr().expect("mock listener addr");
+        let routes = Arc::new(routes);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _peer)) = listener.accept().await {
+                let routes = Arc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let target = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let path = target.split('?').next().unwrap_or(target);
+                    let (status, reason, body) = match routes.get(path) {
+                        Some(body) => (200, "OK", body.clone()),
+                        None => (404, "Not Found", b"{}".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (addr, handle)
+    }
+
+    fn sample_snow_path(name: &str) -> SnowPath {
+        let digest = Sha256Hex::from_hex(&"a".repeat(64)).expect("valid digest");
+        SnowPath::new(digest, name).expect("valid snow path")
+    }
+
+    fn sample_tree(id: &str, entry_path: &str) -> FsTree {
+        FsTree {
+            header: FsTreeHeader {
+                schema_version: SCHEMA_VERSION,
+                id: id.to_string(),
+                name: id.to_string(),
+                parent_id: None,
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+                    .expect("valid timestamp")
+                    .with_timezone(&chrono::Utc),
+                compression: TreeCompression::None,
+            },
+            entries: BTreeMap::from([(entry_path.to_string(), sample_snow_path("obj"))]),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_tree_rejects_tampered_raw_bytes_and_accepts_verified_bytes() {
+        let tree_a = sample_tree("tree-a", "/a");
+        let tree_b = sample_tree("tree-b", "/b");
+        let (_bytes_a, key_a) = tree_a.serialize_persisted().expect("serialize tree a");
+        let (bytes_b, key_b) = tree_b.serialize_persisted().expect("serialize tree b");
+        assert_ne!(key_a, key_b);
+
+        // Serve tree B's bytes under tree A's key: digest mismatch.
+        let routes = HashMap::from([
+            (format!("/v1/trees/{}", key_a.as_str()), bytes_b.clone()),
+            (format!("/v1/trees/{}", key_b.as_str()), bytes_b),
+        ]);
+        let (addr, server) = start_mock_http(routes).await;
+        let client = SnowClient::new(
+            ClientConfig::new(format!("http://{addr}")).with_protocol(ProtocolMode::Http1),
+        )
+        .expect("build mock client");
+
+        let err = client
+            .get_tree(&key_a)
+            .await
+            .expect_err("tampered raw tree bytes must be rejected");
+        assert!(
+            matches!(err, ClientError::Integrity(_)),
+            "unexpected tampered tree error: {err:?}"
+        );
+        let fetched = client
+            .get_tree(&key_b)
+            .await
+            .expect("verified raw tree bytes decode");
+        assert_eq!(fetched, tree_b);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn get_object_rejects_manifest_name_mismatch() {
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            name: "actual".to_string(),
+            contents: BTreeMap::new(),
+            references: BTreeMap::new(),
+            metadata: NodeMetadata::default(),
+        };
+        let actual_path = manifest.snow_path().expect("actual snow path");
+        let requested_path =
+            SnowPath::new(manifest.digest().expect("manifest digest"), "requested")
+                .expect("requested snow path");
+        assert_eq!(actual_path.digest(), requested_path.digest());
+        assert_ne!(actual_path, requested_path);
+        let body = serde_json::to_vec(&manifest).expect("serialize manifest");
+        let routes = HashMap::from([
+            (
+                format!("/v1/objects/{}", requested_path.as_str()),
+                body.clone(),
+            ),
+            (format!("/v1/objects/{}", actual_path.as_str()), body),
+        ]);
+        let (addr, server) = start_mock_http(routes).await;
+        let client = SnowClient::new(
+            ClientConfig::new(format!("http://{addr}")).with_protocol(ProtocolMode::Http1),
+        )
+        .expect("build mock client");
+
+        let err = client
+            .get_object(&requested_path)
+            .await
+            .expect_err("manifest name mismatch must be rejected");
+        assert!(
+            matches!(err, ClientError::Integrity(_)),
+            "unexpected name-mismatch error: {err:?}"
+        );
+        let fetched = client
+            .get_object(&actual_path)
+            .await
+            .expect("matching manifest verifies");
+        assert_eq!(fetched, manifest);
+        server.abort();
+    }
 }

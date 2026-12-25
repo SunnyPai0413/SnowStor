@@ -260,9 +260,55 @@ pub struct AppConfig {
     pub vector: VectorBucketConfig,
 }
 
+/// CLI flag overrides applied after TOML and environment variables.
+///
+/// Fields left as `None` fall back to `SNOWSTOR_*` environment variables (if
+/// present) and then the TOML/default value. Overridden fields ignore their
+/// corresponding environment variable entirely so a valid CLI flag wins over
+/// an invalid or stale env value.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CliConfigOverrides {
+    /// Override `s3.endpoint`.
+    pub s3_endpoint: Option<String>,
+    /// Override `s3.bucket`.
+    pub s3_bucket: Option<String>,
+    /// Override `s3.region`.
+    pub s3_region: Option<String>,
+    /// Override `s3.conditional_writes`.
+    pub conditional_writes: Option<ConditionalWriteMode>,
+    /// Override `server.http_bind`.
+    pub http_bind: Option<String>,
+    /// Override `server.tls_bind`.
+    pub tls_bind: Option<String>,
+    /// Override `server.tls_cert_path`.
+    pub tls_cert_path: Option<PathBuf>,
+    /// Override `server.tls_key_path`.
+    pub tls_key_path: Option<PathBuf>,
+    /// Override `gc.grace_period_secs`.
+    pub gc_grace_period_secs: Option<u64>,
+    /// Override `flake.history_retention`.
+    pub flake_history_retention: Option<usize>,
+    /// Override `sidecar.sqlite_path`.
+    pub sqlite_path: Option<PathBuf>,
+}
+
 impl AppConfig {
     /// Load configuration applying defaults -> TOML file -> `SNOWSTOR_*` env vars.
     pub fn load(config_path: Option<&Path>) -> CoreResult<Self> {
+        Self::load_with_overrides(config_path, &CliConfigOverrides::default())
+    }
+
+    /// Load configuration applying defaults -> TOML file -> `SNOWSTOR_*` env
+    /// vars -> CLI overrides, validating only the final merged configuration.
+    ///
+    /// Environment variables for fields explicitly overridden by `overrides`
+    /// are skipped entirely, so an invalid env value for a field supplied on
+    /// the command line cannot fail loading. After overrides are applied the
+    /// final configuration is validated with [`AppConfig::validate`].
+    pub fn load_with_overrides(
+        config_path: Option<&Path>,
+        overrides: &CliConfigOverrides,
+    ) -> CoreResult<Self> {
         let mut config = match config_path {
             Some(path) => {
                 let contents = std::fs::read_to_string(path).map_err(|_| CoreError::Config)?;
@@ -270,20 +316,77 @@ impl AppConfig {
             }
             None => AppConfig::default(),
         };
-        config.apply_env()?;
+        config.apply_env_with_overrides(overrides)?;
+        config.apply_overrides(overrides);
+        config.validate()?;
         Ok(config)
+    }
+
+    /// Validate the merged configuration.
+    pub fn validate(&self) -> CoreResult<()> {
+        self.s3.validate()
+    }
+
+    /// Apply CLI overrides to this config.
+    pub fn apply_overrides(&mut self, overrides: &CliConfigOverrides) {
+        if let Some(value) = &overrides.s3_endpoint {
+            self.s3.endpoint = value.clone();
+        }
+        if let Some(value) = &overrides.s3_bucket {
+            self.s3.bucket = value.clone();
+        }
+        if let Some(value) = &overrides.s3_region {
+            self.s3.region = value.clone();
+        }
+        if let Some(value) = overrides.conditional_writes {
+            self.s3.conditional_writes = value;
+        }
+        if let Some(value) = &overrides.http_bind {
+            self.server.http_bind = value.clone();
+        }
+        if let Some(value) = &overrides.tls_bind {
+            self.server.tls_bind = value.clone();
+        }
+        if let Some(value) = &overrides.tls_cert_path {
+            self.server.tls_cert_path = Some(value.clone());
+        }
+        if let Some(value) = &overrides.tls_key_path {
+            self.server.tls_key_path = Some(value.clone());
+        }
+        if let Some(value) = overrides.gc_grace_period_secs {
+            self.gc.grace_period_secs = value;
+        }
+        if let Some(value) = overrides.flake_history_retention {
+            self.flake.history_retention = value;
+        }
+        if let Some(value) = &overrides.sqlite_path {
+            self.sidecar.sqlite_path = value.clone();
+        }
     }
 
     /// Apply `SNOWSTOR_*` environment variable overrides to this config.
     pub fn apply_env(&mut self) -> CoreResult<()> {
-        if let Some(value) = env_var("SNOWSTOR_S3_ENDPOINT")? {
-            self.s3.endpoint = value;
+        self.apply_env_with_overrides(&CliConfigOverrides::default())?;
+        self.validate()
+    }
+
+    /// Apply `SNOWSTOR_*` environment variables except for fields overridden by
+    /// `overrides`.
+    fn apply_env_with_overrides(&mut self, overrides: &CliConfigOverrides) -> CoreResult<()> {
+        if overrides.s3_endpoint.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_S3_ENDPOINT")? {
+                self.s3.endpoint = value;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_S3_BUCKET")? {
-            self.s3.bucket = value;
+        if overrides.s3_bucket.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_S3_BUCKET")? {
+                self.s3.bucket = value;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_S3_REGION")? {
-            self.s3.region = value;
+        if overrides.s3_region.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_S3_REGION")? {
+                self.s3.region = value;
+            }
         }
         if let Some(value) = env_var("SNOWSTOR_S3_ACCESS_KEY")? {
             self.s3.access_key_id = value;
@@ -291,37 +394,54 @@ impl AppConfig {
         if let Some(value) = env_var("SNOWSTOR_S3_SECRET_KEY")? {
             self.s3.secret_access_key = value;
         }
-        if let Some(value) = env_var("SNOWSTOR_S3_CONDITIONAL_WRITES")? {
-            self.s3.conditional_writes = value.parse::<ConditionalWriteMode>()?;
+        if overrides.conditional_writes.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_S3_CONDITIONAL_WRITES")? {
+                self.s3.conditional_writes = value.parse::<ConditionalWriteMode>()?;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_HTTP_BIND")? {
-            self.server.http_bind = value;
+        if overrides.http_bind.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_HTTP_BIND")? {
+                self.server.http_bind = value;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_TLS_BIND")? {
-            self.server.tls_bind = value;
+        if overrides.tls_bind.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_TLS_BIND")? {
+                self.server.tls_bind = value;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_TLS_CERT_PATH")? {
-            self.server.tls_cert_path = if value.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(value))
-            };
+        if overrides.tls_cert_path.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_TLS_CERT_PATH")? {
+                self.server.tls_cert_path = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                };
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_TLS_KEY_PATH")? {
-            self.server.tls_key_path = if value.is_empty() {
-                None
-            } else {
-                Some(PathBuf::from(value))
-            };
+        if overrides.tls_key_path.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_TLS_KEY_PATH")? {
+                self.server.tls_key_path = if value.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(value))
+                };
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_GC_GRACE_PERIOD_SECS")? {
-            self.gc.grace_period_secs = value.parse::<u64>().map_err(|_| CoreError::Config)?;
+        if overrides.gc_grace_period_secs.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_GC_GRACE_PERIOD_SECS")? {
+                self.gc.grace_period_secs = value.parse::<u64>().map_err(|_| CoreError::Config)?;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_FLAKE_HISTORY_RETENTION")? {
-            self.flake.history_retention = value.parse::<usize>().map_err(|_| CoreError::Config)?;
+        if overrides.flake_history_retention.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_FLAKE_HISTORY_RETENTION")? {
+                self.flake.history_retention =
+                    value.parse::<usize>().map_err(|_| CoreError::Config)?;
+            }
         }
-        if let Some(value) = env_var("SNOWSTOR_SQLITE_PATH")? {
-            self.sidecar.sqlite_path = PathBuf::from(value);
+        if overrides.sqlite_path.is_none() {
+            if let Some(value) = env_var("SNOWSTOR_SQLITE_PATH")? {
+                self.sidecar.sqlite_path = PathBuf::from(value);
+            }
         }
         if let Some(value) = env_var("SNOWSTOR_MAX_JSON_BODY_BYTES")? {
             self.server.max_json_body_bytes =
@@ -334,7 +454,6 @@ impl AppConfig {
             self.server.request_timeout_secs =
                 value.parse::<u64>().map_err(|_| CoreError::Config)?;
         }
-        self.s3.validate()?;
         Ok(())
     }
 }
@@ -648,6 +767,99 @@ dimension = 768
         clear_env();
         std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://user:pass@host:8333");
         assert_eq!(AppConfig::load(None), Err(CoreError::Config));
+        clear_env();
+    }
+
+    #[test]
+    fn load_with_overrides_applies_cli_before_validation() {
+        let _guard = ENV_LOCK.lock().unwrap();
+        clear_env();
+
+        // Invalid env values for overridden fields are skipped entirely.
+        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "not-a-number");
+        std::env::set_var("SNOWSTOR_FLAKE_HISTORY_RETENTION", "-1");
+        std::env::set_var("SNOWSTOR_S3_CONDITIONAL_WRITES", "sometimes");
+        std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://user:secret@host:8333");
+        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
+
+        let overrides = CliConfigOverrides {
+            s3_endpoint: Some("http://127.0.0.1:9333".to_string()),
+            s3_bucket: Some("cli-bucket".to_string()),
+            s3_region: Some("cli-region".to_string()),
+            conditional_writes: Some(ConditionalWriteMode::Require),
+            http_bind: Some("127.0.0.1:18080".to_string()),
+            tls_bind: Some("127.0.0.1:18443".to_string()),
+            tls_cert_path: Some(PathBuf::from("/cli/cert.pem")),
+            tls_key_path: Some(PathBuf::from("/cli/key.pem")),
+            gc_grace_period_secs: Some(42),
+            flake_history_retention: Some(7),
+            sqlite_path: Some(PathBuf::from("/cli/sidecar.sqlite")),
+        };
+        let config = AppConfig::load_with_overrides(None, &overrides).unwrap();
+        assert_eq!(config.s3.endpoint, "http://127.0.0.1:9333");
+        assert_eq!(config.s3.bucket, "cli-bucket");
+        assert_eq!(config.s3.region, "cli-region");
+        assert_eq!(config.s3.conditional_writes, ConditionalWriteMode::Require);
+        assert_eq!(config.server.http_bind, "127.0.0.1:18080");
+        assert_eq!(config.server.tls_bind, "127.0.0.1:18443");
+        assert_eq!(
+            config.server.tls_cert_path,
+            Some(PathBuf::from("/cli/cert.pem"))
+        );
+        assert_eq!(
+            config.server.tls_key_path,
+            Some(PathBuf::from("/cli/key.pem"))
+        );
+        assert_eq!(config.gc.grace_period_secs, 42);
+        assert_eq!(config.flake.history_retention, 7);
+        assert_eq!(
+            config.sidecar.sqlite_path,
+            PathBuf::from("/cli/sidecar.sqlite")
+        );
+
+        // Non-overridden env fields still apply.
+        clear_env();
+        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
+        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "99");
+        let partial = AppConfig::load_with_overrides(
+            None,
+            &CliConfigOverrides {
+                gc_grace_period_secs: Some(11),
+                ..CliConfigOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(partial.gc.grace_period_secs, 11);
+        assert_eq!(partial.s3.bucket, "env-bucket");
+        clear_env();
+
+        // Invalid TOML values for overridden fields are replaced before validation.
+        let path = std::env::temp_dir().join(format!(
+            "snowstor-core-config-overrides-{}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, "[s3]\nendpoint = \"http://user:secret@host:8333\"\n").unwrap();
+        assert_eq!(AppConfig::load(Some(&path)), Err(CoreError::Config));
+        let overridden = AppConfig::load_with_overrides(
+            Some(&path),
+            &CliConfigOverrides {
+                s3_endpoint: Some("http://127.0.0.1:8333".to_string()),
+                ..CliConfigOverrides::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(overridden.s3.endpoint, "http://127.0.0.1:8333");
+        let _ = std::fs::remove_file(&path);
+
+        // The final merged configuration is still validated.
+        let invalid = AppConfig::load_with_overrides(
+            None,
+            &CliConfigOverrides {
+                s3_endpoint: Some("http://user:secret@host:8333".to_string()),
+                ..CliConfigOverrides::default()
+            },
+        );
+        assert_eq!(invalid, Err(CoreError::Config));
         clear_env();
     }
 

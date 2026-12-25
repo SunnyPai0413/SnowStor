@@ -134,6 +134,13 @@ pub async fn run_gc(store: &SnowStore, options: impl Into<GcOptions>) -> Storage
         FLAKE_HISTORY_PREFIX,
         UPLOADS_PREFIX,
     ];
+    // Snapshot active upload protections both before and after listing
+    // `.uploads/` and protect their union. An upload that was already in flight
+    // before the list is captured by the first snapshot; one that started
+    // between the first snapshot and the list is captured by the second. Either
+    // way no active upload's staging parts or final target key can be swept.
+    let active_uploads_before: BTreeSet<String> =
+        store.active_upload_protections().into_iter().collect();
     let mut listed: BTreeMap<String, (Option<DateTime<Utc>>, &'static str)> = BTreeMap::new();
     for prefix in prefixes {
         for summary in store.store.list_objects(prefix).await? {
@@ -148,6 +155,10 @@ pub async fn run_gc(store: &SnowStore, options: impl Into<GcOptions>) -> Storage
                 .or_insert((summary.last_modified, prefix));
         }
     }
+    let active_uploads_after: BTreeSet<String> =
+        store.active_upload_protections().into_iter().collect();
+    let mut active_upload_protections = active_uploads_before;
+    active_upload_protections.extend(active_uploads_after);
 
     let mut skipped_grace_period = Vec::new();
     let mut deleted_keys = Vec::new();
@@ -165,6 +176,18 @@ pub async fn run_gc(store: &SnowStore, options: impl Into<GcOptions>) -> Storage
             || marked_objects.contains(&key)
             || marked_blobs.contains(&key);
         if marked {
+            continue;
+        }
+
+        // Live upload staging prefixes and exact staging target keys are always
+        // protected, even when the configured grace period is zero.
+        if key.starts_with(UPLOADS_PREFIX)
+            && active_upload_protections.iter().any(|protected| {
+                (protected.ends_with('/') && key.starts_with(protected.as_str()))
+                    || key == protected.as_str()
+            })
+        {
+            skipped_grace_period.push(key);
             continue;
         }
 

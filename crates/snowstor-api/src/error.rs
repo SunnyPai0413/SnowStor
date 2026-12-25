@@ -86,6 +86,9 @@ impl ApiError {
                 StorageError::IntegrityMismatch { .. } => {
                     (StatusCode::INTERNAL_SERVER_ERROR, "integrity_mismatch")
                 }
+                StorageError::UploadDigestMismatch { .. } => {
+                    (StatusCode::BAD_REQUEST, "upload_hash_mismatch")
+                }
                 StorageError::ConditionalWriteUnsupported(_) => {
                     (StatusCode::NOT_IMPLEMENTED, "conditional_write_unsupported")
                 }

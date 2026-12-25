@@ -5,8 +5,9 @@ use bytes::Bytes;
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use futures::{stream, StreamExt};
 use snowstor_core::{
-    BlobKey, ConditionalWriteMode, ContentEntry, FlakeConfig, FsTree, FsTreeHeader, GcConfig,
-    Manifest, NodeMetadata, Sha256Hex, SnowPath, TreeCompression, ACTIVE_FLAKE_KEY, SCHEMA_VERSION,
+    BlobKey, ConditionalWriteMode, ContentEntry, CoreError, FlakeConfig, FsTree, FsTreeHeader,
+    GcConfig, Manifest, NodeMetadata, Sha256Hex, SnowPath, TreeCompression, ACTIVE_FLAKE_KEY,
+    SCHEMA_VERSION,
 };
 use snowstor_storage::{
     BoxFuture, ByteStream, GcOptions, GetObjectResponse, GetObjectStreamResponse,
@@ -231,7 +232,10 @@ async fn blob_upload_dedup_stream_and_corruption_detection() {
         .store
         .put_blob_with_key(&key, Bytes::from_static(b"other"))
         .await;
-    assert!(matches!(wrong, Err(StorageError::IntegrityMismatch { .. })));
+    assert!(matches!(
+        wrong,
+        Err(StorageError::UploadDigestMismatch { .. })
+    ));
 
     // Corruption is detected on read.
     env.memory
@@ -1363,7 +1367,10 @@ async fn streaming_uploads_enforce_limits_and_verify_blob_stream() {
             None,
         )
         .await;
-    assert!(matches!(wrong, Err(StorageError::IntegrityMismatch { .. })));
+    assert!(matches!(
+        wrong,
+        Err(StorageError::UploadDigestMismatch { .. })
+    ));
 
     let too_large = env
         .store
@@ -1853,6 +1860,677 @@ async fn corrupted_blob_stream_withholds_final_chunk_until_digest_verified() {
     );
 }
 
+#[derive(Clone)]
+struct RecordingStore {
+    inner: MemoryObjectStore,
+    put_keys: Arc<Mutex<Vec<String>>>,
+}
+
+impl RecordingStore {
+    fn new(inner: MemoryObjectStore) -> Self {
+        Self {
+            inner,
+            put_keys: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+
+    fn recorded_keys(&self) -> Vec<String> {
+        self.put_keys.lock().expect("record lock poisoned").clone()
+    }
+}
+
+impl ObjectStore for RecordingStore {
+    fn ensure_bucket(&self) -> BoxFuture<'_, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::ensure_bucket(&self.inner).await })
+    }
+
+    fn put_object(&self, req: PutObjectRequest) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move {
+            self.put_keys
+                .lock()
+                .expect("record lock poisoned")
+                .push(req.key.clone());
+            ObjectStore::put_object(&self.inner, req).await
+        })
+    }
+
+    fn put_object_stream(
+        &self,
+        req: PutObjectStreamRequest,
+    ) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move {
+            self.put_keys
+                .lock()
+                .expect("record lock poisoned")
+                .push(req.key.clone());
+            ObjectStore::put_object_stream(&self.inner, req).await
+        })
+    }
+
+    fn get_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<GetObjectResponse>> {
+        Box::pin(async move { ObjectStore::get_object(&self.inner, key).await })
+    }
+
+    fn get_object_stream<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<GetObjectStreamResponse>> {
+        Box::pin(async move { ObjectStore::get_object_stream(&self.inner, key).await })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Option<HeadObjectResponse>>> {
+        Box::pin(async move { ObjectStore::head_object(&self.inner, key).await })
+    }
+
+    fn delete_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::delete_object(&self.inner, key).await })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
+        Box::pin(async move { ObjectStore::list_objects(&self.inner, prefix).await })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, StorageResult<S3Capabilities>> {
+        Box::pin(async move { ObjectStore::capabilities(&self.inner).await })
+    }
+}
+
+fn recording_env(
+    stage_chunk_bytes: usize,
+) -> (Arc<RecordingStore>, MemoryObjectStore, SnowStore, TestClock) {
+    let clock = TestClock::new(base_time());
+    let memory = MemoryObjectStore::new().with_clock(clock.clock());
+    let recording = Arc::new(RecordingStore::new(memory.clone()));
+    let store = SnowStore::new_with_clock(
+        recording.clone(),
+        GcConfig {
+            grace_period_secs: 100,
+        },
+        FlakeConfig {
+            history_retention: 20,
+        },
+        ConditionalWriteMode::Auto,
+        clock.clock(),
+    )
+    .with_stage_chunk_bytes(stage_chunk_bytes);
+    (recording, memory, store, clock)
+}
+
+fn staging_part_keys(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .filter(|key| key.starts_with(UPLOADS_PREFIX) && key.contains("/part-"))
+        .cloned()
+        .collect()
+}
+
+fn has_uploads_key(memory: &MemoryObjectStore) -> bool {
+    memory
+        .keys()
+        .iter()
+        .any(|key| key.starts_with(UPLOADS_PREFIX))
+}
+
+fn has_blobs_key(memory: &MemoryObjectStore) -> bool {
+    memory
+        .keys()
+        .iter()
+        .any(|key| key.starts_with(BLOBS_PREFIX))
+}
+
+#[tokio::test]
+async fn streaming_upload_uses_s3_uploads_parts_and_inline_fast_path() {
+    let (recording, memory, store, _clock) = recording_env(1024);
+
+    // Fast path: payloads <= stage_chunk_bytes stay inline (zero .uploads/).
+    let small_data = b"small inline payload";
+    let small = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from_static(
+                small_data,
+            ))]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(small.blob_key, BlobKey::from_bytes(small_data));
+    assert!(!small.deduplicated);
+    let recorded_after_small = recording.recorded_keys();
+    assert!(
+        staging_part_keys(&recorded_after_small).is_empty(),
+        "inline upload must not stage S3 parts"
+    );
+    assert!(
+        recorded_after_small
+            .iter()
+            .all(|key| key.starts_with(BLOBS_PREFIX)),
+        "unexpected keys for inline upload: {recorded_after_small:?}"
+    );
+    assert!(!has_uploads_key(&memory));
+
+    // Large payload: staged in .uploads/<uuid>/part-* S3 objects, cleaned up
+    // after commit, and readable through the normal verified blob path.
+    let data: Vec<u8> = (0..5000).map(|index| (index % 251) as u8).collect();
+    let key = BlobKey::from_bytes(&data);
+    let result = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(data.clone()))]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.blob_key, key);
+    assert_eq!(result.size, data.len() as u64);
+    assert!(!result.deduplicated);
+    let recorded = recording.recorded_keys();
+    let parts = staging_part_keys(&recorded);
+    assert_eq!(
+        parts.len(),
+        5,
+        "expected 5 staged parts for 5000 bytes with 1024-byte chunks"
+    );
+    assert!(parts.iter().all(|part| part.starts_with(".uploads/")));
+    assert!(!has_uploads_key(&memory));
+    assert_eq!(store.get_blob(&key).await.unwrap(), Bytes::from(data));
+
+    // Streaming with a known key also stages parts, then dedups and cleans up.
+    let key_data: Vec<u8> = (0..5000).map(|index| ((index * 7) % 253) as u8).collect();
+    let key_data_blob = BlobKey::from_bytes(&key_data);
+    let first = store
+        .put_blob_with_key_stream(
+            &key_data_blob,
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(
+                key_data.clone(),
+            ))]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(!first.deduplicated);
+    assert_eq!(first.size, key_data.len() as u64);
+    assert!(!has_uploads_key(&memory));
+
+    let before_dedup = recording.recorded_keys().len();
+    let dedup = store
+        .put_blob_with_key_stream(
+            &key_data_blob,
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(
+                key_data.clone(),
+            ))]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(dedup.deduplicated);
+    let dedup_parts = staging_part_keys(&recording.recorded_keys()[before_dedup..]);
+    assert_eq!(dedup_parts.len(), 5);
+    assert!(!has_uploads_key(&memory));
+    assert_eq!(
+        store.get_blob(&key_data_blob).await.unwrap(),
+        Bytes::from(key_data)
+    );
+
+    // Bounded streaming dedup on the already-committed blob also cleans parts.
+    let before_bounded_dedup = recording.recorded_keys().len();
+    let bounded_dedup = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(
+                (0..5000)
+                    .map(|index| (index % 251) as u8)
+                    .collect::<Vec<u8>>(),
+            ))]),
+            None,
+        )
+        .await
+        .unwrap();
+    assert!(bounded_dedup.deduplicated);
+    let bounded_parts = staging_part_keys(&recording.recorded_keys()[before_bounded_dedup..]);
+    assert_eq!(bounded_parts.len(), 5);
+    assert!(!has_uploads_key(&memory));
+}
+
+#[tokio::test]
+async fn staging_failures_clean_up_uploads_parts() {
+    let (recording, memory, store, _clock) = recording_env(1024);
+    let data: Vec<u8> = (0..5000).map(|index| (index % 249) as u8).collect();
+
+    // Hash mismatch on PUT: staged parts are created then cleaned up, and no
+    // blob object is written.
+    let wrong_key = BlobKey::from_bytes(b"different data");
+    let mismatch = store
+        .put_blob_with_key_stream(
+            &wrong_key,
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(data.clone()))]),
+            None,
+        )
+        .await;
+    assert!(matches!(
+        mismatch,
+        Err(StorageError::UploadDigestMismatch { .. })
+    ));
+    assert_eq!(staging_part_keys(&recording.recorded_keys()).len(), 5);
+    assert!(!has_uploads_key(&memory));
+    assert!(!has_blobs_key(&memory));
+    assert!(!memory.contains(wrong_key.s3_key()));
+
+    // PayloadTooLarge after at least one part has been flushed: cleanup runs.
+    let parts_before = staging_part_keys(&recording.recorded_keys()).len();
+    let too_large = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![
+                Ok::<Bytes, StorageError>(Bytes::from(vec![b'a'; 1000])),
+                Ok::<Bytes, StorageError>(Bytes::from(vec![b'b'; 1000])),
+                Ok::<Bytes, StorageError>(Bytes::from(vec![b'c'; 1000])),
+            ]),
+            Some(2500),
+        )
+        .await;
+    assert!(matches!(
+        too_large,
+        Err(StorageError::PayloadTooLarge { limit: 2500 })
+    ));
+    let parts_after = staging_part_keys(&recording.recorded_keys()).len();
+    assert!(
+        parts_after > parts_before,
+        "PayloadTooLarge should occur after staging at least one part"
+    );
+    assert!(!has_uploads_key(&memory));
+    assert!(!has_blobs_key(&memory));
+
+    // Stream read error after a part has been flushed: cleanup runs.
+    let parts_before_error = staging_part_keys(&recording.recorded_keys()).len();
+    let failing_stream = stream::iter(vec![
+        Ok(Bytes::from(vec![b'x'; 2000])),
+        Err(StorageError::Http("stream failed".to_string())),
+    ]);
+    let stream_error = store.put_blob_stream_bounded(failing_stream, None).await;
+    assert!(matches!(stream_error, Err(StorageError::Http(_))));
+    let parts_after_error = staging_part_keys(&recording.recorded_keys()).len();
+    assert!(parts_after_error > parts_before_error);
+    assert!(!has_uploads_key(&memory));
+    assert!(!has_blobs_key(&memory));
+}
+
+#[tokio::test]
+async fn forged_manifest_name_and_non_canonical_bytes_rejected_on_read() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_key = upload_blob(&env, b"forged manifest blob").await;
+    let manifest = manifest_with_blob("real-name", &blob_key, 20);
+    let real = put_manifest(&env, &manifest).await;
+
+    // A forged SnowPath with the same digest but a different name suffix is
+    // rejected when reading the manifest bytes stored under its S3 key.
+    let forged = SnowPath::new(real.digest().clone(), "forged-name").unwrap();
+    env.memory
+        .put_object(PutObjectRequest {
+            key: forged.s3_key(),
+            body: Bytes::from(manifest.canonical_bytes().unwrap()),
+            content_type: Some("application/json".to_string()),
+            checksum_sha256_b64: None,
+            condition: PutCondition::Unconditional,
+        })
+        .await
+        .unwrap();
+    let forged_result = env.store.get_manifest(&forged).await;
+    assert!(matches!(
+        forged_result,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+
+    // Non-canonical persisted manifest bytes are also rejected even when the
+    // digest and embedded name are internally consistent.
+    let pretty = serde_json::to_vec_pretty(&manifest).unwrap();
+    let pretty_digest = Sha256Hex::from_bytes(&pretty);
+    let non_canonical = SnowPath::new(pretty_digest, "real-name").unwrap();
+    env.memory
+        .put_object(PutObjectRequest {
+            key: non_canonical.s3_key(),
+            body: Bytes::from(pretty),
+            content_type: Some("application/json".to_string()),
+            checksum_sha256_b64: None,
+            condition: PutCondition::Unconditional,
+        })
+        .await
+        .unwrap();
+    let non_canonical_result = env.store.get_manifest(&non_canonical).await;
+    assert!(matches!(
+        non_canonical_result,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+
+    // The genuine manifest still reads cleanly.
+    assert_eq!(env.store.get_manifest(&real).await.unwrap(), manifest);
+}
+
+#[tokio::test]
+async fn derive_object_cascade_rewrites_dag_trees_and_direct_pins_atomically() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_v1 = upload_blob(&env, b"leaf v1").await;
+    let leaf_manifest_v1 = manifest_with_blob("leaf-v1", &blob_v1, 7);
+    let leaf_v1 = put_manifest(&env, &leaf_manifest_v1).await;
+    let mid_manifest_v1 = manifest_with_refs("mid-v1", &[("leaf", &leaf_v1)]);
+    let mid_v1 = put_manifest(&env, &mid_manifest_v1).await;
+    let root_manifest_v1 = manifest_with_refs("root-v1", &[("mid", &mid_v1)]);
+    let root_v1 = put_manifest(&env, &root_manifest_v1).await;
+
+    let old_tree = make_tree(
+        "tree-main",
+        "main",
+        &[("/root", &root_v1)],
+        TreeCompression::None,
+    );
+    let old_tree_key = env.store.put_tree(&old_tree).await.unwrap().tree_key;
+    let flake1 = env
+        .store
+        .pin_tree("main", 0, old_tree_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(flake1.generation, 1);
+    let flake2 = env.store.pin_object(leaf_v1.clone(), 1).await.unwrap();
+    assert_eq!(flake2.generation, 2);
+
+    let blob_v2 = upload_blob(&env, b"leaf v2 updated").await;
+    let leaf_manifest_v2 = manifest_with_blob("leaf-v2", &blob_v2, 15);
+    let new_leaf = leaf_manifest_v2.snow_path().unwrap();
+    let result = env
+        .store
+        .derive_object_cascade(&leaf_v1, &leaf_manifest_v2, 2, None)
+        .await
+        .unwrap();
+
+    assert_eq!(result.old_path, leaf_v1);
+    assert_eq!(result.new_path, new_leaf);
+    assert_eq!(result.derived_objects.len(), 2);
+    assert!(result.derived_objects.contains_key(&mid_v1));
+    assert!(result.derived_objects.contains_key(&root_v1));
+    assert!(!result.derived_objects.contains_key(&leaf_v1));
+    let new_mid = result.derived_objects[&mid_v1].clone();
+    let new_root = result.derived_objects[&root_v1].clone();
+
+    assert_eq!(result.updated_trees.len(), 1);
+    let new_tree_key = result.updated_trees["main"].clone();
+    assert_ne!(new_tree_key, old_tree_key);
+    assert_eq!(result.flake.generation, 3);
+    assert_eq!(result.flake.pinned_trees["main"].generation, 3);
+    assert_eq!(result.flake.pinned_trees["main"].tree_key, new_tree_key);
+    assert_eq!(
+        result.flake.pinned_trees["main"]
+            .history
+            .iter()
+            .map(|entry| entry.generation)
+            .collect::<Vec<_>>(),
+        vec![1, 3]
+    );
+    assert!(result.flake.pinned_objects.contains_key(&new_leaf));
+    assert!(!result.flake.pinned_objects.contains_key(&leaf_v1));
+    let (stored_flake, _) = env.store.get_flake().await.unwrap();
+    assert_eq!(stored_flake, result.flake);
+
+    let new_tree = env.store.get_tree(&new_tree_key).await.unwrap();
+    assert_eq!(new_tree.header.id, "tree-main");
+    assert_eq!(new_tree.header.name, "main");
+    assert_eq!(new_tree.header.parent_id.as_deref(), Some("tree-main"));
+    assert_eq!(new_tree.header.timestamp, base_time());
+    assert_eq!(new_tree.header.compression, TreeCompression::None);
+    assert_eq!(new_tree.entries.get("/root"), Some(&new_root));
+
+    assert_eq!(
+        env.store.get_manifest(&new_leaf).await.unwrap(),
+        leaf_manifest_v2
+    );
+    assert_eq!(
+        env.store
+            .get_manifest(&new_mid)
+            .await
+            .unwrap()
+            .references
+            .get("leaf"),
+        Some(&new_leaf)
+    );
+    assert_eq!(
+        env.store
+            .get_manifest(&new_root)
+            .await
+            .unwrap()
+            .references
+            .get("mid"),
+        Some(&new_mid)
+    );
+
+    // Old history remains intact for rollback.
+    let historical2 = env
+        .store
+        .get_historical_flake(&result.flake.history[1].flake_key)
+        .await
+        .unwrap();
+    assert_eq!(historical2.generation, 2);
+    assert_eq!(historical2.pinned_trees["main"].tree_key, old_tree_key);
+    assert!(historical2.pinned_objects.contains_key(&leaf_v1));
+    assert_eq!(env.store.get_tree(&old_tree_key).await.unwrap(), old_tree);
+    assert_eq!(
+        env.store.get_manifest(&leaf_v1).await.unwrap(),
+        leaf_manifest_v1
+    );
+
+    // The derived graph passes full integrity scrub and GC without deletions.
+    let scrub_report = env.store.scrub().await.unwrap();
+    assert!(scrub_report.ok);
+    assert!(scrub_report.corrupted.is_empty());
+    env.clock.advance_secs(1_000);
+    let gc_report = env.store.gc(GcOptions::default()).await.unwrap();
+    assert!(
+        gc_report.deleted_keys.is_empty(),
+        "unexpected GC deletions: {:?}",
+        gc_report.deleted_keys
+    );
+
+    // Rollback to generation 2 restores the old tree and direct pin.
+    let rolled_back = env.store.rollback_flake(3, 2).await.unwrap();
+    assert_eq!(rolled_back.generation, 4);
+    assert_eq!(rolled_back.pinned_trees["main"].tree_key, old_tree_key);
+    assert!(rolled_back.pinned_objects.contains_key(&leaf_v1));
+    assert!(!rolled_back.pinned_objects.contains_key(&new_leaf));
+}
+
+#[tokio::test]
+async fn derive_object_cascade_scoping_idempotence_and_conflicts() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_v1 = upload_blob(&env, b"scope leaf v1").await;
+    let leaf_manifest_v1 = manifest_with_blob("scope-leaf-v1", &blob_v1, 13);
+    let leaf_v1 = put_manifest(&env, &leaf_manifest_v1).await;
+    let mid_v1 = put_manifest(
+        &env,
+        &manifest_with_refs("scope-mid-v1", &[("leaf", &leaf_v1)]),
+    )
+    .await;
+    let root_v1 = put_manifest(
+        &env,
+        &manifest_with_refs("scope-root-v1", &[("mid", &mid_v1)]),
+    )
+    .await;
+
+    let main_tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "scope-main",
+            "main",
+            &[("/root", &root_v1)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    let other_tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "scope-other",
+            "other",
+            &[("/leaf", &leaf_v1)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    env.store
+        .pin_tree("main", 0, main_tree_key.clone())
+        .await
+        .unwrap();
+    env.store
+        .pin_tree("other", 1, other_tree_key.clone())
+        .await
+        .unwrap();
+    env.store.pin_object(mid_v1.clone(), 2).await.unwrap();
+
+    let blob_v2 = upload_blob(&env, b"scope leaf v2").await;
+    let leaf_manifest_v2 = manifest_with_blob("scope-leaf-v2", &blob_v2, 13);
+    let new_leaf = leaf_manifest_v2.snow_path().unwrap();
+    let scoped = env
+        .store
+        .derive_object_cascade(&leaf_v1, &leaf_manifest_v2, 3, Some(&["main".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(scoped.flake.generation, 4);
+    assert_eq!(scoped.updated_trees.len(), 1);
+    assert!(scoped.updated_trees.contains_key("main"));
+    assert!(!scoped.updated_trees.contains_key("other"));
+    assert_eq!(scoped.derived_objects.len(), 2);
+    assert_eq!(scoped.flake.pinned_trees["other"].tree_key, other_tree_key);
+    assert_eq!(scoped.flake.pinned_trees["other"].generation, 2);
+    assert_eq!(
+        scoped.flake.pinned_objects.get(&mid_v1),
+        Some(&snowstor_core::PinnedObject {
+            pinned_at: base_time(),
+        })
+    );
+    assert!(!scoped.flake.pinned_objects.contains_key(&new_leaf));
+
+    // Re-deriving an unchanged manifest is an idempotent no-op.
+    let noop = env
+        .store
+        .derive_object_cascade(&new_leaf, &leaf_manifest_v2, 4, Some(&["main".to_string()]))
+        .await
+        .unwrap();
+    assert_eq!(noop.old_path, new_leaf);
+    assert_eq!(noop.new_path, new_leaf);
+    assert!(noop.derived_objects.is_empty());
+    assert!(noop.updated_trees.is_empty());
+    assert_eq!(noop.flake.generation, 4);
+
+    // Stale expected generation fails before mutating the active flake.
+    let flake_before = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+    let conflict = env
+        .store
+        .derive_object_cascade(&new_leaf, &leaf_manifest_v2, 3, Some(&["main".to_string()]))
+        .await;
+    assert!(matches!(
+        conflict,
+        Err(StorageError::GenerationConflict {
+            expected: 3,
+            actual: 4
+        })
+    ));
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_before
+    );
+
+    // Unknown tree_ids and unreachable old paths fail cleanly.
+    let missing_tree = env
+        .store
+        .derive_object_cascade(
+            &new_leaf,
+            &leaf_manifest_v2,
+            4,
+            Some(&["does-not-exist".to_string()]),
+        )
+        .await;
+    assert!(matches!(missing_tree, Err(StorageError::NotFound(_))));
+    let stale_old_path = env
+        .store
+        .derive_object_cascade(&leaf_v1, &leaf_manifest_v2, 4, Some(&["main".to_string()]))
+        .await;
+    assert!(matches!(stale_old_path, Err(StorageError::NotFound(_))));
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_before
+    );
+}
+
+#[tokio::test]
+async fn pinned_tree_history_is_bounded_by_retention() {
+    let env = TestEnv::new(100, 2, ConditionalWriteMode::Auto);
+    let blob_key = upload_blob(&env, b"bounded history blob").await;
+    let snow = put_manifest(&env, &manifest_with_blob("bounded", &blob_key, 20)).await;
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "bounded-tree",
+            "main",
+            &[("/bounded", &snow)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+
+    let mut flake = env
+        .store
+        .pin_tree("main", 0, tree_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(flake.pinned_trees["main"].history.len(), 1);
+    for generation in 1..=4u64 {
+        flake = env
+            .store
+            .pin_tree("main", generation, tree_key.clone())
+            .await
+            .unwrap();
+    }
+    assert_eq!(flake.generation, 5);
+    let history = &flake.pinned_trees["main"].history;
+    assert_eq!(history.len(), 2);
+    assert_eq!(
+        history
+            .iter()
+            .map(|entry| entry.generation)
+            .collect::<Vec<_>>(),
+        vec![4, 5]
+    );
+    assert_eq!(flake.pinned_trees["main"].tree_key, tree_key);
+
+    // Retention 0 clears pinned history while keeping the active tree key.
+    let zero_env = TestEnv::new(100, 0, ConditionalWriteMode::Auto);
+    let zero_blob = upload_blob(&zero_env, b"zero history blob").await;
+    let zero_snow = put_manifest(&zero_env, &manifest_with_blob("zero", &zero_blob, 17)).await;
+    let zero_tree_key = zero_env
+        .store
+        .put_tree(&make_tree(
+            "zero-tree",
+            "main",
+            &[("/zero", &zero_snow)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    let zero_flake = zero_env
+        .store
+        .pin_tree("main", 0, zero_tree_key.clone())
+        .await
+        .unwrap();
+    assert_eq!(zero_flake.generation, 1);
+    assert_eq!(zero_flake.pinned_trees["main"].tree_key, zero_tree_key);
+    assert!(zero_flake.pinned_trees["main"].history.is_empty());
+    assert!(zero_flake.history.is_empty());
+    let (reloaded, _) = zero_env.store.get_flake().await.unwrap();
+    assert_eq!(reloaded, zero_flake);
+}
+
 #[tokio::test]
 async fn memory_test_helpers_return_not_found_for_missing_keys() {
     let memory = MemoryObjectStore::new();
@@ -1864,4 +2542,856 @@ async fn memory_test_helpers_return_not_found_for_missing_keys() {
         memory.set_last_modified("missing", base_time()),
         Err(StorageError::NotFound(_))
     ));
+}
+
+#[derive(Clone)]
+struct MutatingPartStore {
+    inner: MemoryObjectStore,
+    mutated: Arc<Mutex<bool>>,
+}
+
+impl MutatingPartStore {
+    fn new(inner: MemoryObjectStore) -> Self {
+        Self {
+            inner,
+            mutated: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+impl ObjectStore for MutatingPartStore {
+    fn ensure_bucket(&self) -> BoxFuture<'_, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::ensure_bucket(&self.inner).await })
+    }
+
+    fn put_object(&self, req: PutObjectRequest) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move { ObjectStore::put_object(&self.inner, req).await })
+    }
+
+    fn put_object_stream(
+        &self,
+        req: PutObjectStreamRequest,
+    ) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move {
+            if req.key.starts_with(BLOBS_PREFIX) {
+                let should_mutate = {
+                    let mut mutated = self.mutated.lock().expect("mutate lock poisoned");
+                    if *mutated {
+                        false
+                    } else {
+                        *mutated = true;
+                        true
+                    }
+                };
+                if should_mutate {
+                    let part_key = self
+                        .inner
+                        .keys()
+                        .into_iter()
+                        .find(|key| key.starts_with(UPLOADS_PREFIX) && key.contains("/part-"))
+                        .expect("staged part should exist before replay");
+                    let mut bytes = self
+                        .inner
+                        .raw_bytes(&part_key)
+                        .expect("staged part bytes")
+                        .to_vec();
+                    bytes[0] ^= 0xFF;
+                    self.inner.corrupt_raw_bytes(&part_key, bytes).unwrap();
+                }
+            }
+            ObjectStore::put_object_stream(&self.inner, req).await
+        })
+    }
+
+    fn get_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<GetObjectResponse>> {
+        Box::pin(async move { ObjectStore::get_object(&self.inner, key).await })
+    }
+
+    fn get_object_stream<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<GetObjectStreamResponse>> {
+        Box::pin(async move { ObjectStore::get_object_stream(&self.inner, key).await })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Option<HeadObjectResponse>>> {
+        Box::pin(async move { ObjectStore::head_object(&self.inner, key).await })
+    }
+
+    fn delete_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::delete_object(&self.inner, key).await })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
+        Box::pin(async move { ObjectStore::list_objects(&self.inner, prefix).await })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, StorageResult<S3Capabilities>> {
+        Box::pin(async move { ObjectStore::capabilities(&self.inner).await })
+    }
+}
+
+#[tokio::test]
+async fn staged_part_mutation_during_replay_fails_with_integrity_mismatch() {
+    let clock = TestClock::new(base_time());
+    let memory = MemoryObjectStore::new().with_clock(clock.clock());
+    let backend = Arc::new(MutatingPartStore::new(memory.clone()));
+    let store = SnowStore::new_with_clock(
+        backend,
+        GcConfig {
+            grace_period_secs: 100,
+        },
+        FlakeConfig {
+            history_retention: 20,
+        },
+        ConditionalWriteMode::Auto,
+        clock.clock(),
+    )
+    .with_stage_chunk_bytes(1024);
+
+    let data: Vec<u8> = (0..5000).map(|index| (index % 251) as u8).collect();
+    let key = BlobKey::from_bytes(&data);
+    let result = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(data))]),
+            None,
+        )
+        .await;
+    let err = result.expect_err("mutated staged part must fail with integrity mismatch");
+    match err {
+        StorageError::IntegrityMismatch { key, .. } => {
+            assert!(
+                key.starts_with(".uploads/"),
+                "replay verifier must report the corrupted staging part key, got {key:?}"
+            );
+        }
+        other => panic!("unexpected staged part mutation error: {other}"),
+    }
+    assert!(
+        !memory.contains(key.s3_key()),
+        "corrupted staged part must not produce a blob object"
+    );
+    assert!(!has_uploads_key(&memory));
+}
+
+#[derive(Clone)]
+struct AmbiguousPartPutStore {
+    inner: MemoryObjectStore,
+    failed: Arc<Mutex<bool>>,
+}
+
+impl AmbiguousPartPutStore {
+    fn new(inner: MemoryObjectStore) -> Self {
+        Self {
+            inner,
+            failed: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+impl ObjectStore for AmbiguousPartPutStore {
+    fn ensure_bucket(&self) -> BoxFuture<'_, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::ensure_bucket(&self.inner).await })
+    }
+
+    fn put_object(&self, req: PutObjectRequest) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move {
+            let is_part = req.key.starts_with(UPLOADS_PREFIX) && req.key.contains("/part-");
+            let should_fail = if is_part {
+                let mut failed = self.failed.lock().expect("fail lock poisoned");
+                if *failed {
+                    false
+                } else {
+                    *failed = true;
+                    true
+                }
+            } else {
+                false
+            };
+            if should_fail {
+                let key = req.key.clone();
+                ObjectStore::put_object(&self.inner, req).await?;
+                return Err(StorageError::Http(format!(
+                    "ambiguous transport failure after persisting {key}"
+                )));
+            }
+            ObjectStore::put_object(&self.inner, req).await
+        })
+    }
+
+    fn put_object_stream(
+        &self,
+        req: PutObjectStreamRequest,
+    ) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move { ObjectStore::put_object_stream(&self.inner, req).await })
+    }
+
+    fn get_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<GetObjectResponse>> {
+        Box::pin(async move { ObjectStore::get_object(&self.inner, key).await })
+    }
+
+    fn get_object_stream<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<GetObjectStreamResponse>> {
+        Box::pin(async move { ObjectStore::get_object_stream(&self.inner, key).await })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Option<HeadObjectResponse>>> {
+        Box::pin(async move { ObjectStore::head_object(&self.inner, key).await })
+    }
+
+    fn delete_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::delete_object(&self.inner, key).await })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
+        Box::pin(async move { ObjectStore::list_objects(&self.inner, prefix).await })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, StorageResult<S3Capabilities>> {
+        Box::pin(async move { ObjectStore::capabilities(&self.inner).await })
+    }
+}
+
+#[tokio::test]
+async fn ambiguous_staging_part_put_failure_still_cleans_up_persisted_part() {
+    let clock = TestClock::new(base_time());
+    let memory = MemoryObjectStore::new().with_clock(clock.clock());
+    let backend = Arc::new(AmbiguousPartPutStore::new(memory.clone()));
+    let store = SnowStore::new_with_clock(
+        backend,
+        GcConfig {
+            grace_period_secs: 100,
+        },
+        FlakeConfig {
+            history_retention: 20,
+        },
+        ConditionalWriteMode::Auto,
+        clock.clock(),
+    )
+    .with_stage_chunk_bytes(1024);
+
+    let data = vec![b'z'; 5000];
+    let result = store
+        .put_blob_stream_bounded(
+            stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(data))]),
+            None,
+        )
+        .await;
+    assert!(matches!(result, Err(StorageError::Http(_))));
+    assert!(
+        !has_uploads_key(&memory),
+        "persisted ambiguous part must be cleaned up: {:?}",
+        memory.keys()
+    );
+    assert!(!has_blobs_key(&memory));
+}
+
+#[derive(Clone)]
+struct PausingUploadStore {
+    inner: MemoryObjectStore,
+    paused: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    paused_once: Arc<Mutex<bool>>,
+    held_key: Arc<Mutex<Option<String>>>,
+}
+
+impl PausingUploadStore {
+    fn new(
+        inner: MemoryObjectStore,
+        paused: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            paused,
+            release,
+            paused_once: Arc::new(Mutex::new(false)),
+            held_key: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn held_key(&self) -> String {
+        self.held_key
+            .lock()
+            .expect("held key lock poisoned")
+            .clone()
+            .expect("held key should be recorded")
+    }
+}
+
+impl ObjectStore for PausingUploadStore {
+    fn ensure_bucket(&self) -> BoxFuture<'_, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::ensure_bucket(&self.inner).await })
+    }
+
+    fn put_object(&self, req: PutObjectRequest) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move {
+            let is_part = req.key.starts_with(UPLOADS_PREFIX) && req.key.contains("/part-");
+            let should_pause = if is_part {
+                let mut paused_once = self.paused_once.lock().expect("pause lock poisoned");
+                if *paused_once {
+                    false
+                } else {
+                    *paused_once = true;
+                    true
+                }
+            } else {
+                false
+            };
+            if should_pause {
+                let key = req.key.clone();
+                let response = ObjectStore::put_object(&self.inner, req).await?;
+                *self.held_key.lock().expect("held key lock poisoned") = Some(key);
+                self.paused.notify_one();
+                self.release.notified().await;
+                return Ok(response);
+            }
+            ObjectStore::put_object(&self.inner, req).await
+        })
+    }
+
+    fn put_object_stream(
+        &self,
+        req: PutObjectStreamRequest,
+    ) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move { ObjectStore::put_object_stream(&self.inner, req).await })
+    }
+
+    fn get_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<GetObjectResponse>> {
+        Box::pin(async move { ObjectStore::get_object(&self.inner, key).await })
+    }
+
+    fn get_object_stream<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<GetObjectStreamResponse>> {
+        Box::pin(async move { ObjectStore::get_object_stream(&self.inner, key).await })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Option<HeadObjectResponse>>> {
+        Box::pin(async move { ObjectStore::head_object(&self.inner, key).await })
+    }
+
+    fn delete_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::delete_object(&self.inner, key).await })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
+        Box::pin(async move { ObjectStore::list_objects(&self.inner, prefix).await })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, StorageResult<S3Capabilities>> {
+        Box::pin(async move { ObjectStore::capabilities(&self.inner).await })
+    }
+}
+
+#[derive(Clone)]
+struct PausingCleanupStore {
+    inner: MemoryObjectStore,
+    paused: Arc<tokio::sync::Notify>,
+    release: Arc<tokio::sync::Notify>,
+    paused_once: Arc<Mutex<bool>>,
+}
+
+impl PausingCleanupStore {
+    fn new(
+        inner: MemoryObjectStore,
+        paused: Arc<tokio::sync::Notify>,
+        release: Arc<tokio::sync::Notify>,
+    ) -> Self {
+        Self {
+            inner,
+            paused,
+            release,
+            paused_once: Arc::new(Mutex::new(false)),
+        }
+    }
+}
+
+impl ObjectStore for PausingCleanupStore {
+    fn ensure_bucket(&self) -> BoxFuture<'_, StorageResult<()>> {
+        Box::pin(async move { ObjectStore::ensure_bucket(&self.inner).await })
+    }
+
+    fn put_object(&self, req: PutObjectRequest) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move { ObjectStore::put_object(&self.inner, req).await })
+    }
+
+    fn put_object_stream(
+        &self,
+        req: PutObjectStreamRequest,
+    ) -> BoxFuture<'_, StorageResult<PutObjectResponse>> {
+        Box::pin(async move { ObjectStore::put_object_stream(&self.inner, req).await })
+    }
+
+    fn get_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<GetObjectResponse>> {
+        Box::pin(async move { ObjectStore::get_object(&self.inner, key).await })
+    }
+
+    fn get_object_stream<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<GetObjectStreamResponse>> {
+        Box::pin(async move { ObjectStore::get_object_stream(&self.inner, key).await })
+    }
+
+    fn head_object<'a>(
+        &'a self,
+        key: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Option<HeadObjectResponse>>> {
+        Box::pin(async move { ObjectStore::head_object(&self.inner, key).await })
+    }
+
+    fn delete_object<'a>(&'a self, key: &'a str) -> BoxFuture<'a, StorageResult<()>> {
+        Box::pin(async move {
+            let is_part = key.starts_with(UPLOADS_PREFIX) && key.contains("/part-");
+            let should_pause = if is_part {
+                let mut paused_once = self.paused_once.lock().expect("pause lock poisoned");
+                if *paused_once {
+                    false
+                } else {
+                    *paused_once = true;
+                    true
+                }
+            } else {
+                false
+            };
+            if should_pause {
+                self.paused.notify_one();
+                self.release.notified().await;
+            }
+            ObjectStore::delete_object(&self.inner, key).await
+        })
+    }
+
+    fn list_objects<'a>(
+        &'a self,
+        prefix: &'a str,
+    ) -> BoxFuture<'a, StorageResult<Vec<ObjectSummary>>> {
+        Box::pin(async move { ObjectStore::list_objects(&self.inner, prefix).await })
+    }
+
+    fn capabilities(&self) -> BoxFuture<'_, StorageResult<S3Capabilities>> {
+        Box::pin(async move { ObjectStore::capabilities(&self.inner).await })
+    }
+}
+
+#[tokio::test]
+async fn concurrent_gc_protects_active_upload_parts_even_with_zero_grace() {
+    let clock = TestClock::new(base_time());
+    let memory = MemoryObjectStore::new().with_clock(clock.clock());
+    let paused = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(PausingUploadStore::new(
+        memory.clone(),
+        Arc::clone(&paused),
+        Arc::clone(&release),
+    ));
+    let store = Arc::new(
+        SnowStore::new_with_clock(
+            backend.clone(),
+            GcConfig {
+                grace_period_secs: 100,
+            },
+            FlakeConfig {
+                history_retention: 20,
+            },
+            ConditionalWriteMode::Auto,
+            clock.clock(),
+        )
+        .with_stage_chunk_bytes(1024),
+    );
+
+    let stale_key = store.stage_upload(b"stale unrelated upload").await.unwrap();
+    assert!(stale_key.starts_with(UPLOADS_PREFIX));
+
+    let data: Vec<u8> = (0..5000).map(|index| (index % 241) as u8).collect();
+    let key = BlobKey::from_bytes(&data);
+    let expected_data = data.clone();
+    let upload_store = Arc::clone(&store);
+    let upload_task = tokio::spawn(async move {
+        upload_store
+            .put_blob_stream_bounded(
+                stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(data))]),
+                None,
+            )
+            .await
+    });
+
+    // Wait until the first staged part is persisted and the upload is paused.
+    paused.notified().await;
+    let held_key = backend.held_key();
+    assert!(memory.contains(&held_key));
+
+    let report = store
+        .gc(GcOptions {
+            grace_period_secs: Some(0),
+            ..GcOptions::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        report.deleted_keys.contains(&stale_key),
+        "stale upload key should be swept: {:?}",
+        report.deleted_keys
+    );
+    assert!(
+        !report.deleted_keys.contains(&held_key),
+        "active upload part must never be deleted"
+    );
+    assert!(
+        report.skipped_grace_period.contains(&held_key),
+        "active upload part should be reported as protected: {:?}",
+        report.skipped_grace_period
+    );
+    assert!(memory.contains(&held_key));
+    assert!(!memory.contains(&stale_key));
+
+    release.notify_one();
+    let result = upload_task.await.unwrap().unwrap();
+    assert_eq!(result.blob_key, key);
+    assert!(!has_uploads_key(&memory));
+    assert_eq!(
+        store.get_blob(&key).await.unwrap(),
+        Bytes::from(expected_data)
+    );
+}
+
+#[tokio::test]
+async fn concurrent_zero_grace_gc_during_stage_upload_stream_cleanup_preserves_final_key() {
+    let clock = TestClock::new(base_time());
+    let memory = MemoryObjectStore::new().with_clock(clock.clock());
+    let paused = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let backend = Arc::new(PausingCleanupStore::new(
+        memory.clone(),
+        Arc::clone(&paused),
+        Arc::clone(&release),
+    ));
+    let store = Arc::new(
+        SnowStore::new_with_clock(
+            backend,
+            GcConfig {
+                grace_period_secs: 100,
+            },
+            FlakeConfig {
+                history_retention: 20,
+            },
+            ConditionalWriteMode::Auto,
+            clock.clock(),
+        )
+        .with_stage_chunk_bytes(1024),
+    );
+
+    let stale_key = store
+        .stage_upload(b"stale upload before cleanup race")
+        .await
+        .unwrap();
+    assert!(stale_key.starts_with(UPLOADS_PREFIX));
+
+    let data: Vec<u8> = (0..5000).map(|index| (index % 239) as u8).collect();
+    let expected_data = data.clone();
+    let upload_store = Arc::clone(&store);
+    let upload_task = tokio::spawn(async move {
+        upload_store
+            .stage_upload_stream(stream::iter(vec![Ok::<Bytes, StorageError>(Bytes::from(
+                data,
+            ))]))
+            .await
+    });
+
+    // Wait until the final `.uploads/<result-uuid>` key has been written and
+    // cleanup of the temporary `.uploads/<staging-uuid>/part-*` objects pauses.
+    paused.notified().await;
+    let report = store
+        .gc(GcOptions {
+            grace_period_secs: Some(0),
+            ..GcOptions::default()
+        })
+        .await
+        .unwrap();
+    assert!(
+        report.deleted_keys.contains(&stale_key),
+        "stale upload key should be swept: {:?}",
+        report.deleted_keys
+    );
+    let remaining_during_cleanup: Vec<String> = memory
+        .keys()
+        .into_iter()
+        .filter(|key| key.starts_with(UPLOADS_PREFIX))
+        .collect();
+    assert!(
+        remaining_during_cleanup
+            .iter()
+            .any(|key| key.starts_with(UPLOADS_PREFIX) && !key.contains("/part-")),
+        "final staging key must survive concurrent GC during cleanup: {remaining_during_cleanup:?}"
+    );
+
+    release.notify_one();
+    let final_key = upload_task.await.unwrap().unwrap();
+    assert!(final_key.starts_with(UPLOADS_PREFIX));
+    assert!(!final_key.contains("/part-"));
+    assert!(
+        memory.contains(&final_key),
+        "newly written final staging key must still exist after GC during cleanup"
+    );
+    assert!(
+        !report.deleted_keys.contains(&final_key),
+        "GC must not delete the active final staging key: {:?}",
+        report.deleted_keys
+    );
+    assert!(
+        report.skipped_grace_period.contains(&final_key),
+        "GC should report the active final staging key as protected: {:?}",
+        report.skipped_grace_period
+    );
+    assert_eq!(
+        memory.keys(),
+        vec![final_key.clone()],
+        "temporary parts must be cleaned up while the final staging key remains"
+    );
+    assert_eq!(
+        memory.raw_bytes(&final_key).unwrap(),
+        Bytes::from(expected_data)
+    );
+}
+
+#[tokio::test]
+async fn derive_object_cascade_rejects_missing_sibling_root_blob_without_advancing_flake() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_a_v1 = upload_blob(&env, b"sibling root A v1 blob").await;
+    let manifest_a_v1 = manifest_with_blob("sibling-a-v1", &blob_a_v1, 21);
+    let path_a_v1 = put_manifest(&env, &manifest_a_v1).await;
+
+    let blob_a_v2 = upload_blob(&env, b"sibling root A v2 blob").await;
+    let manifest_a_v2 = manifest_with_blob("sibling-a-v2", &blob_a_v2, 21);
+    let path_a_v2 = manifest_a_v2.snow_path().expect("A v2 snow path");
+    assert_ne!(path_a_v1, path_a_v2);
+
+    let blob_b = upload_blob(&env, b"sibling root B blob").await;
+    let manifest_b = manifest_with_blob("sibling-b", &blob_b, 21);
+    let path_b = put_manifest(&env, &manifest_b).await;
+
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "cascade-sibling-tree",
+            "main",
+            &[("/a", &path_a_v1), ("/b", &path_b)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    let flake_before = env.store.pin_tree("main", 0, tree_key).await.unwrap();
+    assert_eq!(flake_before.generation, 1);
+    let flake_bytes_before = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+
+    // Delete the blob referenced by sibling root B while leaving B's Manifest
+    // present in storage.
+    env.memory.delete_object(&blob_b.s3_key()).await.unwrap();
+    assert!(env.memory.contains(path_b.s3_key()));
+    assert!(!env.memory.contains(blob_b.s3_key()));
+
+    let result = env
+        .store
+        .derive_object_cascade(&path_a_v1, &manifest_a_v2, 1, None)
+        .await;
+    assert!(
+        matches!(result, Err(StorageError::MissingDependency(_))),
+        "cascade must reject a broken unaffected sibling root: {result:?}"
+    );
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_bytes_before
+    );
+    let (flake, _etag) = env.store.get_flake().await.unwrap();
+    assert_eq!(flake.generation, 1);
+    assert_eq!(flake, flake_before);
+}
+
+#[tokio::test]
+async fn derive_object_cascade_rejects_missing_transitive_blob_without_advancing_flake() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let old_blob = upload_blob(&env, b"old root blob").await;
+    let old_manifest = manifest_with_blob("cascade-old", &old_blob, 13);
+    let old_path = put_manifest(&env, &old_manifest).await;
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "cascade-missing-blob",
+            "main",
+            &[("/old", &old_path)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+    env.store.pin_tree("main", 0, tree_key).await.unwrap();
+
+    let child_blob = upload_blob(&env, b"descendant child blob").await;
+    let child_manifest = manifest_with_blob("cascade-child", &child_blob, 22);
+    let child_path = put_manifest(&env, &child_manifest).await;
+
+    // Delete the descendant blob referenced by the unpinned child manifest.
+    env.memory
+        .delete_object(&child_blob.s3_key())
+        .await
+        .unwrap();
+
+    let replacement = manifest_with_refs("cascade-replacement", &[("child", &child_path)]);
+    let flake_before = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+    let result = env
+        .store
+        .derive_object_cascade(&old_path, &replacement, 1, None)
+        .await;
+    assert!(matches!(result, Err(StorageError::MissingDependency(_))));
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_before
+    );
+    let (flake, _) = env.store.get_flake().await.unwrap();
+    assert_eq!(flake.generation, 1);
+}
+
+#[tokio::test]
+async fn derive_object_cascade_overlapping_direct_pins_keep_both_targets() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob_a = upload_blob(&env, b"pin A blob").await;
+    let manifest_a = manifest_with_blob("pin-a", &blob_a, 10);
+    let path_a = put_manifest(&env, &manifest_a).await;
+    let manifest_b = manifest_with_refs("pin-b", &[("a", &path_a)]);
+    let path_b = put_manifest(&env, &manifest_b).await;
+
+    env.store.pin_object(path_a.clone(), 0).await.unwrap();
+    let flake = env.store.pin_object(path_b.clone(), 1).await.unwrap();
+    assert_eq!(flake.generation, 2);
+    assert!(flake.pinned_objects.contains_key(&path_a));
+    assert!(flake.pinned_objects.contains_key(&path_b));
+
+    // Derive A using B's manifest: A -> B, and ancestor B -> B'.
+    let result = env
+        .store
+        .derive_object_cascade(&path_a, &manifest_b, 2, None)
+        .await
+        .unwrap();
+    assert_eq!(result.old_path, path_a);
+    assert_eq!(result.new_path, path_b);
+    let b_prime = result.derived_objects[&path_b].clone();
+    assert_ne!(b_prime, path_b);
+    assert_eq!(result.flake.generation, 3);
+    assert!(
+        result.flake.pinned_objects.contains_key(&path_b),
+        "B must remain pinned"
+    );
+    assert!(
+        result.flake.pinned_objects.contains_key(&b_prime),
+        "B' must also be pinned"
+    );
+    assert!(!result.flake.pinned_objects.contains_key(&path_a));
+}
+
+#[tokio::test]
+async fn pin_tree_rejects_empty_tree_id_without_mutating_active_flake() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob = upload_blob(&env, b"pin tree validation blob").await;
+    let snow = put_manifest(&env, &manifest_with_blob("pin-tree-val", &blob, 25)).await;
+    let tree_key = env
+        .store
+        .put_tree(&make_tree(
+            "pin-tree-validation",
+            "main",
+            &[("/snow", &snow)],
+            TreeCompression::None,
+        ))
+        .await
+        .unwrap()
+        .tree_key;
+
+    // With no active flake, an empty tree_id must fail before creating one.
+    let result = env.store.pin_tree("", 0, tree_key.clone()).await;
+    assert!(matches!(
+        result,
+        Err(StorageError::Core(CoreError::Validation))
+    ));
+    assert!(!env.memory.contains(ACTIVE_FLAKE_KEY));
+
+    // With an existing active flake, meta/snow.flake stays byte-for-byte intact.
+    env.store
+        .pin_tree("main", 0, tree_key.clone())
+        .await
+        .unwrap();
+    let flake_before = env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap();
+    let result = env.store.pin_tree("", 1, tree_key).await;
+    assert!(matches!(
+        result,
+        Err(StorageError::Core(CoreError::Validation))
+    ));
+    assert_eq!(
+        env.memory.raw_bytes(ACTIVE_FLAKE_KEY).unwrap(),
+        flake_before
+    );
+}
+
+#[tokio::test]
+async fn non_canonical_active_flake_fails_closed_for_get_gc_and_scrub() {
+    let env = TestEnv::new(100, 20, ConditionalWriteMode::Auto);
+    let blob = upload_blob(&env, b"active flake canonical blob").await;
+    let snow = put_manifest(&env, &manifest_with_blob("active-canonical", &blob, 27)).await;
+    env.store.pin_object(snow, 0).await.unwrap();
+
+    // Create an orphan blob that GC would otherwise sweep.
+    let orphan = upload_blob(&env, b"orphan should survive failed gc").await;
+    let orphan_key = orphan.s3_key();
+
+    let (flake, _) = env.store.get_flake().await.unwrap();
+    let pretty = serde_json::to_vec_pretty(&flake).unwrap();
+    assert_ne!(pretty, flake.canonical_bytes().unwrap());
+    env.memory
+        .corrupt_raw_bytes(ACTIVE_FLAKE_KEY, pretty)
+        .unwrap();
+
+    assert!(matches!(
+        env.store.get_flake().await,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+    env.clock.advance_secs(1_000);
+    assert!(matches!(
+        env.store
+            .gc(GcOptions {
+                grace_period_secs: Some(0),
+                ..GcOptions::default()
+            })
+            .await,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+    assert!(
+        env.memory.contains(&orphan_key),
+        "GC must fail closed before sweeping anything"
+    );
+    assert!(matches!(
+        env.store.scrub().await,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+    assert!(env.memory.contains(&orphan_key));
 }

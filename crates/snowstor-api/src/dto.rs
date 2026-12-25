@@ -20,8 +20,8 @@ pub use snowstor_sidecar::{
     SemanticStateRecord, SemanticStatus,
 };
 pub use snowstor_storage::{
-    BlobUploadResult, CorruptedItem, GcReport, ManifestPutResult, S3Capabilities, ScrubReport,
-    TreePutResult,
+    BlobUploadResult, CascadeUpdateResult, CorruptedItem, GcReport, ManifestPutResult,
+    S3Capabilities, ScrubReport, TreePutResult,
 };
 
 /// Response body for `GET /v1/health`.
@@ -115,7 +115,7 @@ impl TreeKeyQuery {
 pub struct ReferrersResponse {
     /// Target snow path.
     pub snow_path: SnowPath,
-    /// Direct referrers of the target across active and retained roots.
+    /// Direct referrers of the target across active Flake roots.
     pub referrers: Vec<SnowPath>,
 }
 
@@ -167,6 +167,33 @@ pub struct RollbackRequest {
     pub expected_generation: u64,
     /// Retained historical generation to restore.
     pub target_generation: u64,
+}
+
+/// Request body for `POST /v1/objects/{snow_path}/derive`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeriveObjectRequest {
+    /// Replacement manifest for the old snow object.
+    pub manifest: Manifest,
+    /// Expected current flake generation.
+    pub expected_generation: u64,
+    /// Optional subset of pinned tree identifiers to update.
+    #[serde(default)]
+    pub tree_ids: Option<Vec<String>>,
+}
+
+/// Request body for `POST /v1/sidecar/trees/cache`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheTreesRequest {
+    /// Optional specific tree key to cache; `None` caches all active pinned trees.
+    #[serde(default)]
+    pub tree_key: Option<TreeKey>,
+}
+
+/// Response body for `POST /v1/sidecar/trees/cache`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CacheTreesResponse {
+    /// Active pinned tree keys that are now cached locally.
+    pub cached_tree_keys: Vec<TreeKey>,
 }
 
 /// Request body for `POST /v1/gc`.

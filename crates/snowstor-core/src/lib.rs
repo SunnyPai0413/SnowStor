@@ -28,11 +28,12 @@ pub use canonical::{
     sha256_base64, sha256_bytes, to_canonical_json_bytes, to_canonical_json_string,
 };
 pub use config::{
-    validate_endpoint, AppConfig, ConditionalWriteMode, FlakeConfig, GcConfig, S3Config,
-    ServerConfig, SidecarConfig, VectorBucketConfig,
+    validate_endpoint, AppConfig, CliConfigOverrides, ConditionalWriteMode, FlakeConfig, GcConfig,
+    S3Config, ServerConfig, SidecarConfig, VectorBucketConfig,
 };
 pub use dag::{
-    check_acyclic, compute_closure, compute_referrers, ClosureResult, MAX_DAG_DEPTH, MAX_DAG_NODES,
+    check_acyclic, compute_ancestor_cascade_order, compute_closure, compute_referrers,
+    ClosureResult, MAX_DAG_DEPTH, MAX_DAG_NODES,
 };
 pub use error::{CoreError, CoreResult};
 pub use flake::{

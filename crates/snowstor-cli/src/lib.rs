@@ -10,6 +10,6 @@ pub mod fs_ops;
 
 pub use client::{ClientConfig, ClientError, ClientResult, ProtocolMode, ResponseMeta, SnowClient};
 pub use fs_ops::{
-    export_manifest, export_object, import_path, ExportReport, FsError, FsResult, ImportOptions,
-    ImportResult,
+    derive_path, export_manifest, export_object, export_tree, import_path, DeriveOptions,
+    DeriveResult, ExportReport, FsError, FsResult, ImportOptions, ImportResult, TreeExportReport,
 };

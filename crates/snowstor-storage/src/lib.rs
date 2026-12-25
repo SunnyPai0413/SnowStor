@@ -19,7 +19,7 @@ pub use object_store::{
 pub use s3::{S3ConfigSource, S3ObjectStore};
 pub use scrub::{run_scrub, scrub, CorruptedItem, ScrubReport};
 pub use store::{
-    BlobUploadResult, Clock, ManifestPutResult, SnowStore, TreePutResult, BLOBS_PREFIX,
-    EMPTY_SHA256_HEX, FLAKE_HISTORY_PREFIX, META_PREFIX, OBJECTS_PREFIX, TREES_PREFIX,
-    UPLOADS_PREFIX,
+    BlobUploadResult, CascadeUpdateResult, Clock, ManifestPutResult, SnowStore, TreePutResult,
+    BLOBS_PREFIX, DEFAULT_STAGE_CHUNK_BYTES, EMPTY_SHA256_HEX, FLAKE_HISTORY_PREFIX, META_PREFIX,
+    OBJECTS_PREFIX, TREES_PREFIX, UPLOADS_PREFIX,
 };

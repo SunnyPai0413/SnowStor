@@ -16,10 +16,12 @@ use base64::Engine as _;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use snowstor_api::dto::{CommittedObjectRecord, CreateTreeRequest, PassiveCueInput};
+use snowstor_api::dto::{
+    CommittedObjectRecord, CreateTreeRequest, DeriveObjectRequest, PassiveCueInput,
+};
 use snowstor_core::{
     validate_relative_path, validate_virtual_path, BlobKey, ContentEntry, Manifest, NodeMetadata,
-    Sha256Hex, SnowPath, TreeCompression, TreeKey, SCHEMA_VERSION,
+    Sha256Hex, SnowFlake, SnowPath, TreeCompression, TreeKey, SCHEMA_VERSION,
 };
 use snowstor_sidecar::SidecarDb;
 use thiserror::Error;
@@ -137,6 +139,100 @@ pub struct ImportResult {
     pub warnings: Vec<String>,
 }
 
+/// Options controlling [`derive_path`].
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DeriveOptions {
+    /// Optional manifest display name; defaults to the source basename.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// Optional subset of pinned tree identifiers to update during cascade.
+    #[serde(default)]
+    pub tree_ids: Option<Vec<String>>,
+    /// Relative path -> child snow path references to attach to the manifest.
+    #[serde(default)]
+    pub references: BTreeMap<String, SnowPath>,
+    /// Optional local SQLite sidecar path for passive cues/committed records.
+    #[serde(default)]
+    pub sqlite_path: Option<PathBuf>,
+}
+
+impl DeriveOptions {
+    /// Create derive options with defaults.
+    pub fn new() -> Self {
+        Self::default()
+    }
+}
+
+/// Result of a [`derive_path`] operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeriveResult {
+    /// Previous snow path that was updated.
+    pub old_path: SnowPath,
+    /// Newly derived snow path for the updated manifest.
+    pub new_path: SnowPath,
+    /// Manifest display name.
+    pub name: String,
+    /// Persisted S3 key of the new manifest.
+    pub manifest_key: String,
+    /// Canonical manifest digest.
+    pub digest: Sha256Hex,
+    /// The submitted replacement manifest.
+    pub manifest: Manifest,
+    /// Total logical bytes across regular file entries.
+    pub total_bytes: u64,
+    /// Number of regular file entries.
+    pub file_count: usize,
+    /// Number of directory entries.
+    pub directory_count: usize,
+    /// Number of symlink entries.
+    pub symlink_count: usize,
+    /// Number of hardlink entries.
+    pub hardlink_count: usize,
+    /// Number of blobs that already existed (deduplicated).
+    pub deduplicated_blobs: usize,
+    /// Number of blobs uploaded.
+    pub uploaded_blobs: usize,
+    /// Newly derived ancestor manifests (`old_ancestor -> new_ancestor`).
+    pub derived_objects: BTreeMap<SnowPath, SnowPath>,
+    /// Newly persisted tree keys for trees whose entries were rewritten.
+    pub updated_trees: BTreeMap<String, TreeKey>,
+    /// Committed active flake after the cascade.
+    pub flake: SnowFlake,
+    /// Generation of the committed active flake.
+    pub flake_generation: u64,
+    /// Captured passive cue for the derived object.
+    pub cue: PassiveCueInput,
+    /// Non-fatal warnings collected during derive.
+    pub warnings: Vec<String>,
+}
+
+/// Result of an [`export_tree`] operation.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TreeExportReport {
+    /// Exported tree key.
+    pub tree_key: TreeKey,
+    /// Optional virtual path prefix filter used for the export.
+    pub virtual_path_prefix: Option<String>,
+    /// Output root directory.
+    pub output_dir: PathBuf,
+    /// Number of tree entries exported.
+    pub entries_exported: usize,
+    /// Number of regular files written.
+    pub files_written: usize,
+    /// Number of directories created.
+    pub directories_created: usize,
+    /// Number of symlinks created.
+    pub symlinks_created: usize,
+    /// Number of hardlinks created.
+    pub hardlinks_created: usize,
+    /// Number of `user.*` extended attributes restored.
+    pub xattrs_restored: usize,
+    /// Metadata fields skipped due to insufficient privileges or unsupported features.
+    pub unprivileged_metadata_skipped: Vec<String>,
+    /// Non-fatal warnings.
+    pub warnings: Vec<String>,
+}
+
 /// Result of an export operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExportReport {
@@ -167,12 +263,240 @@ pub const MAX_EXPORT_PATH_BYTES: usize = 64 * 1024 * 1024;
 
 /// Import a local file or directory into SnowStor and optionally pin/attach it.
 pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResult<ImportResult> {
-    for relative in options.references.keys() {
+    let built = build_and_upload_manifest(
+        client,
+        &options.path,
+        options.name.as_deref(),
+        &options.references,
+    )
+    .await?;
+    let BuiltManifest {
+        snow_path,
+        manifest_key,
+        digest,
+        manifest,
+        name,
+        total_bytes,
+        file_count,
+        directory_count,
+        symlink_count,
+        hardlink_count,
+        deduplicated_blobs,
+        uploaded_blobs,
+    } = built;
+
+    let cue = build_passive_cue(&manifest, &snow_path, &options.path, total_bytes);
+
+    let mut warnings = Vec::new();
+    let mut tree_key = None;
+    let mut tree_id_out = None;
+    let mut flake_generation = None;
+    let mut pinned_object = false;
+
+    if let Some(tree_id) = &options.tree_id {
+        let flake_response = client.get_flake().await?;
+        let mut entries = BTreeMap::new();
+        let mut parent_id = None;
+        let mut tree_name = tree_id.clone();
+        if let Some(pinned) = flake_response.flake.pinned_trees.get(tree_id) {
+            let existing_tree = client.get_tree(&pinned.tree_key).await?;
+            entries = existing_tree.entries;
+            parent_id = Some(existing_tree.header.id.clone());
+            tree_name = existing_tree.header.name;
+        }
+        let virtual_path = match &options.virtual_path {
+            Some(path) => {
+                validate_virtual_path(path)?;
+                path.clone()
+            }
+            None => format!("/{name}"),
+        };
+        validate_virtual_path(&virtual_path)?;
+        entries.insert(virtual_path, snow_path.clone());
+
+        let request = CreateTreeRequest {
+            tree_id: tree_id.clone(),
+            name: tree_name,
+            parent_id,
+            compression: options.compression,
+            timestamp: None,
+            entries,
+        };
+        let tree_result = client.create_tree(&request).await?;
+        let flake = client
+            .pin_tree(
+                tree_id,
+                flake_response.flake.generation,
+                &tree_result.tree_key,
+            )
+            .await?;
+        tree_key = Some(tree_result.tree_key);
+        tree_id_out = Some(tree_id.clone());
+        flake_generation = Some(flake.generation);
+
+        if options.pin {
+            let pinned = client.pin_object(&snow_path, flake.generation).await?;
+            flake_generation = Some(pinned.generation);
+            pinned_object = true;
+        }
+    } else if options.pin {
+        let flake_response = client.get_flake().await?;
+        let flake = client
+            .pin_object(&snow_path, flake_response.flake.generation)
+            .await?;
+        flake_generation = Some(flake.generation);
+        pinned_object = true;
+    }
+
+    let committed = CommittedObjectRecord {
+        snow_path: snow_path.clone(),
+        name: name.clone(),
+        total_bytes,
+        committed_at: cue.uploaded_at,
+    };
+    record_sidecar_records(
+        client,
+        options.sqlite_path.as_deref(),
+        &cue,
+        &committed,
+        &mut warnings,
+    )
+    .await;
+
+    Ok(ImportResult {
+        snow_path,
+        name,
+        manifest_key,
+        digest,
+        manifest,
+        total_bytes,
+        file_count,
+        directory_count,
+        symlink_count,
+        hardlink_count,
+        deduplicated_blobs,
+        uploaded_blobs,
+        tree_id: tree_id_out,
+        tree_key,
+        flake_generation,
+        pinned_object,
+        cue,
+        warnings,
+    })
+}
+
+/// Derive an updated object from a local file or directory and cascade the
+/// replacement through referencing ancestors, `FsTree` snapshots, and the
+/// active `SnowFlake`.
+pub async fn derive_path(
+    client: &SnowClient,
+    old_snow_path: &SnowPath,
+    source_path: &Path,
+    options: &DeriveOptions,
+) -> FsResult<DeriveResult> {
+    let built = build_and_upload_manifest(
+        client,
+        source_path,
+        options.name.as_deref(),
+        &options.references,
+    )
+    .await?;
+    let flake_response = client.get_flake().await?;
+    let request = DeriveObjectRequest {
+        manifest: built.manifest.clone(),
+        expected_generation: flake_response.flake.generation,
+        tree_ids: options.tree_ids.clone(),
+    };
+    let cascade = client.derive_object(old_snow_path, &request).await?;
+    if cascade.new_path != built.snow_path {
+        return Err(FsError::Integrity(format!(
+            "server returned derived snow_path {} for manifest {}",
+            cascade.new_path.as_str(),
+            built.snow_path.as_str()
+        )));
+    }
+    if cascade.old_path != *old_snow_path {
+        return Err(FsError::Integrity(format!(
+            "server returned old_path {} for requested object {}",
+            cascade.old_path.as_str(),
+            old_snow_path.as_str()
+        )));
+    }
+
+    let cue = build_passive_cue(
+        &built.manifest,
+        &cascade.new_path,
+        source_path,
+        built.total_bytes,
+    );
+    let committed = CommittedObjectRecord {
+        snow_path: cascade.new_path.clone(),
+        name: built.name.clone(),
+        total_bytes: built.total_bytes,
+        committed_at: cue.uploaded_at,
+    };
+    let mut warnings = Vec::new();
+    record_sidecar_records(
+        client,
+        options.sqlite_path.as_deref(),
+        &cue,
+        &committed,
+        &mut warnings,
+    )
+    .await;
+
+    let flake_generation = cascade.flake.generation;
+    Ok(DeriveResult {
+        old_path: cascade.old_path,
+        new_path: cascade.new_path,
+        name: built.name,
+        manifest_key: built.manifest_key,
+        digest: built.digest,
+        manifest: built.manifest,
+        total_bytes: built.total_bytes,
+        file_count: built.file_count,
+        directory_count: built.directory_count,
+        symlink_count: built.symlink_count,
+        hardlink_count: built.hardlink_count,
+        deduplicated_blobs: built.deduplicated_blobs,
+        uploaded_blobs: built.uploaded_blobs,
+        derived_objects: cascade.derived_objects,
+        updated_trees: cascade.updated_trees,
+        flake: cascade.flake,
+        flake_generation,
+        cue,
+        warnings,
+    })
+}
+
+struct BuiltManifest {
+    snow_path: SnowPath,
+    manifest_key: String,
+    digest: Sha256Hex,
+    manifest: Manifest,
+    name: String,
+    total_bytes: u64,
+    file_count: usize,
+    directory_count: usize,
+    symlink_count: usize,
+    hardlink_count: usize,
+    deduplicated_blobs: usize,
+    uploaded_blobs: usize,
+}
+
+/// Scan a local file/directory, upload its blobs, construct the manifest, and
+/// submit it via `POST /v1/objects`.
+async fn build_and_upload_manifest(
+    client: &SnowClient,
+    source: &Path,
+    name_override: Option<&str>,
+    references: &BTreeMap<String, SnowPath>,
+) -> FsResult<BuiltManifest> {
+    for relative in references.keys() {
         validate_relative_path(relative).map_err(|err| {
             FsError::Validation(format!("invalid reference path {relative:?}: {err}"))
         })?;
     }
-    let source = &options.path;
     let root_meta = fs::symlink_metadata(source)?;
     let default_name = source
         .file_name()
@@ -180,7 +504,7 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
         .filter(|name| !name.is_empty())
         .unwrap_or("import")
         .to_string();
-    let name = options.name.clone().unwrap_or(default_name);
+    let name = name_override.map(str::to_string).unwrap_or(default_name);
     let node_metadata = metadata_to_node(&root_meta, source)?;
     let manifest_metadata = if root_meta.is_dir() {
         node_metadata.clone()
@@ -362,7 +686,7 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
         schema_version: SCHEMA_VERSION,
         name: name.clone(),
         contents,
-        references: options.references.clone(),
+        references: references.clone(),
         metadata: manifest_metadata,
     };
     manifest.validate()?;
@@ -375,8 +699,28 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
             expected_snow_path.as_str()
         )));
     }
-    let snow_path = put_result.snow_path.clone();
+    Ok(BuiltManifest {
+        snow_path: put_result.snow_path,
+        manifest_key: put_result.manifest_key,
+        digest: put_result.digest,
+        manifest,
+        name,
+        total_bytes,
+        file_count,
+        directory_count,
+        symlink_count,
+        hardlink_count,
+        deduplicated_blobs,
+        uploaded_blobs,
+    })
+}
 
+fn build_passive_cue(
+    manifest: &Manifest,
+    snow_path: &SnowPath,
+    source: &Path,
+    total_bytes: u64,
+) -> PassiveCueInput {
     let mtime_values: Vec<i64> = manifest
         .contents
         .values()
@@ -396,95 +740,34 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
     let original_abs_path = fs::canonicalize(source)
         .map(|path| path.to_string_lossy().into_owned())
         .unwrap_or_else(|_| source.to_string_lossy().into_owned());
-    let uploaded_at = Utc::now();
-    let cue = PassiveCueInput {
+    PassiveCueInput {
         snow_path: snow_path.clone(),
         source_host: current_hostname(),
         original_abs_path,
         mtime_min_ns,
         mtime_max_ns,
-        uploaded_at,
+        uploaded_at: Utc::now(),
         total_bytes,
-    };
-
-    let mut warnings = Vec::new();
-    let mut tree_key = None;
-    let mut tree_id_out = None;
-    let mut flake_generation = None;
-    let mut pinned_object = false;
-
-    if let Some(tree_id) = &options.tree_id {
-        let flake_response = client.get_flake().await?;
-        let mut entries = BTreeMap::new();
-        let mut parent_id = None;
-        let mut tree_name = tree_id.clone();
-        if let Some(pinned) = flake_response.flake.pinned_trees.get(tree_id) {
-            let existing_tree = client.get_tree(&pinned.tree_key).await?;
-            entries = existing_tree.entries;
-            parent_id = Some(existing_tree.header.id.clone());
-            tree_name = existing_tree.header.name;
-        }
-        let virtual_path = match &options.virtual_path {
-            Some(path) => {
-                validate_virtual_path(path)?;
-                path.clone()
-            }
-            None => format!("/{name}"),
-        };
-        validate_virtual_path(&virtual_path)?;
-        entries.insert(virtual_path, snow_path.clone());
-
-        let request = CreateTreeRequest {
-            tree_id: tree_id.clone(),
-            name: tree_name,
-            parent_id,
-            compression: options.compression,
-            timestamp: None,
-            entries,
-        };
-        let tree_result = client.create_tree(&request).await?;
-        let flake = client
-            .pin_tree(
-                tree_id,
-                flake_response.flake.generation,
-                &tree_result.tree_key,
-            )
-            .await?;
-        tree_key = Some(tree_result.tree_key);
-        tree_id_out = Some(tree_id.clone());
-        flake_generation = Some(flake.generation);
-
-        if options.pin {
-            let pinned = client.pin_object(&snow_path, flake.generation).await?;
-            flake_generation = Some(pinned.generation);
-            pinned_object = true;
-        }
-    } else if options.pin {
-        let flake_response = client.get_flake().await?;
-        let flake = client
-            .pin_object(&snow_path, flake_response.flake.generation)
-            .await?;
-        flake_generation = Some(flake.generation);
-        pinned_object = true;
     }
+}
 
-    let committed = CommittedObjectRecord {
-        snow_path: snow_path.clone(),
-        name: name.clone(),
-        total_bytes,
-        committed_at: uploaded_at,
-    };
-
-    if let Some(sqlite_path) = &options.sqlite_path {
+async fn record_sidecar_records(
+    client: &SnowClient,
+    sqlite_path: Option<&Path>,
+    cue: &PassiveCueInput,
+    committed: &CommittedObjectRecord,
+    warnings: &mut Vec<String>,
+) {
+    if let Some(sqlite_path) = sqlite_path {
         match SidecarDb::open(sqlite_path) {
             Ok(db) => {
-                if let Err(err) = db.record_passive_cue(&cue) {
+                if let Err(err) = db.record_passive_cue(cue) {
                     warnings.push(format!(
                         "local sidecar passive cue not recorded in {}: {err}",
                         sqlite_path.display()
                     ));
                 }
-                if let Err(err) = db.record_committed_object(&committed) {
+                if let Err(err) = db.record_committed_object(committed) {
                     warnings.push(format!(
                         "local sidecar committed record not recorded in {}: {err}",
                         sqlite_path.display()
@@ -498,39 +781,32 @@ pub async fn import_path(client: &SnowClient, options: &ImportOptions) -> FsResu
         }
     }
 
-    if let Err(err) = client.record_passive_cue(&cue).await {
-        if !err.is_sidecar_disabled() {
+    if let Err(err) = client.record_passive_cue(cue).await {
+        if err.is_sidecar_disabled() {
+            if sqlite_path.is_none() {
+                warnings.push(
+                    "passive cue not recorded: server sidecar is disabled and no --sqlite-path was provided"
+                        .to_string(),
+                );
+            }
+        } else {
             warnings.push(format!("remote sidecar cue not recorded: {err}"));
         }
     }
-    if let Err(err) = client.record_committed_object(&committed).await {
-        if !err.is_sidecar_disabled() {
+    if let Err(err) = client.record_committed_object(committed).await {
+        if err.is_sidecar_disabled() {
+            if sqlite_path.is_none() {
+                warnings.push(
+                    "committed record not recorded: server sidecar is disabled and no --sqlite-path was provided"
+                        .to_string(),
+                );
+            }
+        } else {
             warnings.push(format!(
                 "remote sidecar committed record not recorded: {err}"
             ));
         }
     }
-
-    Ok(ImportResult {
-        snow_path,
-        name,
-        manifest_key: put_result.manifest_key,
-        digest: put_result.digest,
-        manifest,
-        total_bytes,
-        file_count,
-        directory_count,
-        symlink_count,
-        hardlink_count,
-        deduplicated_blobs,
-        uploaded_blobs,
-        tree_id: tree_id_out,
-        tree_key,
-        flake_generation,
-        pinned_object,
-        cue,
-        warnings,
-    })
 }
 
 // -------------------------------------------------------------------------
@@ -699,6 +975,33 @@ fn current_hostname() -> String {
         .unwrap_or_else(|| "localhost".to_string())
 }
 
+/// Verify that a manifest is structurally valid and derives exactly
+/// `snow_path` (both digest and decoded name suffix).
+fn verify_manifest_for_snow_path(manifest: &Manifest, snow_path: &SnowPath) -> FsResult<()> {
+    manifest.validate()?;
+    let actual = manifest.snow_path()?;
+    if actual != *snow_path {
+        return Err(FsError::Integrity(format!(
+            "manifest {} does not match expected snow path {} (digest or name mismatch)",
+            actual.as_str(),
+            snow_path.as_str()
+        )));
+    }
+    Ok(())
+}
+
+/// Fetch a manifest from the client, verify its digest and decoded name
+/// against `snow_path`, and surface core validation failures as [`FsError::Core`].
+async fn fetch_verified_manifest(client: &SnowClient, snow_path: &SnowPath) -> FsResult<Manifest> {
+    let manifest = match client.get_object(snow_path).await {
+        Ok(manifest) => manifest,
+        Err(ClientError::Core(core)) => return Err(FsError::Core(core)),
+        Err(err) => return Err(FsError::Client(err)),
+    };
+    verify_manifest_for_snow_path(&manifest, snow_path)?;
+    Ok(manifest)
+}
+
 /// Fetch, verify, and export a snow object (including referenced children)
 /// into `output_dir`.
 pub async fn export_object(
@@ -706,33 +1009,355 @@ pub async fn export_object(
     snow_path: &SnowPath,
     output_dir: &Path,
 ) -> FsResult<ExportReport> {
-    let manifest = client.get_object(snow_path).await?;
-    let digest = manifest.digest()?;
-    if digest != *snow_path.digest() {
-        return Err(FsError::Integrity(format!(
-            "manifest {} digest mismatch: expected {}, actual {}",
-            snow_path.as_str(),
-            snow_path.digest().as_str(),
-            digest.as_str()
+    let manifest = fetch_verified_manifest(client, snow_path).await?;
+    let root_fd = open_output_root(output_dir)?;
+    export_manifest_to_root_fd(client, &manifest, &root_fd, output_dir).await
+}
+
+/// Fetch an `FsTree` snapshot (by persisted tree key or active flake tree id)
+/// and export all matching entries into `output_dir`.
+///
+/// When `virtual_path_prefix` matches a single exact tree entry, that entry's
+/// snow object is exported directly into `output_dir`. Otherwise each matching
+/// entry is exported into `output_dir.join(relative_destination)` after
+/// stripping the prefix (or the leading `/`) and rejecting any path traversal,
+/// symlink escape, or overlapping ancestor/descendant destinations.
+pub async fn export_tree(
+    client: &SnowClient,
+    tree_spec: &str,
+    virtual_path_prefix: Option<&str>,
+    output_dir: &Path,
+) -> FsResult<TreeExportReport> {
+    let tree_key = if tree_spec.starts_with("meta/trees/") {
+        TreeKey::parse(tree_spec)
+            .map_err(|err| FsError::Validation(format!("invalid tree key `{tree_spec}`: {err}")))?
+    } else {
+        let flake = client.get_flake().await?.flake;
+        flake
+            .pinned_trees
+            .get(tree_spec)
+            .map(|pinned| pinned.tree_key.clone())
+            .ok_or_else(|| {
+                FsError::Validation(format!(
+                    "tree `{tree_spec}` is not pinned in the active SnowFlake"
+                ))
+            })?
+    };
+    let tree = client.get_tree(&tree_key).await?;
+
+    let prefix = match virtual_path_prefix {
+        Some(prefix) => {
+            validate_virtual_path(prefix)?;
+            Some(prefix)
+        }
+        None => None,
+    };
+
+    let mut selected: Vec<(String, SnowPath)> = Vec::new();
+    match prefix {
+        None => {
+            for (virtual_path, snow_path) in &tree.entries {
+                selected.push((virtual_path.clone(), snow_path.clone()));
+            }
+        }
+        Some("/") => {
+            for (virtual_path, snow_path) in &tree.entries {
+                selected.push((virtual_path.clone(), snow_path.clone()));
+            }
+        }
+        Some(prefix) => {
+            let child_prefix = format!("{prefix}/");
+            for (virtual_path, snow_path) in &tree.entries {
+                if virtual_path == prefix || virtual_path.starts_with(&child_prefix) {
+                    selected.push((virtual_path.clone(), snow_path.clone()));
+                }
+            }
+            if selected.is_empty() {
+                return Err(FsError::Validation(format!(
+                    "no entries in tree {} match virtual path `{prefix}`",
+                    tree_key.as_str()
+                )));
+            }
+        }
+    }
+    if selected.is_empty() {
+        if prefix.is_none() {
+            // An empty tree with no virtual-path filter is a valid no-op that
+            // still creates/verifies the output root.
+            let _root_fd = open_output_root(output_dir)?;
+            return Ok(TreeExportReport {
+                tree_key,
+                virtual_path_prefix: None,
+                output_dir: output_dir.to_path_buf(),
+                entries_exported: 0,
+                files_written: 0,
+                directories_created: 0,
+                symlinks_created: 0,
+                hardlinks_created: 0,
+                xattrs_restored: 0,
+                unprivileged_metadata_skipped: Vec::new(),
+                warnings: Vec::new(),
+            });
+        }
+        return Err(FsError::Validation(format!(
+            "tree {} has no entries to export",
+            tree_key.as_str()
         )));
     }
-    manifest.validate()?;
-    export_manifest(client, snow_path, &manifest, output_dir).await
+
+    // A root-mounted `/` entry cannot coexist with any other entry: both would
+    // claim the same export root.
+    if tree.entries.contains_key("/") && tree.entries.len() > 1 {
+        return Err(FsError::Validation(format!(
+            "overlapping virtual paths in tree {}: root mount `/` cannot coexist with other entries",
+            tree_key.as_str()
+        )));
+    }
+
+    validate_export_root_path(output_dir)?;
+    // Open the output root exactly once; every destination is created and
+    // opened strictly relative to this verified directory FD.
+    let root_fd = open_output_root(output_dir)?;
+
+    // Exact single-entry match exports the object's contents directly into
+    // `output_dir` rather than nesting it under a synthetic directory.
+    if let Some(prefix) = prefix {
+        if prefix != "/" {
+            if let Some(exact_snow_path) = tree.entries.get(prefix) {
+                if selected.len() != 1 {
+                    return Err(FsError::Validation(format!(
+                        "overlapping virtual paths: exact entry `{prefix}` and descendant entries both match"
+                    )));
+                }
+                let manifest = fetch_verified_manifest(client, exact_snow_path).await?;
+                let export_report =
+                    export_manifest_to_root_fd(client, &manifest, &root_fd, output_dir).await?;
+                return Ok(tree_export_report_from(
+                    tree_key,
+                    Some(prefix.to_string()),
+                    output_dir,
+                    1,
+                    export_report,
+                ));
+            }
+        }
+    }
+
+    // A sole `/` root-mounted entry exports directly into the output root.
+    if let Some(root_snow_path) = tree.entries.get("/") {
+        let manifest = fetch_verified_manifest(client, root_snow_path).await?;
+        let export_report =
+            export_manifest_to_root_fd(client, &manifest, &root_fd, output_dir).await?;
+        return Ok(tree_export_report_from(
+            tree_key,
+            prefix.map(str::to_string),
+            output_dir,
+            1,
+            export_report,
+        ));
+    }
+
+    let mut destinations: BTreeMap<String, SnowPath> = BTreeMap::new();
+    for (virtual_path, snow_path) in selected {
+        validate_virtual_path(&virtual_path).map_err(|err| {
+            FsError::UnsafePath(format!("invalid tree virtual path {virtual_path:?}: {err}"))
+        })?;
+        let relative = match prefix {
+            Some(prefix) if prefix != "/" => virtual_path
+                .strip_prefix(prefix)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .ok_or_else(|| {
+                    FsError::UnsafePath(format!(
+                        "virtual path {virtual_path:?} escapes prefix {prefix:?}"
+                    ))
+                })?,
+            _ => virtual_path.strip_prefix('/').ok_or_else(|| {
+                FsError::UnsafePath(format!("virtual path {virtual_path:?} is not absolute"))
+            })?,
+        };
+        if relative.is_empty() {
+            return Err(FsError::UnsafePath(format!(
+                "empty relative destination for virtual path {virtual_path:?}"
+            )));
+        }
+        validate_relative_path(relative).map_err(|err| {
+            FsError::UnsafePath(format!(
+                "unsafe relative destination {relative:?} for {virtual_path:?}: {err}"
+            ))
+        })?;
+        if destinations
+            .insert(relative.to_string(), snow_path)
+            .is_some()
+        {
+            return Err(FsError::Validation(format!(
+                "duplicate export destination `{relative}`"
+            )));
+        }
+    }
+
+    for relative in destinations.keys() {
+        let descendant_prefix = format!("{relative}/");
+        if let Some((other, _)) = destinations.range(descendant_prefix.clone()..).next() {
+            if other.starts_with(&descendant_prefix) {
+                return Err(FsError::Validation(format!(
+                    "overlapping virtual paths: `{relative}` is an ancestor of `{other}`"
+                )));
+            }
+        }
+    }
+
+    let mut report = TreeExportReport {
+        tree_key,
+        virtual_path_prefix: prefix.map(str::to_string),
+        output_dir: output_dir.to_path_buf(),
+        entries_exported: 0,
+        files_written: 0,
+        directories_created: 0,
+        symlinks_created: 0,
+        hardlinks_created: 0,
+        xattrs_restored: 0,
+        unprivileged_metadata_skipped: Vec::new(),
+        warnings: Vec::new(),
+    };
+    for (relative, snow_path) in &destinations {
+        let manifest = fetch_verified_manifest(client, snow_path).await?;
+        let destination_fd =
+            open_tree_destination_dir(root_fd.as_raw_fd(), output_dir, relative, &mut report)?;
+        let destination_display = output_dir.join(relative);
+        let export_report =
+            export_manifest_to_root_fd(client, &manifest, &destination_fd, &destination_display)
+                .await?;
+        report.entries_exported += 1;
+        report.files_written += export_report.files_written;
+        report.directories_created += export_report.directories_created;
+        report.symlinks_created += export_report.symlinks_created;
+        report.hardlinks_created += export_report.hardlinks_created;
+        report.xattrs_restored += export_report.xattrs_restored;
+        report
+            .unprivileged_metadata_skipped
+            .extend(export_report.unprivileged_metadata_skipped);
+        report.warnings.extend(export_report.warnings);
+    }
+    Ok(report)
+}
+
+fn tree_export_report_from(
+    tree_key: TreeKey,
+    virtual_path_prefix: Option<String>,
+    output_dir: &Path,
+    entries_exported: usize,
+    export_report: ExportReport,
+) -> TreeExportReport {
+    TreeExportReport {
+        tree_key,
+        virtual_path_prefix,
+        output_dir: output_dir.to_path_buf(),
+        entries_exported,
+        files_written: export_report.files_written,
+        directories_created: export_report.directories_created,
+        symlinks_created: export_report.symlinks_created,
+        hardlinks_created: export_report.hardlinks_created,
+        xattrs_restored: export_report.xattrs_restored,
+        unprivileged_metadata_skipped: export_report.unprivileged_metadata_skipped,
+        warnings: export_report.warnings,
+    }
+}
+
+fn validate_export_root_path(output_dir: &Path) -> FsResult<()> {
+    if output_dir.as_os_str().is_empty() {
+        return Err(FsError::Validation(
+            "output directory path is empty".to_string(),
+        ));
+    }
+    for component in output_dir.components() {
+        if matches!(component, std::path::Component::ParentDir) {
+            return Err(FsError::UnsafePath(format!(
+                "output directory path contains `..`: {}",
+                output_dir.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Create the complete relative destination chain for a tree entry strictly
+/// relative to `root_fd` using `mkdirat` + `openat(O_NOFOLLOW | O_DIRECTORY)`.
+///
+/// Intermediate directories may be shared with other entries (but are still
+/// opened without following symlinks); the final target directory must be
+/// newly created so pre-existing conflicting content can never be reused.
+fn open_tree_destination_dir(
+    root_fd: RawFd,
+    output_dir: &Path,
+    relative: &str,
+    report: &mut TreeExportReport,
+) -> FsResult<OwnedFd> {
+    validate_relative_path(relative)
+        .map_err(|err| FsError::UnsafePath(format!("invalid relative path {relative:?}: {err}")))?;
+    let mut current = dup_fd(root_fd)?;
+    let mut display = output_dir.to_path_buf();
+    let segments: Vec<&str> = relative.split('/').collect();
+    for (index, segment) in segments.iter().enumerate() {
+        display.push(segment);
+        let is_final = index + 1 == segments.len();
+        if !is_final {
+            current = open_child_dir_counted(
+                current.as_raw_fd(),
+                segment,
+                true,
+                &mut report.directories_created,
+                &display,
+            )?;
+            continue;
+        }
+        let c_seg = cstring_segment(segment)?;
+        let rc = unsafe { libc::mkdirat(current.as_raw_fd(), c_seg.as_ptr(), 0o755) };
+        if rc != 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::EEXIST) => Err(FsError::UnsafePath(format!(
+                    "refusing to export into pre-existing destination directory {}",
+                    display.display()
+                ))),
+                _ => Err(FsError::Io(err)),
+            };
+        }
+        report.directories_created += 1;
+        let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+        let raw = unsafe { libc::openat(current.as_raw_fd(), c_seg.as_ptr(), flags) };
+        if raw < 0 {
+            let err = std::io::Error::last_os_error();
+            return match err.raw_os_error() {
+                Some(libc::ELOOP) => Err(FsError::UnsafePath(format!(
+                    "refusing to follow pre-existing symlink at {}",
+                    display.display()
+                ))),
+                Some(libc::ENOTDIR) => Err(FsError::UnsafePath(format!(
+                    "expected directory at {} (non-directory or symlink in the way)",
+                    display.display()
+                ))),
+                _ => Err(FsError::Io(err)),
+            };
+        }
+        current = unsafe { OwnedFd::from_raw_fd(raw) };
+    }
+    Ok(current)
 }
 
 /// Export a pre-fetched manifest and all of its referenced child objects into
-/// `output_dir` after validation.
-pub async fn export_manifest(
+/// an already-open, already-verified root directory FD.
+async fn export_manifest_to_root_fd(
     client: &SnowClient,
-    snow_path: &SnowPath,
     manifest: &Manifest,
-    output_dir: &Path,
+    root_fd: &OwnedFd,
+    root_display: &Path,
 ) -> FsResult<ExportReport> {
     manifest.validate()?;
+    let snow_path = manifest.snow_path()?;
 
     let mut entries: BTreeMap<String, ContentEntry> = BTreeMap::new();
     let mut claims: BTreeMap<String, ClaimKind> = BTreeMap::new();
-    collect_manifest_tree(client, snow_path, manifest, "", &mut entries, &mut claims).await?;
+    collect_manifest_tree(client, &snow_path, manifest, "", &mut entries, &mut claims).await?;
     validate_claims(&claims)?;
 
     for (relative, entry) in &entries {
@@ -759,10 +1384,9 @@ pub async fn export_manifest(
         }
     }
 
-    let root_fd = open_output_root(output_dir)?;
     let mut report = ExportReport {
-        snow_path: snow_path.clone(),
-        output_dir: output_dir.to_path_buf(),
+        snow_path,
+        output_dir: root_display.to_path_buf(),
         files_written: 0,
         directories_created: 0,
         symlinks_created: 0,
@@ -774,7 +1398,7 @@ pub async fn export_manifest(
 
     export_entries(
         client,
-        output_dir,
+        root_display,
         root_fd.as_raw_fd(),
         &entries,
         &mut report,
@@ -784,11 +1408,24 @@ pub async fn export_manifest(
     restore_root_metadata(
         root_fd.as_raw_fd(),
         &manifest.metadata,
-        &output_dir.display().to_string(),
+        &root_display.display().to_string(),
         &mut report,
     )?;
 
     Ok(report)
+}
+
+/// Export a pre-fetched manifest and all of its referenced child objects into
+/// `output_dir` after validation.
+pub async fn export_manifest(
+    client: &SnowClient,
+    snow_path: &SnowPath,
+    manifest: &Manifest,
+    output_dir: &Path,
+) -> FsResult<ExportReport> {
+    verify_manifest_for_snow_path(manifest, snow_path)?;
+    let root_fd = open_output_root(output_dir)?;
+    export_manifest_to_root_fd(client, manifest, &root_fd, output_dir).await
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -925,17 +1562,7 @@ async fn collect_manifest_tree(
         let child_manifest = if let Some(cached) = manifest_cache.get(&child_snow_path) {
             Arc::clone(cached)
         } else {
-            let fetched = client.get_object(&child_snow_path).await?;
-            let digest = fetched.digest()?;
-            if digest != *child_snow_path.digest() {
-                return Err(FsError::Integrity(format!(
-                    "manifest {} digest mismatch: expected {}, actual {}",
-                    child_snow_path.as_str(),
-                    child_snow_path.digest().as_str(),
-                    digest.as_str()
-                )));
-            }
-            fetched.validate()?;
+            let fetched = fetch_verified_manifest(client, &child_snow_path).await?;
             let cached = Arc::new(fetched);
             manifest_cache.insert(child_snow_path.clone(), Arc::clone(&cached));
             cached
@@ -1655,56 +2282,124 @@ fn dup_fd(fd: RawFd) -> FsResult<OwnedFd> {
     }
 }
 
+fn open_output_component_error(
+    c_seg: &CString,
+    base: RawFd,
+    display: &Path,
+    err: std::io::Error,
+) -> FsError {
+    match err.raw_os_error() {
+        Some(libc::ELOOP) => FsError::UnsafePath(format!(
+            "output path contains a symlink: {}",
+            display.display()
+        )),
+        Some(libc::ENOTDIR) => {
+            if path_entry_is_symlink(base, c_seg) {
+                FsError::UnsafePath(format!(
+                    "refusing to follow pre-existing symlink at {}",
+                    display.display()
+                ))
+            } else {
+                FsError::Validation(format!(
+                    "output path component is not a directory: {}",
+                    display.display()
+                ))
+            }
+        }
+        _ => FsError::Io(err),
+    }
+}
+
 fn open_output_root(output_dir: &Path) -> FsResult<OwnedFd> {
-    match fs::symlink_metadata(output_dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
+    validate_export_root_path(output_dir)?;
+    let mut current: Option<OwnedFd> = None;
+    let mut display = PathBuf::new();
+    for component in output_dir.components() {
+        match component {
+            std::path::Component::RootDir => {
+                let root = CString::new("/").expect("root path has no NUL");
+                let raw = unsafe {
+                    libc::open(
+                        root.as_ptr(),
+                        libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                    )
+                };
+                if raw < 0 {
+                    return Err(FsError::Io(std::io::Error::last_os_error()));
+                }
+                current = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+                display.push(Path::new("/"));
+            }
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
                 return Err(FsError::UnsafePath(format!(
-                    "output directory is a symlink: {}",
+                    "output directory path contains `..`: {}",
                     output_dir.display()
                 )));
             }
-            if !meta.is_dir() {
+            std::path::Component::Prefix(_) => {
                 return Err(FsError::Validation(format!(
-                    "output path is not a directory: {}",
+                    "unsupported output path component: {}",
                     output_dir.display()
                 )));
             }
+            std::path::Component::Normal(segment) => {
+                display.push(segment);
+                let c_seg = CString::new(segment.as_bytes()).map_err(|_| {
+                    FsError::Validation(format!(
+                        "output path contains interior NUL: {}",
+                        output_dir.display()
+                    ))
+                })?;
+                let base = current
+                    .as_ref()
+                    .map(|fd| fd.as_raw_fd())
+                    .unwrap_or(libc::AT_FDCWD);
+                let flags = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+                let mut raw = unsafe { libc::openat(base, c_seg.as_ptr(), flags) };
+                if raw < 0 {
+                    let err = std::io::Error::last_os_error();
+                    if err.raw_os_error() != Some(libc::ENOENT) {
+                        return Err(open_output_component_error(&c_seg, base, &display, err));
+                    }
+                    let rc = unsafe { libc::mkdirat(base, c_seg.as_ptr(), 0o755) };
+                    if rc != 0 {
+                        let mkdir_err = std::io::Error::last_os_error();
+                        if mkdir_err.raw_os_error() != Some(libc::EEXIST) {
+                            return Err(FsError::Io(mkdir_err));
+                        }
+                    }
+                    raw = unsafe { libc::openat(base, c_seg.as_ptr(), flags) };
+                    if raw < 0 {
+                        return Err(open_output_component_error(
+                            &c_seg,
+                            base,
+                            &display,
+                            std::io::Error::last_os_error(),
+                        ));
+                    }
+                }
+                current = Some(unsafe { OwnedFd::from_raw_fd(raw) });
+            }
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            fs::create_dir_all(output_dir)?;
-        }
-        Err(err) => return Err(FsError::Io(err)),
     }
-    let c_path = CString::new(output_dir.as_os_str().as_bytes()).map_err(|_| {
-        FsError::Validation(format!(
-            "output path contains interior NUL: {}",
-            output_dir.display()
-        ))
-    })?;
-    let raw = unsafe {
-        libc::open(
-            c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
-        )
-    };
-    if raw < 0 {
-        let err = std::io::Error::last_os_error();
-        if err.raw_os_error() == Some(libc::ELOOP) {
-            return Err(FsError::UnsafePath(format!(
-                "output directory is a symlink: {}",
-                output_dir.display()
-            )));
+    match current {
+        Some(fd) => Ok(fd),
+        None => {
+            let dot = CString::new(".").expect("dot path has no NUL");
+            let raw = unsafe {
+                libc::openat(
+                    libc::AT_FDCWD,
+                    dot.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+                )
+            };
+            if raw < 0 {
+                return Err(FsError::Io(std::io::Error::last_os_error()));
+            }
+            Ok(unsafe { OwnedFd::from_raw_fd(raw) })
         }
-        if err.raw_os_error() == Some(libc::ENOTDIR) {
-            return Err(FsError::Validation(format!(
-                "output path is not a directory: {}",
-                output_dir.display()
-            )));
-        }
-        return Err(FsError::Io(err));
     }
-    Ok(unsafe { OwnedFd::from_raw_fd(raw) })
 }
 
 fn open_child_dir(
@@ -1712,6 +2407,22 @@ fn open_child_dir(
     segment: &str,
     create: bool,
     report: &mut ExportReport,
+    display: &Path,
+) -> FsResult<OwnedFd> {
+    open_child_dir_counted(
+        parent_fd,
+        segment,
+        create,
+        &mut report.directories_created,
+        display,
+    )
+}
+
+fn open_child_dir_counted(
+    parent_fd: RawFd,
+    segment: &str,
+    create: bool,
+    directories_created: &mut usize,
     display: &Path,
 ) -> FsResult<OwnedFd> {
     let c_seg = cstring_segment(segment)?;
@@ -1726,7 +2437,7 @@ fn open_child_dir(
             Some(libc::ENOENT) if create => {
                 let rc = unsafe { libc::mkdirat(parent_fd, c_seg.as_ptr(), 0o755) };
                 if rc == 0 {
-                    report.directories_created += 1;
+                    *directories_created += 1;
                     continue;
                 }
                 let mkdir_err = std::io::Error::last_os_error();
@@ -2350,6 +3061,7 @@ fn is_xattr_unsupported(err: &std::io::Error) -> bool {
 mod tests {
     use super::*;
     use crate::client::{ClientConfig, ProtocolMode};
+    use snowstor_core::FsTree;
     use std::collections::HashMap;
     use std::os::unix::fs::PermissionsExt;
     use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
@@ -2882,5 +3594,294 @@ mod tests {
             requests.load(AtomicOrdering::SeqCst)
         );
         server.abort();
+    }
+
+    async fn start_export_mock_http(
+        routes: HashMap<String, (&'static str, Vec<u8>)>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind export mock listener");
+        let addr = listener.local_addr().expect("export mock listener addr");
+        let routes = TestArc::new(routes);
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _peer)) = listener.accept().await {
+                let routes = TestArc::clone(&routes);
+                tokio::spawn(async move {
+                    let mut buffer = vec![0u8; 8192];
+                    let read = match stream.read(&mut buffer).await {
+                        Ok(0) | Err(_) => return,
+                        Ok(read) => read,
+                    };
+                    let request = String::from_utf8_lossy(&buffer[..read]);
+                    let target = request
+                        .lines()
+                        .next()
+                        .and_then(|line| line.split_whitespace().nth(1))
+                        .unwrap_or("");
+                    let path = target.split('?').next().unwrap_or(target);
+                    let (status, reason, content_type, body) = match routes.get(path) {
+                        Some((content_type, body)) => (200, "OK", *content_type, body.clone()),
+                        None => (404, "Not Found", "application/json", b"{}".to_vec()),
+                    };
+                    let header = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(header.as_bytes()).await;
+                    let _ = stream.write_all(&body).await;
+                    let _ = stream.flush().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    fn export_test_metadata(mode: u32) -> NodeMetadata {
+        NodeMetadata {
+            uid: unsafe { libc::geteuid() },
+            gid: unsafe { libc::getegid() },
+            mode,
+            mtime_ns: 1_700_000_000_000_000_000,
+            atime_ns: None,
+            xattr: BTreeMap::new(),
+            acl: Vec::new(),
+        }
+    }
+
+    fn export_test_tree(
+        id: &str,
+        entries: BTreeMap<String, SnowPath>,
+    ) -> (FsTree, TreeKey, Vec<u8>) {
+        let tree = FsTree {
+            header: snowstor_core::FsTreeHeader {
+                schema_version: SCHEMA_VERSION,
+                id: id.to_string(),
+                name: id.to_string(),
+                parent_id: None,
+                timestamp: chrono::DateTime::parse_from_rfc3339("2026-12-24T00:00:00Z")
+                    .expect("valid timestamp")
+                    .with_timezone(&Utc),
+                compression: TreeCompression::None,
+            },
+            entries,
+        };
+        let (bytes, key) = tree.serialize_persisted().expect("serialize tree");
+        (tree, key, bytes)
+    }
+
+    fn export_test_manifest(
+        name: &str,
+        file_name: &str,
+        content: &[u8],
+    ) -> (Manifest, SnowPath, BlobKey) {
+        let blob = BlobKey::from_bytes(content);
+        let manifest = Manifest {
+            schema_version: SCHEMA_VERSION,
+            name: name.to_string(),
+            contents: BTreeMap::from([(
+                file_name.to_string(),
+                ContentEntry::File {
+                    blob: blob.clone(),
+                    size: content.len() as u64,
+                    metadata: export_test_metadata(0o644),
+                },
+            )]),
+            references: BTreeMap::new(),
+            metadata: export_test_metadata(0o755),
+        };
+        let snow_path = manifest.snow_path().expect("manifest snow path");
+        (manifest, snow_path, blob)
+    }
+
+    fn mock_client_for(endpoint: &str) -> SnowClient {
+        SnowClient::new(ClientConfig::new(endpoint).with_protocol(ProtocolMode::Http1))
+            .expect("build mock export client")
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_tree_rejects_pre_existing_symlink_in_intermediate_directory() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let outside = temp.path().join("outside");
+        fs::create_dir_all(&outside).expect("create outside dir");
+        let output_dir = temp.path().join("export");
+        fs::create_dir_all(&output_dir).expect("create output dir");
+        std::os::unix::fs::symlink(&outside, output_dir.join("docs"))
+            .expect("create intermediate symlink");
+
+        let (manifest, snow_path, _blob) =
+            export_test_manifest("evil", "evil.txt", b"must not escape root");
+        let (_tree, tree_key, tree_bytes) = export_test_tree(
+            "tree-symlink",
+            BTreeMap::from([("/docs/evil".to_string(), snow_path.clone())]),
+        );
+        let routes = HashMap::from([
+            (
+                format!("/v1/trees/{}", tree_key.as_str()),
+                ("application/octet-stream", tree_bytes),
+            ),
+            (
+                format!("/v1/objects/{}", snow_path.as_str()),
+                (
+                    "application/json",
+                    serde_json::to_vec(&manifest).expect("serialize manifest"),
+                ),
+            ),
+        ]);
+        let (endpoint, server) = start_export_mock_http(routes).await;
+        let client = mock_client_for(&endpoint);
+
+        let err = export_tree(&client, tree_key.as_str(), None, &output_dir)
+            .await
+            .expect_err("pre-existing intermediate symlink must be rejected");
+        assert!(
+            matches!(err, FsError::UnsafePath(_)),
+            "unexpected symlink rejection error: {err:?}"
+        );
+        assert_eq!(
+            fs::read_dir(&outside).expect("read outside dir").count(),
+            0,
+            "nothing may be written through the symlink outside the export root"
+        );
+        let link_meta =
+            fs::symlink_metadata(output_dir.join("docs")).expect("lstat intermediate entry");
+        assert!(link_meta.file_type().is_symlink());
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_tree_empty_tree_returns_zero_objects_and_creates_root() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("empty_export");
+        let (_tree, tree_key, tree_bytes) = export_test_tree("tree-empty", BTreeMap::new());
+        let routes = HashMap::from([(
+            format!("/v1/trees/{}", tree_key.as_str()),
+            ("application/octet-stream", tree_bytes),
+        )]);
+        let (endpoint, server) = start_export_mock_http(routes).await;
+        let client = mock_client_for(&endpoint);
+
+        let report = export_tree(&client, tree_key.as_str(), None, &output_dir)
+            .await
+            .expect("empty tree export succeeds");
+        assert_eq!(report.tree_key, tree_key);
+        assert_eq!(report.entries_exported, 0);
+        assert_eq!(report.files_written, 0);
+        assert_eq!(report.directories_created, 0);
+        assert!(output_dir.is_dir());
+
+        // A virtual-path filter matching zero entries is still an error.
+        let err = export_tree(&client, tree_key.as_str(), Some("/missing"), &output_dir)
+            .await
+            .expect_err("filtered empty tree must be rejected");
+        assert!(matches!(err, FsError::Validation(_)));
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_tree_sole_root_mount_exports_into_output_root_and_rejects_overlap() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let content = b"root-mounted tree payload\n";
+        let (manifest, snow_path, blob) = export_test_manifest("root-obj", "root.txt", content);
+        let (_tree, tree_key, tree_bytes) = export_test_tree(
+            "tree-root",
+            BTreeMap::from([("/".to_string(), snow_path.clone())]),
+        );
+        let routes = HashMap::from([
+            (
+                format!("/v1/trees/{}", tree_key.as_str()),
+                ("application/octet-stream", tree_bytes),
+            ),
+            (
+                format!("/v1/objects/{}", snow_path.as_str()),
+                (
+                    "application/json",
+                    serde_json::to_vec(&manifest).expect("serialize manifest"),
+                ),
+            ),
+            (
+                format!("/v1/blobs/{}", blob.as_str()),
+                ("application/octet-stream", content.to_vec()),
+            ),
+        ]);
+        let (endpoint, server) = start_export_mock_http(routes).await;
+        let client = mock_client_for(&endpoint);
+
+        let output_dir = temp.path().join("root_export");
+        let report = export_tree(&client, tree_key.as_str(), None, &output_dir)
+            .await
+            .expect("sole root-mounted tree exports");
+        assert_eq!(report.entries_exported, 1);
+        assert_eq!(report.files_written, 1);
+        assert_eq!(
+            fs::read(output_dir.join("root.txt")).expect("read root.txt"),
+            content
+        );
+
+        let prefixed_dir = temp.path().join("root_prefixed_export");
+        let report = export_tree(&client, tree_key.as_str(), Some("/"), &prefixed_dir)
+            .await
+            .expect("sole root-mounted tree exports with / prefix");
+        assert_eq!(report.entries_exported, 1);
+        assert_eq!(
+            fs::read(prefixed_dir.join("root.txt")).expect("read prefixed root.txt"),
+            content
+        );
+
+        // Root mount coexisting with another virtual path is an explicit
+        // overlapping collision.
+        let (_overlap_tree, overlap_key, overlap_bytes) = export_test_tree(
+            "tree-root-overlap",
+            BTreeMap::from([
+                ("/".to_string(), snow_path.clone()),
+                ("/sub".to_string(), snow_path),
+            ]),
+        );
+        let routes = HashMap::from([(
+            format!("/v1/trees/{}", overlap_key.as_str()),
+            ("application/octet-stream", overlap_bytes),
+        )]);
+        let (endpoint, overlap_server) = start_export_mock_http(routes).await;
+        let overlap_client = mock_client_for(&endpoint);
+        let overlap_dir = temp.path().join("overlap_export");
+        let err = export_tree(&overlap_client, overlap_key.as_str(), None, &overlap_dir)
+            .await
+            .expect_err("root mount coexisting with another entry must be rejected");
+        assert!(
+            matches!(err, FsError::Validation(_)),
+            "unexpected root-overlap error: {err:?}"
+        );
+        assert!(!overlap_dir.exists());
+        overlap_server.abort();
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn export_manifest_rejects_mismatched_snow_path_without_touching_output_dir() {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let output_dir = temp.path().join("mismatched_export");
+        let (_manifest_a, snow_path_a, _blob_a) =
+            export_test_manifest("manifest-a", "a.txt", b"manifest A");
+        let (manifest_b, snow_path_b, _blob_b) =
+            export_test_manifest("manifest-b", "b.txt", b"manifest B");
+        assert_ne!(snow_path_a, snow_path_b);
+        let client = mock_client_for("http://127.0.0.1:1");
+
+        let err = export_manifest(&client, &snow_path_a, &manifest_b, &output_dir)
+            .await
+            .expect_err("mismatched manifest/snow path must be rejected");
+        assert!(
+            matches!(err, FsError::Integrity(_)),
+            "unexpected mismatch error: {err:?}"
+        );
+        assert!(
+            !output_dir.exists(),
+            "mismatched export must fail before opening/creating output_dir"
+        );
+        assert_eq!(
+            fs::read_dir(temp.path()).expect("read temp dir").count(),
+            0,
+            "no files may be written for a mismatched export"
+        );
     }
 }

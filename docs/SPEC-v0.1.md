@@ -49,7 +49,7 @@ All keys live under a single configured S3 bucket `<bucket>`:
 All Manifests and Snow Flakes are serialized to canonical UTF-8 JSON:
 - Object keys sorted lexicographically by UTF-8 / UTF-16 code units (ASCII field names in all schema types ensure identical ordering).
 - Compact formatting (no insignificant whitespace, no trailing newline).
-- Integer timestamps (`i64` nanoseconds or seconds since Unix epoch) and integer sizes (`u64`); no floating-point numbers in core models.
+- Manifest POSIX timestamps (`mtime_ns`, `atime_ns`) are integer `i64` nanoseconds since the Unix epoch and sizes are integer `u64`; no floating-point numbers appear in core models. `FsTree` header timestamps, `SnowFlake` / flake history timestamps, and sidecar SQLite timestamps are RFC 3339 UTC strings.
 - `schema_version` field is mandatory (`1` for v0.1).
 
 ### 3.2 `Manifest` (`Snow Object`)
@@ -59,7 +59,15 @@ All Manifests and Snow Flakes are serialized to canonical UTF-8 JSON:
   "contents": {
     "dir/empty": {
       "kind": "dir",
-      "metadata": { "mode": 493, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 }
+      "metadata": {
+        "acl": [],
+        "atime_ns": null,
+        "gid": 1000,
+        "mode": 493,
+        "mtime_ns": 1700000000000000000,
+        "uid": 1000,
+        "xattr": {}
+      }
     },
     "dir/file.txt": {
       "blob": "sha256-<hex>",
@@ -78,16 +86,33 @@ All Manifests and Snow Flakes are serialized to canonical UTF-8 JSON:
     "dir/hardlink.txt": {
       "hardlink_target": "dir/file.txt",
       "kind": "hardlink",
-      "metadata": { "mode": 420, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 }
+      "metadata": {
+        "acl": [],
+        "atime_ns": null,
+        "gid": 1000,
+        "mode": 420,
+        "mtime_ns": 1700000000000000000,
+        "uid": 1000,
+        "xattr": {}
+      }
     },
     "dir/sym": {
       "kind": "symlink",
-      "metadata": { "mode": 511, "mtime_ns": 1700000000000000000, "uid": 1000, "gid": 1000 },
+      "metadata": {
+        "acl": [],
+        "atime_ns": null,
+        "gid": 1000,
+        "mode": 511,
+        "mtime_ns": 1700000000000000000,
+        "uid": 1000,
+        "xattr": {}
+      },
       "symlink_target": "file.txt"
     }
   },
   "metadata": {
     "acl": [],
+    "atime_ns": null,
     "gid": 1000,
     "mode": 493,
     "mtime_ns": 1700000000000000000,
@@ -110,6 +135,9 @@ Rules:
 - `Manifest` Digest = `sha256(canonical_json_bytes(manifest))`.
 - **Export safety & non-root POSIX metadata policy**:
   - Every exported path is validated to remain strictly within the target export root (no traversal, never follow symlinks during write).
+  - The output root is opened once (`O_DIRECTORY | O_NOFOLLOW`), including secure component-by-component creation that rejects pre-existing symlinks; tree export destinations are created and opened strictly relative to that verified root directory FD via `mkdirat` + `openat(..., O_DIRECTORY | O_NOFOLLOW)` and are never re-opened by pathname.
+  - An empty `FsTree` export without a `--virtual-path` filter creates/verifies the output root and succeeds with `entries_exported: 0`; a virtual-path filter matching zero entries remains a validation error.
+  - Root-mounted tree export: a sole `/` entry in an `FsTree` (exported with no prefix or prefix `/`) is written directly into the output root as an exact root mount. A `/` entry coexisting with any other entry (for example `/sub`) is rejected as an overlapping virtual-path collision.
   - Ordinary files are written first and verified against `blob` SHA-256 before restoring hardlinks/symlinks/directory modes.
   - `mode`, `mtime`, symlinks, hardlinks, empty dirs, and `user.*` xattrs are restored on a best-effort basis with explicit structured reporting; `uid`/`gid` (`chown`) and privileged ACLs are applied when permitted (e.g., root) and recorded as non-fatal `unprivileged_metadata_skipped` warnings when running unprivileged (never silently losing fields from Manifest).
 
@@ -179,7 +207,7 @@ Rules:
 - **Read verification**: Every read/export/scrub recomputes SHA-256 over received bytes and compares against the key's `sha256-<hex>` segment. Any mismatch returns an immediate `IntegrityError`.
 - **Streaming Blob uploads**:
   - Seekable files (CLI): pass 1 computes SHA-256, pass 2 streams bytes directly to API/S3 with known `sha256-<hex>`.
-  - Non-seekable streams (API `POST /v1/blobs`): stream into a temporary local spool (or `.uploads/<uuid>` staging key) while computing SHA-256 on the fly, then commit into `blobs/sha256-<hex>` with dedup check and remove temporary spool.
+  - Non-seekable streams (API `POST /v1/blobs`) and unknown-hash uploads use a bounded in-memory fast path for small payloads (`<= 8 MiB`, `DEFAULT_STAGE_CHUNK_BYTES`) with zero local spooling. Larger payloads are staged as immutable S3 `.uploads/<uuid>/part-*` objects on the SATA HDD (8 MiB parts by default; never local NVMe `/tmp`), hashed incrementally, then committed into `blobs/sha256-<hex>` via a single conditional streaming PUT, after which all staging parts are deleted.
 
 ---
 
@@ -196,6 +224,7 @@ Rules:
   - Never delete `meta/snow.flake`, retained history Flakes, or any marked reachable key.
   - Unmarked objects whose `last_modified` is within `gc_grace_period` (default `24h`, configurable, injectable clock for E2E) are protected and counted as `skipped_grace_period`.
   - Unmarked objects older than `gc_grace_period` (including stale `.uploads/` objects and expired `flake-history/` copies outside the retention window) are deleted unless `dry_run = true`.
+  - If the active `meta/snow.flake` is missing, destructive GC fails closed unless `allow_empty_root: true` is explicitly supplied in the `POST /v1/gc` request.
 
 ---
 
@@ -205,16 +234,17 @@ Rules:
 - **TLS & `Alt-Svc`**: Supports configured `tls_cert_path` / `tls_key_path`; defaults to auto-generated ephemeral self-signed certificate via `rcgen` for local/test usage. HTTPS responses emit `Alt-Svc: h3=":<tls_port>"; ma=86400`.
 - **Routes**:
   - `GET /v1/health` — Server status, protocol ports, S3 capability probe results.
-  - `PUT /v1/blobs/{blob_key}` — Upload blob with known `sha256-<hex>` (streaming body, verified against key hash).
-  - `POST /v1/blobs` — Streaming upload without precomputed hash (spools/hashes on the fly, returns `{ blob_key, size, deduplicated }`).
+  - `PUT /v1/blobs/{blob_key}` — Upload blob with known `sha256-<hex>` (streaming body, verified against key hash; returns `201 Created`, or `200 OK` with `deduplicated: true` when the blob already exists).
+  - `POST /v1/blobs` — Streaming upload without precomputed hash (bounded in-memory fast path `<= 8 MiB` or `.uploads/<uuid>/part-*` S3 staging for larger payloads; hashes on the fly, returns `{ blob_key, size, deduplicated }` with `201 Created` or `200 OK` on dedup).
   - `HEAD /v1/blobs/{blob_key}` — Existence check.
   - `GET /v1/blobs/{blob_key}` — Streaming download with mandatory SHA-256 verification.
   - `POST /v1/objects` — Submit Manifest (validates canonical form, DAG acyclicity, referenced blobs exist; returns `{ snow_path, digest, manifest_key }`).
   - `GET /v1/objects/{snow_path}` — Fetch & verify Manifest.
   - `GET /v1/objects/{snow_path}/closure` — On-demand transitive closure (`Vec<SnowPath>` + `Vec<BlobKey>`).
   - `GET /v1/objects/{snow_path}/referrers` — On-demand reverse references across active Flake roots.
+  - `POST /v1/objects/{snow_path}/derive` — Submit a replacement manifest for an existing snow object and cascade the update through referencing ancestor manifests, affected active `FsTree` snapshots, and the active `SnowFlake` (requires `expected_generation`; returns `CascadeUpdateResult`, `409 Conflict` on stale generation).
   - `POST /v1/trees` — Create immutable `FsTree` snapshot (explicit `tree_id`, optional `parent_id`, `compression: none|zstd`, entries; returns `{ tree_key, digest, entry_count }`).
-  - `GET /v1/trees/{tree_key}` — Fetch & verify `FsTree` (query `tree_key` or path param).
+  - `GET /v1/trees/{tree_key}` — Fetch & verify `FsTree` (query `tree_key` or path param). Default (or explicit `?format=json`) returns the decoded `FsTree` JSON object; `?format=raw` returns the exact verified persisted bytes (`application/octet-stream`, with `x-snowstor-digest: sha256-<hex>`) so clients can independently verify `sha256(persisted_bytes) == tree_key.digest()` and canonical JSONL/compression before decoding. Unknown `format` values return `400 Bad Request`.
   - `GET /v1/trees/diff?from=<tree_key_a>&to=<tree_key_b>` — Diff two `FsTree` snapshots.
   - `GET /v1/flake` — Fetch current `SnowFlake` + ETag.
   - `GET /v1/flake/history` — List retained historical Flake versions.
@@ -223,9 +253,11 @@ Rules:
   - `POST /v1/flake/pins` — Direct-pin an unclassified `SnowPath` (requires `expected_generation`).
   - `DELETE /v1/flake/pins/{snow_path}` — Unpin a direct-pinned `SnowPath` (requires `expected_generation`).
   - `POST /v1/flake/rollback` — Rollback active Flake to a retained historical `target_generation` (requires `expected_generation`).
-  - `POST /v1/gc` — Trigger Mark-and-Sweep GC (`dry_run`, optional `grace_period_secs` override; returns full mark/sweep report).
+  - `POST /v1/gc` — Trigger Mark-and-Sweep GC (`dry_run`, optional `grace_period_secs` override, `allow_empty_root`; returns full mark/sweep report).
   - `POST /v1/scrub` — On-demand integrity scrub verifying persisted bytes against key SHA-256 digests.
-  - `POST /v1/sidecar/cues` / `GET /v1/sidecar/cues/{snow_path}` / `GET /v1/sidecar/todo` — Optional sidecar SQLite query/write endpoints.
+  - `POST /v1/sidecar/cues` / `GET /v1/sidecar/cues/{snow_path}` / `POST /v1/sidecar/committed` / `GET /v1/sidecar/todo` — Optional sidecar SQLite query/write endpoints (`POST /v1/objects`, `POST /v1/trees`, and `POST /v1/objects/{snow_path}/derive` also auto-populate `committed_objects` / `fs_tree_cache` on a best-effort basis when the sidecar is enabled). Best-effort sidecar work after an S3 commit is bounded by a short independent timeout (`sidecar_best_effort_timeout`, default 2s) and never turns an already-committed S3 write into HTTP 408 or another error.
+  - `POST /v1/sidecar/trees/cache` — Cache an explicit `tree_key` (or all active pinned `FsTree` snapshots when the body is empty/`tree_key` is omitted) into the sidecar `fs_tree_cache`.
+  - `GET /v1/sidecar/trees/lookup/{snow_path}` — Reverse-lookup cached tree locations referencing `snow_path`; any uncached active pinned `FsTree` snapshots are fetched from S3 and cached on demand first.
 
 ---
 
@@ -266,6 +298,9 @@ Tables:
    - `virtual_path TEXT NOT NULL`
    - `snow_path TEXT NOT NULL`
    - `PRIMARY KEY (tree_key, virtual_path)`
+5. `cached_trees` (marker table recording which tree keys are cached, including empty trees):
+   - `tree_key TEXT PRIMARY KEY`
+   - `cached_at TEXT NOT NULL`
 
 Todo queue query: given the current live `SnowPath` set from S3 (`SnowFlake` closure), returns `live_set - { snow_path in semantic_state where status IN ('confirmed', 'ignored') }` (automatically excluding GC'd objects, zero MQ).
 

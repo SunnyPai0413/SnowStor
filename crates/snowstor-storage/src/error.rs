@@ -25,6 +25,13 @@ pub enum StorageError {
         expected: String,
         actual: String,
     },
+    /// Incoming uploaded payload bytes did not match the caller-supplied key digest.
+    #[error("upload digest mismatch for {key}: expected {expected}, actual {actual}")]
+    UploadDigestMismatch {
+        key: String,
+        expected: String,
+        actual: String,
+    },
     /// Conditional writes are required but unsupported by the server.
     #[error("conditional write unsupported: {0}")]
     ConditionalWriteUnsupported(String),

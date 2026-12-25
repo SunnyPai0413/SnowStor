@@ -59,6 +59,11 @@ CREATE TABLE IF NOT EXISTS fs_tree_cache (
 
 CREATE INDEX IF NOT EXISTS idx_fs_tree_cache_snow_path
     ON fs_tree_cache (snow_path);
+
+CREATE TABLE IF NOT EXISTS cached_trees (
+    tree_key TEXT PRIMARY KEY,
+    cached_at TEXT NOT NULL
+);
 "#;
 
 /// Actual SQLite pragma values observed on a live sidecar connection.
@@ -374,7 +379,9 @@ impl SidecarDb {
 
     /// Atomically replace all cached rows for `tree_key` with the entries of `tree`.
     ///
-    /// Returns the number of cached virtual-path mappings written.
+    /// Records `tree_key` in `cached_trees` inside the same transaction so even
+    /// an empty tree is known to be cached. Returns the number of cached
+    /// virtual-path mappings written.
     pub fn cache_fs_tree(&self, tree_key: &TreeKey, tree: &FsTree) -> SidecarResult<usize> {
         let mut conn = self.lock()?;
         let tx = conn.transaction()?;
@@ -397,8 +404,54 @@ impl SidecarDb {
                 ])?;
             }
         }
+        tx.execute(
+            "INSERT INTO cached_trees (tree_key, cached_at)
+             VALUES (?1, ?2)
+             ON CONFLICT(tree_key) DO UPDATE SET cached_at = excluded.cached_at",
+            params![tree_key.as_str(), format_timestamp(Utc::now())],
+        )?;
         tx.commit()?;
         Ok(cached)
+    }
+
+    /// Return whether `tree_key` has already been cached locally.
+    ///
+    /// Consults both the `cached_trees` marker table (so empty trees are
+    /// reported as cached) and `fs_tree_cache` for compatibility with existing
+    /// databases.
+    pub fn has_cached_tree(&self, tree_key: &TreeKey) -> SidecarResult<bool> {
+        let conn = self.lock()?;
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM cached_trees WHERE tree_key = ?1)",
+            params![tree_key.as_str()],
+            |row| row.get(0),
+        )?;
+        if exists != 0 {
+            return Ok(true);
+        }
+        let exists: i64 = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM fs_tree_cache WHERE tree_key = ?1)",
+            params![tree_key.as_str()],
+            |row| row.get(0),
+        )?;
+        Ok(exists != 0)
+    }
+
+    /// List all cached tree keys in deterministic ascending order.
+    pub fn list_cached_tree_keys(&self) -> SidecarResult<Vec<TreeKey>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT tree_key FROM cached_trees
+             UNION
+             SELECT DISTINCT tree_key FROM fs_tree_cache
+             ORDER BY tree_key ASC",
+        )?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+        let mut keys = Vec::new();
+        for row in rows {
+            keys.push(TreeKey::parse(&row?)?);
+        }
+        Ok(keys)
     }
 
     /// Reverse-lookup all cached tree locations that reference `snow_path`.

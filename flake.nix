@@ -48,6 +48,11 @@
               !(base == "target"
                 || base == ".git"
                 || base == ".obsidian"
+                || base == ".env"
+                || base == "auth.json"
+                || base == ".credentials.yaml"
+                || base == "secrets"
+                || base == ".secrets-local"
                 || pkgs.lib.hasPrefix "result" base
                 || pkgs.lib.hasSuffix ".sqlite" base
                 || pkgs.lib.hasSuffix ".sqlite-wal" base
@@ -71,7 +76,7 @@
           SQLITE3_INCLUDE_DIR = "${pkgs.sqlite.dev}/include";
 
           # Run workspace library unit tests and in-memory storage integration tests inside Nix sandbox;
-          # live SeaweedFS and loopback network protocol E2E tests run via `nix develop path:. -c cargo test`.
+          # live SeaweedFS and loopback network protocol E2E tests run via `nix develop . -c cargo test`.
           cargoTestFlags = [ "--workspace" "--lib" "--test" "storage_tests" ];
         };
       });
