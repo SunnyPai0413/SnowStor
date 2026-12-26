@@ -6,7 +6,7 @@ license.workspace = true
 
 [dependencies]
 chrono.workspace = true
-rusqlite.workspace = true
+rusqlite = { workspace = true, features = ["load_extension"] }
 serde.workspace = true
 serde_json.workspace = true
 snowstor-core.workspace = true

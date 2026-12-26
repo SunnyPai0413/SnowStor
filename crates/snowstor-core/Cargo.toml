@@ -5,13 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
-base64.workspace = true
 chrono.workspace = true
 hex.workspace = true
-percent-encoding.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
 toml.workspace = true
-zstd.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

@@ -1,5 +1,5 @@
 {
-  description = "SnowStor v0.1 - Content-addressed cold archive and data lake management system";
+  description = "SnowStor - local immutable Blob + SQLite + WebDAV";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575";
@@ -19,14 +19,11 @@
             clippy
             rustfmt
             pkg-config
-            seaweedfs
             sqlite
-            zstd
           ];
 
           buildInputs = with pkgs; [
             sqlite
-            zstd
           ];
 
           RUST_BACKTRACE = "1";
@@ -38,7 +35,7 @@
       packages = forAllSystems (pkgs: {
         default = pkgs.rustPlatform.buildRustPackage {
           pname = "snowstor";
-          version = "0.1.0";
+          version = "0.2.0";
           src = pkgs.lib.cleanSourceWith {
             src = ./.;
             filter = path: type:
@@ -69,15 +66,17 @@
 
           buildInputs = with pkgs; [
             sqlite
-            zstd
           ];
 
           SQLITE3_LIB_DIR = "${pkgs.sqlite.out}/lib";
           SQLITE3_INCLUDE_DIR = "${pkgs.sqlite.dev}/include";
 
-          # Run workspace library unit tests and in-memory storage integration tests inside Nix sandbox;
-          # live SeaweedFS and loopback network protocol E2E tests run via `nix develop . -c cargo test`.
-          cargoTestFlags = [ "--workspace" "--lib" "--test" "storage_tests" ];
+          # Run workspace library unit tests and every local integration test
+          # target (`blobstore_tests`, `sidecar_tests`, `webdav_tests`,
+          # `ingest_tests`, `cli_tests`). Full development verification,
+          # including loopback server tests, runs via
+          # `nix develop . -c cargo test --workspace`.
+          cargoTestFlags = [ "--workspace" "--lib" "--test" "blobstore_tests" "--test" "sidecar_tests" "--test" "webdav_tests" "--test" "ingest_tests" "--test" "cli_tests" ];
         };
       });
     };

@@ -1,461 +1,584 @@
-//! Runtime configuration loaded from defaults, TOML, and `SNOWSTOR_*` env vars.
+//! Runtime configuration loaded from defaults, TOML, environment variables,
+//! and non-sensitive CLI overrides.
 //!
-//! Precedence follows `docs/SPEC-v0.1.md` §8: environment variables override
-//! the TOML config file, which overrides built-in defaults.
+//! Precedence for non-sensitive fields is `CLI > env > TOML > default`.
+//! SnowStor is a purely local ingestion engine: there are no credentials,
+//! network API endpoints, or node roles in the configuration model.
 
+use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::path::validate_tree_name;
 
-/// Conditional-write behavior for S3 immutable and mutable objects.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ConditionalWriteMode {
-    /// Probe capability and fall back with warnings when unsupported.
-    #[default]
-    Auto,
-    /// Fail closed when conditional writes are unsupported.
-    Require,
-    /// Do not use conditional write headers.
-    Off,
-}
+/// Default plain HTTP bind address (`127.0.0.1:8080`).
+pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8080";
+/// Default data root (`./snowstor-data`).
+pub const DEFAULT_DATA_ROOT: &str = "./snowstor-data";
+/// Default SQLite file name inside the data root (`snowstor.sqlite`).
+pub const DEFAULT_SQLITE_FILE: &str = "snowstor.sqlite";
+/// Default orphan entity grace period: 7 days in seconds.
+pub const DEFAULT_ORPHAN_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default staging upload grace period: 7 days in seconds.
+pub const DEFAULT_STAGING_GRACE_SECS: u64 = 7 * 24 * 60 * 60;
+/// Default `source_host` recorded in ingest clues.
+pub const DEFAULT_SOURCE_HOST: &str = "local";
+/// Default dropzone cooldown before a file is considered stable: 10 seconds.
+pub const DEFAULT_COOLDOWN_SECS: u64 = 10;
+/// Default maximum number of files ingested per batch.
+pub const DEFAULT_BATCH_MAX_FILES: u64 = 500;
+/// Default maximum number of bytes ingested per batch (128 MiB).
+pub const DEFAULT_BATCH_MAX_BYTES: u64 = 128 * 1024 * 1024;
+/// Default `snow watch` polling interval: 5 seconds.
+pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
+/// Maximum length of a source identifier in bytes/characters.
+pub const MAX_SOURCE_ID_LEN: usize = 64;
 
-impl fmt::Display for ConditionalWriteMode {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            Self::Auto => f.write_str("auto"),
-            Self::Require => f.write_str("require"),
-            Self::Off => f.write_str("off"),
-        }
-    }
-}
-
-impl FromStr for ConditionalWriteMode {
-    type Err = CoreError;
-
-    fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_lowercase().as_str() {
-            "auto" => Ok(Self::Auto),
-            "require" => Ok(Self::Require),
-            "off" => Ok(Self::Off),
-            _ => Err(CoreError::Config),
-        }
-    }
-}
-
-/// S3 endpoint and credential configuration.
-///
-/// The [`fmt::Debug`] implementation redacts `secret_access_key` as
-/// `"[REDACTED]"` whenever it is non-empty.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct S3Config {
-    /// S3 endpoint URL.
-    pub endpoint: String,
-    /// Bucket name.
-    pub bucket: String,
-    /// S3 region.
-    pub region: String,
-    /// Access key ID (empty means unsigned dev mode).
-    pub access_key_id: String,
-    /// Secret access key (empty means unsigned dev mode).
-    #[serde(skip_serializing)]
-    pub secret_access_key: String,
-    /// Conditional write mode.
-    pub conditional_writes: ConditionalWriteMode,
-}
-
-impl S3Config {
-    /// Validate S3 configuration invariants.
-    pub fn validate(&self) -> CoreResult<()> {
-        validate_endpoint(&self.endpoint)
-    }
-}
-
-/// Validate an S3 endpoint URL, rejecting embedded credentials.
-///
-/// Endpoints of the form `https://user:password@host:8333` are rejected;
-/// credentials must be supplied through the dedicated access key fields.
-pub fn validate_endpoint(endpoint: &str) -> CoreResult<()> {
-    let trimmed = endpoint.trim();
-    if trimmed.is_empty() {
-        return Err(CoreError::Config);
-    }
-    let authority = match trimmed.split_once("://") {
-        Some((_, rest)) => rest,
-        None => trimmed,
-    };
-    let authority = authority.split(['/', '?', '#']).next().unwrap_or("");
-    if authority.contains('@') {
-        return Err(CoreError::Config);
-    }
-    Ok(())
-}
-
-impl Default for S3Config {
-    fn default() -> Self {
-        Self {
-            endpoint: "http://127.0.0.1:8333".to_string(),
-            bucket: "snowstor".to_string(),
-            region: "us-east-1".to_string(),
-            access_key_id: String::new(),
-            secret_access_key: String::new(),
-            conditional_writes: ConditionalWriteMode::Auto,
-        }
-    }
-}
-
-impl fmt::Debug for S3Config {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let secret = if self.secret_access_key.is_empty() {
-            ""
-        } else {
-            "[REDACTED]"
-        };
-        f.debug_struct("S3Config")
-            .field("endpoint", &self.endpoint)
-            .field("bucket", &self.bucket)
-            .field("region", &self.region)
-            .field("access_key_id", &self.access_key_id)
-            .field("secret_access_key", &secret)
-            .field("conditional_writes", &self.conditional_writes)
-            .finish()
-    }
-}
-
-const DEFAULT_MAX_JSON_BODY_BYTES: usize = 32 * 1024 * 1024;
-const DEFAULT_MAX_BLOB_BYTES: u64 = 64 * 1024 * 1024 * 1024;
-const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 300;
-
-fn default_max_json_body_bytes() -> usize {
-    DEFAULT_MAX_JSON_BODY_BYTES
-}
-
-fn default_max_blob_bytes() -> u64 {
-    DEFAULT_MAX_BLOB_BYTES
-}
-
-fn default_request_timeout_secs() -> u64 {
-    DEFAULT_REQUEST_TIMEOUT_SECS
-}
-
-/// HTTP/HTTPS listener, TLS, and request safety-limit configuration.
+/// Plain HTTP listener configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ServerConfig {
-    /// Plaintext HTTP/1.1 + h2c bind address.
+    /// Plain HTTP bind address (default `127.0.0.1:8080`).
     pub http_bind: String,
-    /// HTTPS (HTTP/1.1, HTTP/2 ALPN, HTTP/3 QUIC) bind address.
-    pub tls_bind: String,
-    /// Optional TLS certificate path; `None` uses an auto self-signed cert.
-    pub tls_cert_path: Option<PathBuf>,
-    /// Optional TLS private key path; `None` uses an auto self-signed cert.
-    pub tls_key_path: Option<PathBuf>,
-    /// Maximum accepted JSON request body size in bytes (default 32 MiB).
-    #[serde(default = "default_max_json_body_bytes")]
-    pub max_json_body_bytes: usize,
-    /// Maximum accepted blob size in bytes (default 64 GiB).
-    #[serde(default = "default_max_blob_bytes")]
-    pub max_blob_bytes: u64,
-    /// Maximum request handling time in seconds (default 300).
-    #[serde(default = "default_request_timeout_secs")]
-    pub request_timeout_secs: u64,
 }
 
 impl Default for ServerConfig {
     fn default() -> Self {
         Self {
-            http_bind: "[::]:8080".to_string(),
-            tls_bind: "[::]:8443".to_string(),
-            tls_cert_path: None,
-            tls_key_path: None,
-            max_json_body_bytes: DEFAULT_MAX_JSON_BODY_BYTES,
-            max_blob_bytes: DEFAULT_MAX_BLOB_BYTES,
-            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            http_bind: DEFAULT_HTTP_BIND.to_string(),
         }
     }
 }
 
-/// Mark-and-sweep garbage collection configuration.
+/// Data root and authoritative SQLite database paths.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PathsConfig {
+    /// Root directory holding `blobs/`, `staging/`, and the DB.
+    pub data_root: PathBuf,
+    /// Authoritative SQLite database path.
+    pub sqlite_path: PathBuf,
+}
+
+impl Default for PathsConfig {
+    fn default() -> Self {
+        let data_root = PathBuf::from(DEFAULT_DATA_ROOT);
+        let sqlite_path = data_root.join(DEFAULT_SQLITE_FILE);
+        Self {
+            data_root,
+            sqlite_path,
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawPathsConfig {
+    data_root: Option<PathBuf>,
+    sqlite_path: Option<PathBuf>,
+}
+
+impl<'de> Deserialize<'de> for PathsConfig {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let raw = RawPathsConfig::deserialize(deserializer)?;
+        let data_root = raw
+            .data_root
+            .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_ROOT));
+        let sqlite_path = raw
+            .sqlite_path
+            .unwrap_or_else(|| data_root.join(DEFAULT_SQLITE_FILE));
+        Ok(Self {
+            data_root,
+            sqlite_path,
+        })
+    }
+}
+
+/// Garbage-collection configuration.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GcConfig {
-    /// Grace period protecting recently uploaded unmarked objects (default 24h).
-    pub grace_period_secs: u64,
+    /// Whether GC is enabled on this node.
+    pub enabled: bool,
+    /// Grace period before orphan entities may be pruned.
+    pub orphan_grace_secs: u64,
+    /// Grace period protecting active staging uploads from blob GC.
+    pub staging_grace_secs: u64,
 }
 
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
-            grace_period_secs: 86_400,
+            enabled: true,
+            orphan_grace_secs: DEFAULT_ORPHAN_GRACE_SECS,
+            staging_grace_secs: DEFAULT_STAGING_GRACE_SECS,
         }
     }
 }
 
-/// `SnowFlake` versioned history retention configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct FlakeConfig {
-    /// Number of most recent flake history snapshots to retain (default 20).
-    pub history_retention: usize,
-}
-
-impl Default for FlakeConfig {
-    fn default() -> Self {
-        Self {
-            history_retention: 20,
-        }
-    }
-}
-
-/// Local SQLite sidecar configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct SidecarConfig {
-    /// Path to the local sidecar SQLite database.
-    pub sqlite_path: PathBuf,
-}
-
-impl Default for SidecarConfig {
-    fn default() -> Self {
-        Self {
-            sqlite_path: PathBuf::from("./snowstor-sidecar.sqlite"),
-        }
-    }
-}
-
-/// Phase 2+ SeaweedFS S3 Vector Buckets placeholder configuration.
+/// AI semantic search configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct VectorBucketConfig {
-    /// Whether vector storage integration is enabled (reserved for Phase 2+).
-    pub enabled: bool,
-    /// Optional vector service endpoint.
-    pub endpoint: Option<String>,
-    /// Optional vector bucket/index name.
-    pub bucket: Option<String>,
-    /// Optional embedding dimension placeholder.
-    pub dimension: Option<usize>,
+pub struct AiConfig {
+    /// Optional path to an external `sqlite-vec` loadable extension.
+    pub sqlite_vec_path: Option<PathBuf>,
+}
+
+/// How a local directory source is consumed by the ingester.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SourceMode {
+    /// Syncthing `Send & Receive` dropzone: files are deleted after a
+    /// successful SQLite commit.
+    Dropzone,
+    /// Syncthing `Receive Only` mirror: source files are never modified or
+    /// deleted.
+    Mirror,
+}
+
+impl Default for SourceMode {
+    fn default() -> Self {
+        Self::Dropzone
+    }
+}
+
+impl SourceMode {
+    /// Return the lowercase mode name used in configuration.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Dropzone => "dropzone",
+            Self::Mirror => "mirror",
+        }
+    }
+}
+
+impl fmt::Display for SourceMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for SourceMode {
+    type Err = CoreError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "dropzone" => Ok(Self::Dropzone),
+            "mirror" => Ok(Self::Mirror),
+            _ => Err(CoreError::Config),
+        }
+    }
+}
+
+fn default_source_host() -> String {
+    DEFAULT_SOURCE_HOST.to_string()
+}
+
+fn default_cooldown_secs() -> u64 {
+    DEFAULT_COOLDOWN_SECS
+}
+
+fn default_batch_max_files() -> u64 {
+    DEFAULT_BATCH_MAX_FILES
+}
+
+fn default_batch_max_bytes() -> u64 {
+    DEFAULT_BATCH_MAX_BYTES
+}
+
+/// A local directory source (dropzone or mirror) configured via `[[sources]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceConfig {
+    /// Unique source identifier matching `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+    pub id: String,
+    /// Dropzone or mirror consumption mode.
+    pub mode: SourceMode,
+    /// Target read-only tree name for ingested entries.
+    pub tree: String,
+    /// Local filesystem directory to scan.
+    pub path: PathBuf,
+    /// Host label recorded in `ingest_clues.source_host` (default `local`).
+    #[serde(default = "default_source_host")]
+    pub source_host: String,
+    /// Dropzone stability cooldown in seconds (default 10; may be 0).
+    #[serde(default = "default_cooldown_secs")]
+    pub cooldown_secs: u64,
+    /// Maximum files per ingestion batch (default 500).
+    #[serde(default = "default_batch_max_files")]
+    pub batch_max_files: u64,
+    /// Maximum bytes per ingestion batch (default 128 MiB).
+    #[serde(default = "default_batch_max_bytes")]
+    pub batch_max_bytes: u64,
+}
+
+/// Local ingestion loop configuration (`[ingest]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct IngestConfig {
+    /// `snow watch` polling interval in seconds (default 5).
+    pub poll_interval_secs: u64,
+}
+
+impl Default for IngestConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_secs: DEFAULT_POLL_INTERVAL_SECS,
+        }
+    }
 }
 
 /// Top-level SnowStor application configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
-#[serde(default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppConfig {
-    /// S3 storage configuration.
-    pub s3: S3Config,
-    /// Server listener and TLS configuration.
+    /// Plain HTTP listener configuration.
     pub server: ServerConfig,
-    /// Garbage collection configuration.
+    /// Data root and SQLite database paths.
+    pub paths: PathsConfig,
+    /// GC configuration.
     pub gc: GcConfig,
-    /// Flake history configuration.
-    pub flake: FlakeConfig,
-    /// Local SQLite sidecar configuration.
-    pub sidecar: SidecarConfig,
-    /// Phase 2+ vector bucket placeholder configuration.
-    pub vector: VectorBucketConfig,
+    /// Local ingestion loop configuration.
+    pub ingest: IngestConfig,
+    /// Local directory sources in configuration order.
+    pub sources: Vec<SourceConfig>,
+    /// AI semantic search configuration.
+    pub ai: AiConfig,
 }
 
-/// CLI flag overrides applied after TOML and environment variables.
-///
-/// Fields left as `None` fall back to `SNOWSTOR_*` environment variables (if
-/// present) and then the TOML/default value. Overridden fields ignore their
-/// corresponding environment variable entirely so a valid CLI flag wins over
-/// an invalid or stale env value.
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            server: ServerConfig::default(),
+            paths: PathsConfig::default(),
+            gc: GcConfig::default(),
+            ingest: IngestConfig::default(),
+            sources: Vec::new(),
+            ai: AiConfig::default(),
+        }
+    }
+}
+
+/// Non-sensitive CLI flag overrides applied after TOML and environment
+/// variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct CliConfigOverrides {
-    /// Override `s3.endpoint`.
-    pub s3_endpoint: Option<String>,
-    /// Override `s3.bucket`.
-    pub s3_bucket: Option<String>,
-    /// Override `s3.region`.
-    pub s3_region: Option<String>,
-    /// Override `s3.conditional_writes`.
-    pub conditional_writes: Option<ConditionalWriteMode>,
+    /// Override `paths.data_root`.
+    pub data_root: Option<PathBuf>,
+    /// Override `paths.sqlite_path`.
+    pub sqlite_path: Option<PathBuf>,
     /// Override `server.http_bind`.
     pub http_bind: Option<String>,
-    /// Override `server.tls_bind`.
-    pub tls_bind: Option<String>,
-    /// Override `server.tls_cert_path`.
-    pub tls_cert_path: Option<PathBuf>,
-    /// Override `server.tls_key_path`.
-    pub tls_key_path: Option<PathBuf>,
-    /// Override `gc.grace_period_secs`.
-    pub gc_grace_period_secs: Option<u64>,
-    /// Override `flake.history_retention`.
-    pub flake_history_retention: Option<usize>,
-    /// Override `sidecar.sqlite_path`.
-    pub sqlite_path: Option<PathBuf>,
+    /// Override `gc.orphan_grace_secs`.
+    pub orphan_grace_secs: Option<u64>,
+    /// Override `gc.staging_grace_secs`.
+    pub staging_grace_secs: Option<u64>,
+    /// Override `gc.enabled`.
+    pub gc_enabled: Option<bool>,
+    /// Override `ai.sqlite_vec_path`.
+    pub sqlite_vec_path: Option<PathBuf>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawAppConfig {
+    server: RawServerConfig,
+    paths: RawPathsConfig,
+    gc: RawGcConfig,
+    ingest: RawIngestConfig,
+    sources: Vec<RawSourceConfig>,
+    ai: RawAiConfig,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawServerConfig {
+    http_bind: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawGcConfig {
+    enabled: Option<bool>,
+    orphan_grace_secs: Option<u64>,
+    staging_grace_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawIngestConfig {
+    poll_interval_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawSourceConfig {
+    id: Option<String>,
+    mode: Option<SourceMode>,
+    tree: Option<String>,
+    path: Option<PathBuf>,
+    source_host: Option<String>,
+    cooldown_secs: Option<u64>,
+    batch_max_files: Option<u64>,
+    batch_max_bytes: Option<u64>,
+}
+
+impl RawSourceConfig {
+    fn into_source(self) -> SourceConfig {
+        SourceConfig {
+            id: self.id.unwrap_or_default(),
+            mode: self.mode.unwrap_or_default(),
+            tree: self.tree.unwrap_or_default(),
+            path: self.path.unwrap_or_default(),
+            source_host: self
+                .source_host
+                .unwrap_or_else(|| DEFAULT_SOURCE_HOST.to_string()),
+            cooldown_secs: self.cooldown_secs.unwrap_or(DEFAULT_COOLDOWN_SECS),
+            batch_max_files: self.batch_max_files.unwrap_or(DEFAULT_BATCH_MAX_FILES),
+            batch_max_bytes: self.batch_max_bytes.unwrap_or(DEFAULT_BATCH_MAX_BYTES),
+        }
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+struct RawAiConfig {
+    sqlite_vec_path: Option<PathBuf>,
 }
 
 impl AppConfig {
-    /// Load configuration applying defaults -> TOML file -> `SNOWSTOR_*` env vars.
+    /// Load configuration from an optional TOML file path and `SNOWSTOR_*`
+    /// environment variables.
+    ///
+    /// When `config_path` is `None`, `SNOWSTOR_CONFIG` (if non-empty) selects
+    /// the TOML file. Precedence is `env > TOML > default`.
     pub fn load(config_path: Option<&Path>) -> CoreResult<Self> {
         Self::load_with_overrides(config_path, &CliConfigOverrides::default())
     }
 
-    /// Load configuration applying defaults -> TOML file -> `SNOWSTOR_*` env
-    /// vars -> CLI overrides, validating only the final merged configuration.
-    ///
-    /// Environment variables for fields explicitly overridden by `overrides`
-    /// are skipped entirely, so an invalid env value for a field supplied on
-    /// the command line cannot fail loading. After overrides are applied the
-    /// final configuration is validated with [`AppConfig::validate`].
+    /// Load configuration applying defaults, TOML, environment variables, and
+    /// non-sensitive CLI overrides in `CLI > env > TOML > default` order.
     pub fn load_with_overrides(
         config_path: Option<&Path>,
         overrides: &CliConfigOverrides,
     ) -> CoreResult<Self> {
-        let mut config = match config_path {
-            Some(path) => {
-                let contents = std::fs::read_to_string(path).map_err(|_| CoreError::Config)?;
-                toml::from_str::<AppConfig>(&contents).map_err(|_| CoreError::Config)?
-            }
-            None => AppConfig::default(),
+        let resolved_path = match config_path {
+            Some(path) => Some(path.to_path_buf()),
+            None => match env_var("SNOWSTOR_CONFIG")? {
+                Some(value) if !value.is_empty() => Some(PathBuf::from(value)),
+                _ => None,
+            },
         };
-        config.apply_env_with_overrides(overrides)?;
-        config.apply_overrides(overrides);
+
+        let raw = match resolved_path {
+            Some(path) => {
+                let contents = std::fs::read_to_string(&path).map_err(|_| CoreError::Config)?;
+                toml::from_str::<RawAppConfig>(&contents).map_err(|_| CoreError::Config)?
+            }
+            None => RawAppConfig::default(),
+        };
+
+        let config = Self::merge(raw, overrides)?;
         config.validate()?;
         Ok(config)
     }
 
-    /// Validate the merged configuration.
+    fn merge(raw: RawAppConfig, overrides: &CliConfigOverrides) -> CoreResult<Self> {
+        let http_bind = resolve_string(
+            overrides.http_bind.as_ref(),
+            "SNOWSTOR_HTTP_BIND",
+            raw.server.http_bind,
+            || DEFAULT_HTTP_BIND.to_string(),
+        )?;
+
+        let data_root = if let Some(value) = &overrides.data_root {
+            value.clone()
+        } else if let Some(value) = env_var("SNOWSTOR_DATA_ROOT")? {
+            PathBuf::from(value)
+        } else {
+            raw.paths
+                .data_root
+                .unwrap_or_else(|| PathBuf::from(DEFAULT_DATA_ROOT))
+        };
+
+        let sqlite_path = if let Some(value) = &overrides.sqlite_path {
+            value.clone()
+        } else if let Some(value) = env_var("SNOWSTOR_SQLITE_PATH")? {
+            PathBuf::from(value)
+        } else {
+            raw.paths
+                .sqlite_path
+                .unwrap_or_else(|| data_root.join(DEFAULT_SQLITE_FILE))
+        };
+
+        let gc_enabled = resolve_parsed(
+            overrides.gc_enabled,
+            "SNOWSTOR_GC_ENABLED",
+            raw.gc.enabled,
+            true,
+            parse_bool,
+        )?;
+        let orphan_grace_secs = resolve_parsed(
+            overrides.orphan_grace_secs,
+            "SNOWSTOR_ORPHAN_GRACE_SECS",
+            raw.gc.orphan_grace_secs,
+            DEFAULT_ORPHAN_GRACE_SECS,
+            parse_u64,
+        )?;
+        let staging_grace_secs = resolve_parsed(
+            overrides.staging_grace_secs,
+            "SNOWSTOR_STAGING_GRACE_SECS",
+            raw.gc.staging_grace_secs,
+            DEFAULT_STAGING_GRACE_SECS,
+            parse_u64,
+        )?;
+
+        let poll_interval_secs = resolve_parsed(
+            None::<u64>,
+            "SNOWSTOR_POLL_INTERVAL_SECS",
+            raw.ingest.poll_interval_secs,
+            DEFAULT_POLL_INTERVAL_SECS,
+            parse_u64,
+        )?;
+
+        let sqlite_vec_path = if let Some(value) = &overrides.sqlite_vec_path {
+            Some(value.clone())
+        } else if let Some(value) = env_var("SNOWSTOR_SQLITE_VEC_PATH")? {
+            if value.is_empty() {
+                None
+            } else {
+                Some(PathBuf::from(value))
+            }
+        } else {
+            raw.ai
+                .sqlite_vec_path
+                .filter(|path| !path.as_os_str().is_empty())
+        };
+
+        let sources = raw
+            .sources
+            .into_iter()
+            .map(RawSourceConfig::into_source)
+            .collect();
+
+        Ok(Self {
+            server: ServerConfig { http_bind },
+            paths: PathsConfig {
+                data_root,
+                sqlite_path,
+            },
+            gc: GcConfig {
+                enabled: gc_enabled,
+                orphan_grace_secs,
+                staging_grace_secs,
+            },
+            ingest: IngestConfig { poll_interval_secs },
+            sources,
+            ai: AiConfig { sqlite_vec_path },
+        })
+    }
+
+    /// Validate structural configuration invariants.
     pub fn validate(&self) -> CoreResult<()> {
-        self.s3.validate()
-    }
+        if self.server.http_bind.trim().is_empty() {
+            return Err(CoreError::Config);
+        }
+        if self.paths.data_root.as_os_str().is_empty() {
+            return Err(CoreError::Config);
+        }
+        if self.paths.sqlite_path.as_os_str().is_empty() {
+            return Err(CoreError::Config);
+        }
+        if self.ingest.poll_interval_secs < 1 {
+            return Err(CoreError::Config);
+        }
 
-    /// Apply CLI overrides to this config.
-    pub fn apply_overrides(&mut self, overrides: &CliConfigOverrides) {
-        if let Some(value) = &overrides.s3_endpoint {
-            self.s3.endpoint = value.clone();
-        }
-        if let Some(value) = &overrides.s3_bucket {
-            self.s3.bucket = value.clone();
-        }
-        if let Some(value) = &overrides.s3_region {
-            self.s3.region = value.clone();
-        }
-        if let Some(value) = overrides.conditional_writes {
-            self.s3.conditional_writes = value;
-        }
-        if let Some(value) = &overrides.http_bind {
-            self.server.http_bind = value.clone();
-        }
-        if let Some(value) = &overrides.tls_bind {
-            self.server.tls_bind = value.clone();
-        }
-        if let Some(value) = &overrides.tls_cert_path {
-            self.server.tls_cert_path = Some(value.clone());
-        }
-        if let Some(value) = &overrides.tls_key_path {
-            self.server.tls_key_path = Some(value.clone());
-        }
-        if let Some(value) = overrides.gc_grace_period_secs {
-            self.gc.grace_period_secs = value;
-        }
-        if let Some(value) = overrides.flake_history_retention {
-            self.flake.history_retention = value;
-        }
-        if let Some(value) = &overrides.sqlite_path {
-            self.sidecar.sqlite_path = value.clone();
-        }
-    }
-
-    /// Apply `SNOWSTOR_*` environment variable overrides to this config.
-    pub fn apply_env(&mut self) -> CoreResult<()> {
-        self.apply_env_with_overrides(&CliConfigOverrides::default())?;
-        self.validate()
-    }
-
-    /// Apply `SNOWSTOR_*` environment variables except for fields overridden by
-    /// `overrides`.
-    fn apply_env_with_overrides(&mut self, overrides: &CliConfigOverrides) -> CoreResult<()> {
-        if overrides.s3_endpoint.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_S3_ENDPOINT")? {
-                self.s3.endpoint = value;
+        let mut seen_ids = HashSet::new();
+        for source in &self.sources {
+            if !validate_source_id(&source.id) {
+                return Err(CoreError::Config);
             }
-        }
-        if overrides.s3_bucket.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_S3_BUCKET")? {
-                self.s3.bucket = value;
+            if !seen_ids.insert(source.id.as_str()) {
+                return Err(CoreError::Config);
             }
-        }
-        if overrides.s3_region.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_S3_REGION")? {
-                self.s3.region = value;
+            if source.path.as_os_str().is_empty() {
+                return Err(CoreError::Config);
             }
-        }
-        if let Some(value) = env_var("SNOWSTOR_S3_ACCESS_KEY")? {
-            self.s3.access_key_id = value;
-        }
-        if let Some(value) = env_var("SNOWSTOR_S3_SECRET_KEY")? {
-            self.s3.secret_access_key = value;
-        }
-        if overrides.conditional_writes.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_S3_CONDITIONAL_WRITES")? {
-                self.s3.conditional_writes = value.parse::<ConditionalWriteMode>()?;
+            validate_tree_name(&source.tree)?;
+            if source.batch_max_files < 1 {
+                return Err(CoreError::Config);
             }
-        }
-        if overrides.http_bind.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_HTTP_BIND")? {
-                self.server.http_bind = value;
+            if source.batch_max_bytes < 1 {
+                return Err(CoreError::Config);
             }
-        }
-        if overrides.tls_bind.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_TLS_BIND")? {
-                self.server.tls_bind = value;
-            }
-        }
-        if overrides.tls_cert_path.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_TLS_CERT_PATH")? {
-                self.server.tls_cert_path = if value.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                };
-            }
-        }
-        if overrides.tls_key_path.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_TLS_KEY_PATH")? {
-                self.server.tls_key_path = if value.is_empty() {
-                    None
-                } else {
-                    Some(PathBuf::from(value))
-                };
-            }
-        }
-        if overrides.gc_grace_period_secs.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_GC_GRACE_PERIOD_SECS")? {
-                self.gc.grace_period_secs = value.parse::<u64>().map_err(|_| CoreError::Config)?;
-            }
-        }
-        if overrides.flake_history_retention.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_FLAKE_HISTORY_RETENTION")? {
-                self.flake.history_retention =
-                    value.parse::<usize>().map_err(|_| CoreError::Config)?;
-            }
-        }
-        if overrides.sqlite_path.is_none() {
-            if let Some(value) = env_var("SNOWSTOR_SQLITE_PATH")? {
-                self.sidecar.sqlite_path = PathBuf::from(value);
-            }
-        }
-        if let Some(value) = env_var("SNOWSTOR_MAX_JSON_BODY_BYTES")? {
-            self.server.max_json_body_bytes =
-                value.parse::<usize>().map_err(|_| CoreError::Config)?;
-        }
-        if let Some(value) = env_var("SNOWSTOR_MAX_BLOB_BYTES")? {
-            self.server.max_blob_bytes = value.parse::<u64>().map_err(|_| CoreError::Config)?;
-        }
-        if let Some(value) = env_var("SNOWSTOR_REQUEST_TIMEOUT_SECS")? {
-            self.server.request_timeout_secs =
-                value.parse::<u64>().map_err(|_| CoreError::Config)?;
         }
         Ok(())
     }
+}
+
+/// Validate a source identifier against `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`.
+fn validate_source_id(id: &str) -> bool {
+    let bytes = id.as_bytes();
+    if bytes.is_empty() || bytes.len() > MAX_SOURCE_ID_LEN {
+        return false;
+    }
+    let first = bytes[0];
+    if !first.is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes[1..]
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
+}
+
+fn resolve_string(
+    cli: Option<&String>,
+    env_name: &str,
+    toml: Option<String>,
+    default: impl FnOnce() -> String,
+) -> CoreResult<String> {
+    if let Some(value) = cli {
+        return Ok(value.clone());
+    }
+    if let Some(value) = env_var(env_name)? {
+        return Ok(value);
+    }
+    Ok(toml.unwrap_or_else(default))
+}
+
+fn resolve_parsed<T, F>(
+    cli: Option<T>,
+    env_name: &str,
+    toml: Option<T>,
+    default: T,
+    parse: F,
+) -> CoreResult<T>
+where
+    F: FnOnce(&str) -> CoreResult<T>,
+{
+    if let Some(value) = cli {
+        return Ok(value);
+    }
+    if let Some(raw) = env_var(env_name)? {
+        return parse(raw.trim());
+    }
+    Ok(toml.unwrap_or(default))
+}
+
+fn parse_bool(value: &str) -> CoreResult<bool> {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" | "on" => Ok(true),
+        "false" | "0" | "no" | "off" => Ok(false),
+        _ => Err(CoreError::Config),
+    }
+}
+
+fn parse_u64(value: &str) -> CoreResult<u64> {
+    value.trim().parse::<u64>().map_err(|_| CoreError::Config)
 }
 
 fn env_var(name: &str) -> CoreResult<Option<String>> {
@@ -473,23 +596,16 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    const ENV_NAMES: [&str; 16] = [
-        "SNOWSTOR_S3_ENDPOINT",
-        "SNOWSTOR_S3_BUCKET",
-        "SNOWSTOR_S3_REGION",
-        "SNOWSTOR_S3_ACCESS_KEY",
-        "SNOWSTOR_S3_SECRET_KEY",
-        "SNOWSTOR_S3_CONDITIONAL_WRITES",
-        "SNOWSTOR_HTTP_BIND",
-        "SNOWSTOR_TLS_BIND",
-        "SNOWSTOR_TLS_CERT_PATH",
-        "SNOWSTOR_TLS_KEY_PATH",
-        "SNOWSTOR_GC_GRACE_PERIOD_SECS",
-        "SNOWSTOR_FLAKE_HISTORY_RETENTION",
+    const ENV_NAMES: [&str; 9] = [
+        "SNOWSTOR_CONFIG",
+        "SNOWSTOR_DATA_ROOT",
         "SNOWSTOR_SQLITE_PATH",
-        "SNOWSTOR_MAX_JSON_BODY_BYTES",
-        "SNOWSTOR_MAX_BLOB_BYTES",
-        "SNOWSTOR_REQUEST_TIMEOUT_SECS",
+        "SNOWSTOR_HTTP_BIND",
+        "SNOWSTOR_ORPHAN_GRACE_SECS",
+        "SNOWSTOR_STAGING_GRACE_SECS",
+        "SNOWSTOR_GC_ENABLED",
+        "SNOWSTOR_POLL_INTERVAL_SECS",
+        "SNOWSTOR_SQLITE_VEC_PATH",
     ];
 
     fn clear_env() {
@@ -498,389 +614,510 @@ mod tests {
         }
     }
 
+    fn with_clean_env<T>(f: impl FnOnce() -> T) -> T {
+        let _guard = ENV_LOCK
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        clear_env();
+        let result = f();
+        clear_env();
+        result
+    }
+
+    fn write_config(dir: &tempfile::TempDir, contents: &str) -> PathBuf {
+        let path = dir.path().join("snowstor.toml");
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    fn sample_source(id: &str) -> SourceConfig {
+        SourceConfig {
+            id: id.to_string(),
+            mode: SourceMode::Dropzone,
+            tree: "main".to_string(),
+            path: PathBuf::from("/srv/dropzone"),
+            source_host: DEFAULT_SOURCE_HOST.to_string(),
+            cooldown_secs: DEFAULT_COOLDOWN_SECS,
+            batch_max_files: DEFAULT_BATCH_MAX_FILES,
+            batch_max_bytes: DEFAULT_BATCH_MAX_BYTES,
+        }
+    }
+
     #[test]
     fn defaults_match_specification() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
+        with_clean_env(|| {
+            let config = AppConfig::load(None).unwrap();
+            assert_eq!(config, AppConfig::default());
+            assert_eq!(config.server.http_bind, "127.0.0.1:8080");
+            assert_eq!(config.paths.data_root, PathBuf::from("./snowstor-data"));
+            assert_eq!(
+                config.paths.sqlite_path,
+                PathBuf::from("./snowstor-data/snowstor.sqlite")
+            );
+            assert!(config.gc.enabled);
+            assert_eq!(config.gc.orphan_grace_secs, 604_800);
+            assert_eq!(config.gc.staging_grace_secs, 604_800);
+            assert_eq!(config.ingest.poll_interval_secs, 5);
+            assert!(config.sources.is_empty());
+            assert_eq!(config.ai.sqlite_vec_path, None);
+            assert_eq!(config.validate(), Ok(()));
 
-        let config = AppConfig::load(None).unwrap();
-        assert_eq!(config.s3.endpoint, "http://127.0.0.1:8333");
-        assert_eq!(config.s3.bucket, "snowstor");
-        assert_eq!(config.s3.region, "us-east-1");
-        assert_eq!(config.s3.access_key_id, "");
-        assert_eq!(config.s3.secret_access_key, "");
-        assert_eq!(config.s3.conditional_writes, ConditionalWriteMode::Auto);
-        assert_eq!(config.server.http_bind, "[::]:8080");
-        assert_eq!(config.server.tls_bind, "[::]:8443");
-        assert_eq!(config.server.tls_cert_path, None);
-        assert_eq!(config.server.tls_key_path, None);
-        assert_eq!(config.server.max_json_body_bytes, 32 * 1024 * 1024);
-        assert_eq!(config.server.max_blob_bytes, 64 * 1024 * 1024 * 1024);
-        assert_eq!(config.server.request_timeout_secs, 300);
-        assert_eq!(config.gc.grace_period_secs, 86_400);
-        assert_eq!(config.flake.history_retention, 20);
-        assert_eq!(
-            config.sidecar.sqlite_path,
-            PathBuf::from("./snowstor-sidecar.sqlite")
-        );
-        assert!(!config.vector.enabled);
-        clear_env();
+            assert_eq!(SourceMode::default(), SourceMode::Dropzone);
+            assert_eq!(SourceMode::Dropzone.as_str(), "dropzone");
+            assert_eq!(SourceMode::Mirror.as_str(), "mirror");
+            assert_eq!("dropzone".parse::<SourceMode>().unwrap(), SourceMode::Dropzone);
+            assert_eq!(" MIRROR ".parse::<SourceMode>().unwrap(), SourceMode::Mirror);
+            assert_eq!("other".parse::<SourceMode>(), Err(CoreError::Config));
+            assert_eq!(
+                serde_json::to_string(&SourceMode::Dropzone).unwrap(),
+                "\"dropzone\""
+            );
+            assert_eq!(
+                serde_json::from_str::<SourceMode>("\"mirror\"").unwrap(),
+                SourceMode::Mirror
+            );
+            assert!(serde_json::from_str::<SourceMode>("\"invalid\"").is_err());
+        });
     }
 
     #[test]
-    fn loads_toml_and_env_overrides_toml() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-
-        let path =
-            std::env::temp_dir().join(format!("snowstor-core-config-{}.toml", std::process::id()));
-        let toml = r#"
-[s3]
-endpoint = "http://example.test:8333"
-bucket = "toml-bucket"
-region = "eu-west-1"
-access_key_id = "toml-access"
-secret_access_key = "toml-secret"
-conditional_writes = "require"
-
+    fn loads_toml_and_derives_sqlite_path_from_data_root() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(
+                &dir,
+                r#"
 [server]
-http_bind = "127.0.0.1:9000"
-tls_bind = "127.0.0.1:9443"
-tls_cert_path = "/tmp/cert.pem"
-tls_key_path = "/tmp/key.pem"
-max_json_body_bytes = 1048576
-max_blob_bytes = 2147483648
-request_timeout_secs = 60
+http_bind = "0.0.0.0:18080"
+
+[paths]
+data_root = "/srv/snowstor"
 
 [gc]
-grace_period_secs = 3600
+enabled = false
+orphan_grace_secs = 456
+staging_grace_secs = 789
 
-[flake]
-history_retention = 5
+[ingest]
+poll_interval_secs = 30
 
-[sidecar]
-sqlite_path = "/tmp/sidecar.sqlite"
+[[sources]]
+id = "dropzone-main"
+mode = "dropzone"
+tree = "main"
+path = "/srv/dropzone"
+source_host = "az1"
+cooldown_secs = 3
+batch_max_files = 100
+batch_max_bytes = 1048576
 
-[vector]
+[[sources]]
+id = "Mirror_2"
+mode = "mirror"
+tree = "photos"
+path = "/srv/mirror"
+
+[ai]
+sqlite_vec_path = "/opt/sqlite-vec/vec0.so"
+"#,
+            );
+
+            let config = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!(config.server.http_bind, "0.0.0.0:18080");
+            assert_eq!(config.paths.data_root, PathBuf::from("/srv/snowstor"));
+            assert_eq!(
+                config.paths.sqlite_path,
+                PathBuf::from("/srv/snowstor/snowstor.sqlite")
+            );
+            assert!(!config.gc.enabled);
+            assert_eq!(config.gc.orphan_grace_secs, 456);
+            assert_eq!(config.gc.staging_grace_secs, 789);
+            assert_eq!(config.ingest.poll_interval_secs, 30);
+            assert_eq!(
+                config.ai.sqlite_vec_path,
+                Some(PathBuf::from("/opt/sqlite-vec/vec0.so"))
+            );
+
+            assert_eq!(config.sources.len(), 2);
+            assert_eq!(
+                config.sources[0],
+                SourceConfig {
+                    id: "dropzone-main".to_string(),
+                    mode: SourceMode::Dropzone,
+                    tree: "main".to_string(),
+                    path: PathBuf::from("/srv/dropzone"),
+                    source_host: "az1".to_string(),
+                    cooldown_secs: 3,
+                    batch_max_files: 100,
+                    batch_max_bytes: 1_048_576,
+                }
+            );
+            assert_eq!(
+                config.sources[1],
+                SourceConfig {
+                    id: "Mirror_2".to_string(),
+                    mode: SourceMode::Mirror,
+                    tree: "photos".to_string(),
+                    path: PathBuf::from("/srv/mirror"),
+                    source_host: "local".to_string(),
+                    cooldown_secs: 10,
+                    batch_max_files: 500,
+                    batch_max_bytes: 134_217_728,
+                }
+            );
+
+            // Partial TOML keeps defaults for omitted fields.
+            let partial = write_config(
+                &dir,
+                r#"
+[gc]
+orphan_grace_secs = 42
+
+[paths]
+data_root = "/data/root"
+"#,
+            );
+            let partial_config = AppConfig::load(Some(&partial)).unwrap();
+            assert_eq!(partial_config.gc.orphan_grace_secs, 42);
+            assert_eq!(partial_config.gc.staging_grace_secs, 604_800);
+            assert!(partial_config.gc.enabled);
+            assert_eq!(partial_config.paths.data_root, PathBuf::from("/data/root"));
+            assert_eq!(
+                partial_config.paths.sqlite_path,
+                PathBuf::from("/data/root/snowstor.sqlite")
+            );
+            assert_eq!(partial_config.server.http_bind, "127.0.0.1:8080");
+            assert_eq!(partial_config.ingest.poll_interval_secs, 5);
+            assert!(partial_config.sources.is_empty());
+            assert_eq!(partial_config.ai.sqlite_vec_path, None);
+        });
+    }
+
+    #[test]
+    fn source_without_mode_defaults_to_dropzone_and_validates() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(
+                &dir,
+                r#"
+[[sources]]
+id = "s1"
+tree = "main"
+path = "/srv/dropzone"
+"#,
+            );
+            let config = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!(config.sources.len(), 1);
+            assert_eq!(config.sources[0].mode, SourceMode::Dropzone);
+            assert_eq!(config.sources[0].source_host, "local");
+            assert_eq!(config.sources[0].cooldown_secs, 10);
+        });
+    }
+
+    #[test]
+    fn explicit_sqlite_path_is_preserved() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(
+                &dir,
+                r#"
+[paths]
+data_root = "/srv/data"
+sqlite_path = "/nvme/meta/snowstor.sqlite"
+"#,
+            );
+            let config = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!(config.paths.data_root, PathBuf::from("/srv/data"));
+            assert_eq!(
+                config.paths.sqlite_path,
+                PathBuf::from("/nvme/meta/snowstor.sqlite")
+            );
+        });
+    }
+
+    #[test]
+    fn env_overrides_toml_and_cli_overrides_env() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(
+                &dir,
+                r#"
+[server]
+http_bind = "127.0.0.1:9000"
+
+[paths]
+data_root = "/toml/data"
+sqlite_path = "/toml/db.sqlite"
+
+[gc]
 enabled = true
-endpoint = "http://127.0.0.1:9001"
-bucket = "vectors"
-dimension = 768
-"#;
-        std::fs::write(&path, toml).unwrap();
+orphan_grace_secs = 20
+staging_grace_secs = 30
 
-        let config = AppConfig::load(Some(&path)).unwrap();
-        assert_eq!(config.s3.endpoint, "http://example.test:8333");
-        assert_eq!(config.s3.bucket, "toml-bucket");
-        assert_eq!(config.s3.region, "eu-west-1");
-        assert_eq!(config.s3.access_key_id, "toml-access");
-        assert_eq!(config.s3.secret_access_key, "toml-secret");
-        let loaded_debug = format!("{config:?}");
-        assert!(loaded_debug.contains("[REDACTED]"));
-        assert!(!loaded_debug.contains("toml-secret"));
-        assert_eq!(config.s3.conditional_writes, ConditionalWriteMode::Require);
-        assert_eq!(config.server.http_bind, "127.0.0.1:9000");
-        assert_eq!(config.server.tls_bind, "127.0.0.1:9443");
-        assert_eq!(
-            config.server.tls_cert_path,
-            Some(PathBuf::from("/tmp/cert.pem"))
-        );
-        assert_eq!(
-            config.server.tls_key_path,
-            Some(PathBuf::from("/tmp/key.pem"))
-        );
-        assert_eq!(config.server.max_json_body_bytes, 1_048_576);
-        assert_eq!(config.server.max_blob_bytes, 2_147_483_648);
-        assert_eq!(config.server.request_timeout_secs, 60);
-        assert_eq!(config.gc.grace_period_secs, 3600);
-        assert_eq!(config.flake.history_retention, 5);
-        assert_eq!(
-            config.sidecar.sqlite_path,
-            PathBuf::from("/tmp/sidecar.sqlite")
-        );
-        assert!(config.vector.enabled);
-        assert_eq!(config.vector.dimension, Some(768));
+[ingest]
+poll_interval_secs = 15
 
-        // Env overrides TOML.
-        std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://env.test:8333");
-        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
-        std::env::set_var("SNOWSTOR_S3_REGION", "ap-south-1");
-        std::env::set_var("SNOWSTOR_S3_ACCESS_KEY", "env-access");
-        std::env::set_var("SNOWSTOR_S3_SECRET_KEY", "env-secret");
-        std::env::set_var("SNOWSTOR_S3_CONDITIONAL_WRITES", "off");
-        std::env::set_var("SNOWSTOR_HTTP_BIND", "0.0.0.0:18080");
-        std::env::set_var("SNOWSTOR_TLS_BIND", "0.0.0.0:18443");
-        std::env::set_var("SNOWSTOR_TLS_CERT_PATH", "/env/cert.pem");
-        std::env::set_var("SNOWSTOR_TLS_KEY_PATH", "/env/key.pem");
-        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "120");
-        std::env::set_var("SNOWSTOR_FLAKE_HISTORY_RETENTION", "7");
-        std::env::set_var("SNOWSTOR_SQLITE_PATH", "/env/sidecar.sqlite");
-        std::env::set_var("SNOWSTOR_MAX_JSON_BODY_BYTES", "4194304");
-        std::env::set_var("SNOWSTOR_MAX_BLOB_BYTES", "8589934592");
-        std::env::set_var("SNOWSTOR_REQUEST_TIMEOUT_SECS", "45");
+[ai]
+sqlite_vec_path = "/toml/vec.so"
+"#,
+            );
 
-        let overridden = AppConfig::load(Some(&path)).unwrap();
-        assert_eq!(overridden.s3.endpoint, "http://env.test:8333");
-        assert_eq!(overridden.s3.bucket, "env-bucket");
-        assert_eq!(overridden.s3.region, "ap-south-1");
-        assert_eq!(overridden.s3.access_key_id, "env-access");
-        assert_eq!(overridden.s3.secret_access_key, "env-secret");
-        assert_eq!(overridden.s3.conditional_writes, ConditionalWriteMode::Off);
-        assert_eq!(overridden.server.http_bind, "0.0.0.0:18080");
-        assert_eq!(overridden.server.tls_bind, "0.0.0.0:18443");
-        assert_eq!(
-            overridden.server.tls_cert_path,
-            Some(PathBuf::from("/env/cert.pem"))
-        );
-        assert_eq!(
-            overridden.server.tls_key_path,
-            Some(PathBuf::from("/env/key.pem"))
-        );
-        assert_eq!(overridden.gc.grace_period_secs, 120);
-        assert_eq!(overridden.flake.history_retention, 7);
-        assert_eq!(
-            overridden.sidecar.sqlite_path,
-            PathBuf::from("/env/sidecar.sqlite")
-        );
-        assert_eq!(overridden.server.max_json_body_bytes, 4_194_304);
-        assert_eq!(overridden.server.max_blob_bytes, 8_589_934_592);
-        assert_eq!(overridden.server.request_timeout_secs, 45);
+            std::env::set_var("SNOWSTOR_HTTP_BIND", "0.0.0.0:18080");
+            std::env::set_var("SNOWSTOR_DATA_ROOT", "/env/data");
+            std::env::set_var("SNOWSTOR_SQLITE_PATH", "/env/db.sqlite");
+            std::env::set_var("SNOWSTOR_ORPHAN_GRACE_SECS", "200");
+            std::env::set_var("SNOWSTOR_STAGING_GRACE_SECS", "300");
+            std::env::set_var("SNOWSTOR_GC_ENABLED", "false");
+            std::env::set_var("SNOWSTOR_POLL_INTERVAL_SECS", "45");
+            std::env::set_var("SNOWSTOR_SQLITE_VEC_PATH", "/env/vec.so");
 
-        // Partial TOML keeps defaults for omitted fields.
-        let partial_path = std::env::temp_dir().join(format!(
-            "snowstor-core-config-partial-{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&partial_path, "[gc]\ngrace_period_secs = 42\n").unwrap();
-        clear_env();
-        let partial = AppConfig::load(Some(&partial_path)).unwrap();
-        assert_eq!(partial.gc.grace_period_secs, 42);
-        assert_eq!(partial.s3.bucket, "snowstor");
-        assert_eq!(partial.flake.history_retention, 20);
-        assert_eq!(partial.server.http_bind, "[::]:8080");
-        assert_eq!(partial.server.max_json_body_bytes, 32 * 1024 * 1024);
-        assert_eq!(partial.server.max_blob_bytes, 64 * 1024 * 1024 * 1024);
-        assert_eq!(partial.server.request_timeout_secs, 300);
+            let config = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!(config.server.http_bind, "0.0.0.0:18080");
+            assert_eq!(config.paths.data_root, PathBuf::from("/env/data"));
+            assert_eq!(config.paths.sqlite_path, PathBuf::from("/env/db.sqlite"));
+            assert_eq!(config.gc.orphan_grace_secs, 200);
+            assert_eq!(config.gc.staging_grace_secs, 300);
+            assert!(!config.gc.enabled);
+            assert_eq!(config.ingest.poll_interval_secs, 45);
+            assert_eq!(
+                config.ai.sqlite_vec_path,
+                Some(PathBuf::from("/env/vec.so"))
+            );
 
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(&partial_path);
-        clear_env();
+            let overrides = CliConfigOverrides {
+                data_root: Some(PathBuf::from("/cli/data")),
+                sqlite_path: Some(PathBuf::from("/cli/db.sqlite")),
+                http_bind: Some("127.0.0.1:28080".to_string()),
+                orphan_grace_secs: Some(222),
+                staging_grace_secs: Some(333),
+                gc_enabled: Some(true),
+                sqlite_vec_path: Some(PathBuf::from("/cli/vec.so")),
+            };
+            let cli = AppConfig::load_with_overrides(Some(&path), &overrides).unwrap();
+            assert_eq!(cli.server.http_bind, "127.0.0.1:28080");
+            assert_eq!(cli.paths.data_root, PathBuf::from("/cli/data"));
+            assert_eq!(cli.paths.sqlite_path, PathBuf::from("/cli/db.sqlite"));
+            assert_eq!(cli.gc.orphan_grace_secs, 222);
+            assert_eq!(cli.gc.staging_grace_secs, 333);
+            assert!(cli.gc.enabled);
+            assert_eq!(cli.ingest.poll_interval_secs, 45);
+            assert_eq!(cli.ai.sqlite_vec_path, Some(PathBuf::from("/cli/vec.so")));
+        });
     }
 
     #[test]
-    fn invalid_env_values_and_missing_file_are_config_errors() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
+    fn data_root_env_derives_sqlite_path_when_not_explicit() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(&dir, "[paths]\ndata_root = \"/toml/data\"\n");
+            std::env::set_var("SNOWSTOR_DATA_ROOT", "/env/data");
+            let config = AppConfig::load(Some(&path)).unwrap();
+            assert_eq!(config.paths.data_root, PathBuf::from("/env/data"));
+            assert_eq!(
+                config.paths.sqlite_path,
+                PathBuf::from("/env/data/snowstor.sqlite")
+            );
 
-        assert_eq!(
-            AppConfig::load(Some(Path::new("/nonexistent/snowstor-config.toml"))),
-            Err(CoreError::Config)
-        );
-
-        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "not-a-number");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        std::env::set_var("SNOWSTOR_FLAKE_HISTORY_RETENTION", "-1");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        std::env::set_var("SNOWSTOR_S3_CONDITIONAL_WRITES", "sometimes");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        std::env::set_var("SNOWSTOR_MAX_JSON_BODY_BYTES", "not-a-number");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        std::env::set_var("SNOWSTOR_MAX_BLOB_BYTES", "-1");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        std::env::set_var("SNOWSTOR_REQUEST_TIMEOUT_SECS", "forever");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-
-        let bad_path = std::env::temp_dir().join(format!(
-            "snowstor-core-config-bad-{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&bad_path, "not valid toml = [").unwrap();
-        assert_eq!(AppConfig::load(Some(&bad_path)), Err(CoreError::Config));
-        let _ = std::fs::remove_file(&bad_path);
+            // An explicit TOML sqlite_path is not silently re-derived.
+            let explicit = write_config(
+                &dir,
+                "[paths]\ndata_root = \"/toml/data\"\nsqlite_path = \"/toml/explicit.sqlite\"\n",
+            );
+            let config = AppConfig::load(Some(&explicit)).unwrap();
+            assert_eq!(config.paths.data_root, PathBuf::from("/env/data"));
+            assert_eq!(
+                config.paths.sqlite_path,
+                PathBuf::from("/toml/explicit.sqlite")
+            );
+        });
     }
 
     #[test]
-    fn debug_redacts_non_empty_secret_access_key() {
-        let config = S3Config {
-            secret_access_key: "super-secret-value".to_string(),
-            ..S3Config::default()
-        };
-        let debug = format!("{config:?}");
-        assert!(debug.contains("[REDACTED]"));
-        assert!(!debug.contains("super-secret-value"));
+    fn snowstor_config_env_selects_toml_file() {
+        with_clean_env(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let path = write_config(&dir, "[server]\nhttp_bind = \"127.0.0.1:9091\"\n");
+            std::env::set_var("SNOWSTOR_CONFIG", &path);
+            let config = AppConfig::load(None).unwrap();
+            assert_eq!(config.server.http_bind, "127.0.0.1:9091");
 
-        let app = AppConfig {
-            s3: config,
-            ..AppConfig::default()
-        };
-        let app_debug = format!("{app:?}");
-        assert!(app_debug.contains("[REDACTED]"));
-        assert!(!app_debug.contains("super-secret-value"));
-
-        // Empty secret is not displayed as redacted.
-        let empty = S3Config::default();
-        let empty_debug = format!("{empty:?}");
-        assert!(!empty_debug.contains("[REDACTED]"));
+            // An explicit config path wins over SNOWSTOR_CONFIG.
+            let other_path = dir.path().join("other.toml");
+            std::fs::write(&other_path, "[server]\nhttp_bind = \"127.0.0.1:9092\"\n").unwrap();
+            let explicit = AppConfig::load(Some(&other_path)).unwrap();
+            assert_eq!(explicit.server.http_bind, "127.0.0.1:9092");
+        });
     }
 
     #[test]
-    fn secret_access_key_is_never_serialized() {
-        let config = S3Config {
-            secret_access_key: "super-secret-value".to_string(),
-            ..S3Config::default()
-        };
-        let json = serde_json::to_string(&config).unwrap();
-        assert!(!json.contains("secret_access_key"));
-        assert!(!json.contains("super-secret-value"));
-
-        let toml = toml::to_string(&config).unwrap();
-        assert!(!toml.contains("secret_access_key"));
-        assert!(!toml.contains("super-secret-value"));
+    fn invalid_env_values_are_config_errors() {
+        with_clean_env(|| {
+            for (name, value) in [
+                ("SNOWSTOR_ORPHAN_GRACE_SECS", "-1"),
+                ("SNOWSTOR_STAGING_GRACE_SECS", "1.5"),
+                ("SNOWSTOR_GC_ENABLED", "sometimes"),
+                ("SNOWSTOR_POLL_INTERVAL_SECS", "not-a-number"),
+            ] {
+                clear_env();
+                std::env::set_var(name, value);
+                assert_eq!(
+                    AppConfig::load(None),
+                    Err(CoreError::Config),
+                    "expected config error for {name}={value}"
+                );
+            }
+            clear_env();
+        });
     }
 
     #[test]
-    fn endpoint_with_embedded_credentials_is_rejected() {
-        assert_eq!(
-            validate_endpoint("http://user:pass@host:8333"),
-            Err(CoreError::Config)
-        );
-        assert_eq!(
-            validate_endpoint("https://user@host:8333/path"),
-            Err(CoreError::Config)
-        );
-        assert_eq!(validate_endpoint("http://127.0.0.1:8333"), Ok(()));
-        assert_eq!(validate_endpoint("https://s3.example.test/prefix"), Ok(()));
-        assert_eq!(validate_endpoint(""), Err(CoreError::Config));
+    fn invalid_env_for_cli_overridden_fields_is_skipped() {
+        with_clean_env(|| {
+            std::env::set_var("SNOWSTOR_ORPHAN_GRACE_SECS", "-1");
+            std::env::set_var("SNOWSTOR_STAGING_GRACE_SECS", "nope");
+            std::env::set_var("SNOWSTOR_GC_ENABLED", "sometimes");
 
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-        std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://user:pass@host:8333");
-        assert_eq!(AppConfig::load(None), Err(CoreError::Config));
-        clear_env();
-    }
+            // Without overrides the invalid env fails loading.
+            assert_eq!(AppConfig::load(None), Err(CoreError::Config));
 
-    #[test]
-    fn load_with_overrides_applies_cli_before_validation() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        clear_env();
-
-        // Invalid env values for overridden fields are skipped entirely.
-        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "not-a-number");
-        std::env::set_var("SNOWSTOR_FLAKE_HISTORY_RETENTION", "-1");
-        std::env::set_var("SNOWSTOR_S3_CONDITIONAL_WRITES", "sometimes");
-        std::env::set_var("SNOWSTOR_S3_ENDPOINT", "http://user:secret@host:8333");
-        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
-
-        let overrides = CliConfigOverrides {
-            s3_endpoint: Some("http://127.0.0.1:9333".to_string()),
-            s3_bucket: Some("cli-bucket".to_string()),
-            s3_region: Some("cli-region".to_string()),
-            conditional_writes: Some(ConditionalWriteMode::Require),
-            http_bind: Some("127.0.0.1:18080".to_string()),
-            tls_bind: Some("127.0.0.1:18443".to_string()),
-            tls_cert_path: Some(PathBuf::from("/cli/cert.pem")),
-            tls_key_path: Some(PathBuf::from("/cli/key.pem")),
-            gc_grace_period_secs: Some(42),
-            flake_history_retention: Some(7),
-            sqlite_path: Some(PathBuf::from("/cli/sidecar.sqlite")),
-        };
-        let config = AppConfig::load_with_overrides(None, &overrides).unwrap();
-        assert_eq!(config.s3.endpoint, "http://127.0.0.1:9333");
-        assert_eq!(config.s3.bucket, "cli-bucket");
-        assert_eq!(config.s3.region, "cli-region");
-        assert_eq!(config.s3.conditional_writes, ConditionalWriteMode::Require);
-        assert_eq!(config.server.http_bind, "127.0.0.1:18080");
-        assert_eq!(config.server.tls_bind, "127.0.0.1:18443");
-        assert_eq!(
-            config.server.tls_cert_path,
-            Some(PathBuf::from("/cli/cert.pem"))
-        );
-        assert_eq!(
-            config.server.tls_key_path,
-            Some(PathBuf::from("/cli/key.pem"))
-        );
-        assert_eq!(config.gc.grace_period_secs, 42);
-        assert_eq!(config.flake.history_retention, 7);
-        assert_eq!(
-            config.sidecar.sqlite_path,
-            PathBuf::from("/cli/sidecar.sqlite")
-        );
-
-        // Non-overridden env fields still apply.
-        clear_env();
-        std::env::set_var("SNOWSTOR_S3_BUCKET", "env-bucket");
-        std::env::set_var("SNOWSTOR_GC_GRACE_PERIOD_SECS", "99");
-        let partial = AppConfig::load_with_overrides(
-            None,
-            &CliConfigOverrides {
-                gc_grace_period_secs: Some(11),
+            let overrides = CliConfigOverrides {
+                orphan_grace_secs: Some(2),
+                staging_grace_secs: Some(3),
+                gc_enabled: Some(false),
                 ..CliConfigOverrides::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(partial.gc.grace_period_secs, 11);
-        assert_eq!(partial.s3.bucket, "env-bucket");
-        clear_env();
-
-        // Invalid TOML values for overridden fields are replaced before validation.
-        let path = std::env::temp_dir().join(format!(
-            "snowstor-core-config-overrides-{}.toml",
-            std::process::id()
-        ));
-        std::fs::write(&path, "[s3]\nendpoint = \"http://user:secret@host:8333\"\n").unwrap();
-        assert_eq!(AppConfig::load(Some(&path)), Err(CoreError::Config));
-        let overridden = AppConfig::load_with_overrides(
-            Some(&path),
-            &CliConfigOverrides {
-                s3_endpoint: Some("http://127.0.0.1:8333".to_string()),
-                ..CliConfigOverrides::default()
-            },
-        )
-        .unwrap();
-        assert_eq!(overridden.s3.endpoint, "http://127.0.0.1:8333");
-        let _ = std::fs::remove_file(&path);
-
-        // The final merged configuration is still validated.
-        let invalid = AppConfig::load_with_overrides(
-            None,
-            &CliConfigOverrides {
-                s3_endpoint: Some("http://user:secret@host:8333".to_string()),
-                ..CliConfigOverrides::default()
-            },
-        );
-        assert_eq!(invalid, Err(CoreError::Config));
-        clear_env();
+            };
+            let config = AppConfig::load_with_overrides(None, &overrides).unwrap();
+            assert_eq!(config.gc.orphan_grace_secs, 2);
+            assert_eq!(config.gc.staging_grace_secs, 3);
+            assert!(!config.gc.enabled);
+        });
     }
 
     #[test]
-    fn conditional_write_mode_parsing_and_display() {
-        assert_eq!(
-            "auto".parse::<ConditionalWriteMode>().unwrap(),
-            ConditionalWriteMode::Auto
-        );
-        assert_eq!(
-            "require".parse::<ConditionalWriteMode>().unwrap(),
-            ConditionalWriteMode::Require
-        );
-        assert_eq!(
-            "off".parse::<ConditionalWriteMode>().unwrap(),
-            ConditionalWriteMode::Off
-        );
-        assert_eq!(ConditionalWriteMode::default(), ConditionalWriteMode::Auto);
-        assert_eq!(ConditionalWriteMode::Auto.to_string(), "auto");
-        assert_eq!(ConditionalWriteMode::Require.to_string(), "require");
-        assert_eq!(ConditionalWriteMode::Off.to_string(), "off");
-        assert!("bogus".parse::<ConditionalWriteMode>().is_err());
+    fn missing_or_malformed_toml_is_config_error() {
+        with_clean_env(|| {
+            assert_eq!(
+                AppConfig::load(Some(Path::new("/nonexistent/snowstor.toml"))),
+                Err(CoreError::Config)
+            );
+
+            let dir = tempfile::tempdir().unwrap();
+            let bad = write_config(&dir, "not valid toml = [");
+            assert_eq!(AppConfig::load(Some(&bad)), Err(CoreError::Config));
+
+            let wrong_type = write_config(&dir, "[gc]\norphan_grace_secs = \"forever\"\n");
+            assert_eq!(AppConfig::load(Some(&wrong_type)), Err(CoreError::Config));
+
+            let bad_mode = write_config(
+                &dir,
+                "[[sources]]\nid = \"s1\"\nmode = \"push\"\ntree = \"main\"\npath = \"/tmp/x\"\n",
+            );
+            assert_eq!(AppConfig::load(Some(&bad_mode)), Err(CoreError::Config));
+        });
+    }
+
+    #[test]
+    fn validate_accepts_valid_source_ids_and_zero_cooldown() {
+        for valid_id in [
+            "a",
+            "0",
+            "Abc",
+            "dropzone-1",
+            "a.b_c-D9",
+            &"a".repeat(MAX_SOURCE_ID_LEN),
+        ] {
+            let mut config = AppConfig::default();
+            let mut source = sample_source(valid_id);
+            source.cooldown_secs = 0;
+            config.sources.push(source);
+            assert_eq!(config.validate(), Ok(()), "expected valid id: {valid_id:?}");
+        }
+    }
+
+    #[test]
+    fn validate_rejects_invalid_source_id() {
+        let too_long = "a".repeat(MAX_SOURCE_ID_LEN + 1);
+        for invalid_id in [
+            "",
+            "-dash",
+            ".dot",
+            "_under",
+            "has space",
+            "has/slash",
+            "has:colon",
+            "é",
+            too_long.as_str(),
+        ] {
+            let mut config = AppConfig::default();
+            config.sources.push(sample_source(invalid_id));
+            assert_eq!(
+                config.validate(),
+                Err(CoreError::Config),
+                "expected invalid source id: {invalid_id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_rejects_duplicate_source_ids() {
+        let mut config = AppConfig::default();
+        config.sources.push(sample_source("dup"));
+        config.sources.push(sample_source("dup"));
+        assert_eq!(config.validate(), Err(CoreError::Config));
+    }
+
+    #[test]
+    fn validate_rejects_bad_source_paths_trees_and_batches() {
+        // Empty path.
+        let mut config = AppConfig::default();
+        let mut source = sample_source("s1");
+        source.path = PathBuf::new();
+        config.sources.push(source);
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        // Invalid tree name surfaces the tree-name validation error.
+        let mut config = AppConfig::default();
+        let mut source = sample_source("s1");
+        source.tree = "Bad/Tree".to_string();
+        config.sources.push(source);
+        assert_eq!(config.validate(), Err(CoreError::InvalidTreeName));
+
+        // Batch limits must be at least one.
+        let mut config = AppConfig::default();
+        let mut source = sample_source("s1");
+        source.batch_max_files = 0;
+        config.sources.push(source);
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        let mut config = AppConfig::default();
+        let mut source = sample_source("s1");
+        source.batch_max_bytes = 0;
+        config.sources.push(source);
+        assert_eq!(config.validate(), Err(CoreError::Config));
+    }
+
+    #[test]
+    fn validate_rejects_zero_poll_interval_and_empty_paths() {
+        let mut config = AppConfig::default();
+        config.ingest.poll_interval_secs = 0;
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        let mut config = AppConfig::default();
+        config.server.http_bind = "   ".to_string();
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        let mut config = AppConfig::default();
+        config.paths.data_root = PathBuf::new();
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        let mut config = AppConfig::default();
+        config.paths.sqlite_path = PathBuf::new();
+        assert_eq!(config.validate(), Err(CoreError::Config));
+
+        // Zero poll interval from TOML/env fails through validate().
+        with_clean_env(|| {
+            std::env::set_var("SNOWSTOR_POLL_INTERVAL_SECS", "0");
+            assert_eq!(AppConfig::load(None), Err(CoreError::Config));
+        });
     }
 }
