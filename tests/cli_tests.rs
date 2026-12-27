@@ -219,6 +219,29 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
         "stdout: {idempotent}"
     );
 
+    // Replacing a previously projected directory (containing stale hardlinked files,
+    // symlinks, and empty subdirs) with a file or symlink must clean stale children
+    // first instead of deadlocking.
+    env.symlink_entity("main", "docs/old-link", "readme.txt");
+    env.db
+        .set_tree_entry("main", "docs/empty-sub", None)
+        .unwrap();
+    env.ok(&["materialize", "--tree", "main"]);
+    env.db.remove_tree_entry("main", "docs/readme.txt").unwrap();
+    env.db.remove_tree_entry("main", "docs/old-link").unwrap();
+    env.db.remove_tree_entry("main", "docs/empty-sub").unwrap();
+    let (_, _, replaced_blob) = env.file_entity("main", "docs", b"docs is now a file", 0o644);
+    let replace_out = env.ok(&["materialize", "--tree", "main"]);
+    assert!(
+        replace_out.contains("linked=1")
+            && replace_out.contains("unlinked=2")
+            && replace_out.contains("dirs_removed=1"),
+        "stdout: {replace_out}"
+    );
+    assert!(docs_view.is_file());
+    assert_eq!(ino_of(&docs_view), ino_of(&replaced_blob));
+    assert_eq!(fs::read(&docs_view).unwrap(), b"docs is now a file");
+
     for symlink_expected in [false, true] {
         let env = Env::new();
         env.db.create_tree("main").unwrap();
@@ -453,6 +476,15 @@ fn cli_tree_entity_ingest_and_export_smoke() {
         .contains("relation not found"));
 
     let dest = env.root().join("export-dest");
+    env.ok(&[
+        "entity",
+        "update",
+        &other_id,
+        "--mode",
+        "4755",
+        "--mtime",
+        "2020-05-06T07:08:09Z",
+    ]);
     let exp = env.ok(&["export", "--tree", "main", "--dest", dest.to_str().unwrap()]);
     assert!(exp.contains("exported: files=2"), "export: {exp}");
     assert!(exp.contains("empty_directories=1"), "export: {exp}");
@@ -461,6 +493,18 @@ fn cli_tree_entity_ingest_and_export_smoke() {
         b"cli replaced content"
     );
     assert_eq!(fs::read(dest.join("other.txt")).unwrap(), b"other entity");
+    let exported_other_meta = fs::metadata(dest.join("other.txt")).unwrap();
+    assert_eq!(
+        exported_other_meta.permissions().mode() & 0o7777,
+        0o0755,
+        "export must strip setuid/setgid/sticky bits"
+    );
+    assert_eq!(
+        chrono::DateTime::<chrono::Utc>::from(exported_other_meta.modified().unwrap()).timestamp(),
+        chrono::DateTime::parse_from_rfc3339("2020-05-06T07:08:09Z")
+            .unwrap()
+            .timestamp()
+    );
     assert!(dest.join("empty/exported").is_dir());
     assert!(env
         .fail(&[
@@ -584,6 +628,7 @@ fn cli_search_ai_vectors_and_removed_surfaces() {
         .contains("non-zero L2 norm"));
     assert!(env.ok(&["ai", "clear", &id]).contains("true"));
     assert!(env.db.get_ai_semantic(&id).unwrap().is_none());
+    assert!(env.db.get_embedding(&id).unwrap().is_none());
 
     for (args, needle) in [
         (vec!["serve"], "serve"),

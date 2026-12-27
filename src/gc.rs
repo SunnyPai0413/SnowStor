@@ -9,6 +9,7 @@ use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::config::{DEFAULT_ORPHAN_GRACE_SECS, DEFAULT_STAGING_GRACE_SECS};
+use crate::db::MetaDb;
 use crate::fs::BlobStore;
 use crate::model::BlobHash;
 
@@ -38,6 +39,18 @@ pub struct GcReport {
     pub would_delete: Vec<String>,
     pub protected: Vec<String>,
     pub skipped: Vec<String>,
+}
+
+impl GcReport {
+    /// Extract all `BlobHash` values deleted under `blobs/` during this GC run.
+    pub fn deleted_blob_hashes(&self) -> Vec<BlobHash> {
+        self.deleted
+            .iter()
+            .filter_map(|rel| rel.strip_prefix("blobs/"))
+            .filter_map(|rest| rest.rsplit('/').next())
+            .filter_map(|name| BlobHash::parse(name).ok())
+            .collect()
+    }
 }
 
 struct Scanner {
@@ -190,6 +203,28 @@ where
         protected: scanner.protected.into_iter().collect(),
         skipped: scanner.skipped.into_iter().collect(),
     })
+}
+
+/// Run filesystem blob GC coordinated with `MetaDb`: after deleting physical
+/// orphan blobs on disk, synchronize SQLite by removing deleted/missing inactive
+/// rows from `blobs` and `mirror_state` so Mirror sources never skip re-ingestion.
+pub fn run_gc_with_db(db: &MetaDb, store: &BlobStore, options: GcOptions) -> Result<GcReport> {
+    let active = db.active_blob_hashes()?;
+    let report = run_blob_gc(store, active.iter(), options.clone())?;
+    if !options.dry_run {
+        let mut stale_hashes: BTreeSet<BlobHash> =
+            report.deleted_blob_hashes().into_iter().collect();
+        for hash in db.list_inactive_blob_hashes()? {
+            if !store.resolve_path(&hash).exists() {
+                stale_hashes.insert(hash);
+            }
+        }
+        if !stale_hashes.is_empty() {
+            let to_delete: Vec<BlobHash> = stale_hashes.into_iter().collect();
+            db.delete_inactive_blobs(&to_delete)?;
+        }
+    }
+    Ok(report)
 }
 
 fn duration(secs: u64) -> Duration {

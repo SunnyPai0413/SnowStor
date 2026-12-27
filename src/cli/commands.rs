@@ -24,7 +24,7 @@ fn parse_octal_mode(raw: &str) -> Result<u32> {
     Ok(mode)
 }
 
-pub(super) async fn run_entity(config: &AppConfig, command: EntityCommand) -> Result<()> {
+pub(super) fn run_entity(config: &AppConfig, command: EntityCommand) -> Result<()> {
     let db = open_db(config)?;
     match command {
         EntityCommand::Get { id } => {
@@ -274,6 +274,10 @@ pub(super) fn run_ai(config: &AppConfig, command: AiCommand) -> Result<()> {
                     h.tags_json.as_deref().unwrap_or("[]")
                 );
             }
+        }
+        AiCommand::RebuildVec { dim } => {
+            let (rebuilt_dim, indexed) = db.rebuild_vec_index(dim)?;
+            println!("rebuilt ai_semantics_vec: dim={rebuilt_dim} indexed={indexed}");
         }
     }
     Ok(())

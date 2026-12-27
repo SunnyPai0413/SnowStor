@@ -6,7 +6,9 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use common::*;
-use snowstor::{ingest_source, ingest_source_with_before_unlink_hook, EntityKind};
+use snowstor::{
+    ingest_source, ingest_source_with_before_unlink_hook, materialize_tree, EntityKind,
+};
 
 #[derive(Clone)]
 struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
@@ -28,8 +30,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
     }
 }
 
-#[tokio::test]
-async fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk() {
+#[test]
+fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("drop");
@@ -56,9 +58,7 @@ async fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk(
     write_file(&src.join("sub/.DS_Store"), b"nested junk");
 
     let source = dropzone("drop", "main", &src, 10);
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 1);
     assert_eq!(report.symlinks_ingested, 0);
     assert_eq!(report.skipped_cooldown, 1);
@@ -97,9 +97,7 @@ async fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk(
         .ends_with("hello.txt"));
 
     set_mtime(&fresh, old_time(120));
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 1);
     assert!(!fresh.exists());
     assert!(env.view_path("main", "fresh.txt").is_file());
@@ -109,8 +107,8 @@ async fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk(
     );
 }
 
-#[tokio::test]
-async fn dropzone_symlinks_batch_limits_and_missing_tree_preserve_sources() {
+#[test]
+fn dropzone_symlinks_batch_limits_and_missing_tree_preserve_sources() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("batch");
@@ -120,22 +118,30 @@ async fn dropzone_symlinks_batch_limits_and_missing_tree_preserve_sources() {
     set_mtime(&src.join("f2.txt"), old_time(120));
     let mut source = dropzone("batch", "main", &src, 0);
     source.batch_max_files = 1;
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let mut seen_order = Vec::new();
+    let report = ingest_source_with_before_unlink_hook(&source, &env.db, &env.store, |path| {
+        // When batch 2 reaches unlink, batch 1's source must already have been unlinked.
+        if path.file_name().and_then(|n| n.to_str()) == Some("f2.txt") {
+            assert!(
+                !src.join("f1.txt").exists(),
+                "batch 1 dropzone source must be unlinked immediately after batch 1 commits"
+            );
+        }
+        seen_order.push(path.file_name().unwrap().to_string_lossy().into_owned());
+    })
+    .unwrap();
     assert_eq!(report.files_ingested, 2);
     assert_eq!(report.batches, 2);
     assert_eq!(report.syncfs_calls, 2);
     assert_eq!(report.transactions, 2);
+    assert_eq!(seen_order, vec!["f1.txt", "f2.txt"]);
     assert!(!src.join("f1.txt").exists() && !src.join("f2.txt").exists());
 
     let outside = env.root().join("outside-link-target");
     write_file(&outside, b"outside target content");
     let link = src.join("sym");
     env.make_symlink(&link, &outside);
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.symlinks_ingested, 1);
     assert!(!is_symlink(&link) && !link.exists());
     assert_eq!(fs::read(&outside).unwrap(), b"outside target content");
@@ -159,13 +165,13 @@ async fn dropzone_symlinks_batch_limits_and_missing_tree_preserve_sources() {
     write_file(&keep, b"keep source on failure");
     set_mtime(&keep, old_time(120));
     let missing = dropzone("dangling", "missing-tree", &src, 0);
-    let err = error_text(ingest_source(&missing, &env.db, &env.store, None).await);
+    let err = error_text(ingest_source(&missing, &env.db, &env.store, None));
     assert!(err.contains("does not exist"), "unexpected error: {err}");
     assert!(keep.exists(), "missing-tree failure must preserve source");
 }
 
-#[tokio::test]
-async fn mirror_ingest_skips_unchanged_never_modifies_source_and_appends_versions() {
+#[test]
+fn mirror_ingest_skips_unchanged_never_modifies_source_and_appends_versions() {
     let env = Env::new();
     env.db.create_tree("m").unwrap();
     let src = env.source_dir("mirror-src");
@@ -179,9 +185,7 @@ async fn mirror_ingest_skips_unchanged_never_modifies_source_and_appends_version
     env.make_symlink(&src.join("link"), &a);
     let before = fs::metadata(&a).unwrap();
     let source = mirror("m-src", "m", &src, 0);
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 2);
     assert_eq!(report.symlinks_ingested, 1);
     let after = fs::metadata(&a).unwrap();
@@ -206,20 +210,26 @@ async fn mirror_ingest_skips_unchanged_never_modifies_source_and_appends_version
         .entity_id
         .unwrap();
 
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    // Sabotage views/m with a symlink to prove an idle 0-change mirror scan
+    // skips materialize_tree completely instead of walking views/ every poll.
+    let views_m = env.data_root().join("views/m");
+    let views_backup = env.root().join("views-m-backup");
+    fs::rename(&views_m, &views_backup).unwrap();
+    env.make_symlink(&views_m, env.root());
+
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 0);
     assert_eq!(report.skipped_unchanged, 2);
     assert!(report.skipped_unchanged_entries >= 2);
     assert_eq!(fs::read(&a).unwrap(), b"mirror one");
     assert_eq!(mode(&a), 0o640);
 
+    fs::remove_file(&views_m).unwrap();
+    fs::rename(&views_backup, &views_m).unwrap();
+
     write_file(&a, b"mirror two updated");
     set_mtime(&a, old_time(100));
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 1);
     assert_eq!(report.skipped_unchanged, 1);
     assert_eq!(fs::read(&a).unwrap(), b"mirror two updated");
@@ -249,8 +259,8 @@ async fn mirror_ingest_skips_unchanged_never_modifies_source_and_appends_version
     );
 }
 
-#[tokio::test]
-async fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
+#[test]
+fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("toctou");
@@ -292,7 +302,6 @@ async fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
             }
         },
     )
-    .await
     .unwrap();
     assert_eq!(report.files_ingested, 3);
     assert_eq!(calls, 3);
@@ -308,6 +317,15 @@ async fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
     assert_eq!(fs::read(&modified).unwrap(), b"new-modified-content-longer");
     assert_eq!(fs::read(&replaced).unwrap(), b"new-replaced-content");
     assert!(!removed.exists());
+    let leftover_temps: Vec<_> = fs::read_dir(&src)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".snowstor-"))
+        .collect();
+    assert!(
+        leftover_temps.is_empty(),
+        "dropzone must never leave quarantine/temp files behind: {leftover_temps:?}"
+    );
     assert_eq!(
         fs::read(env.view_path("main", "modified.txt")).unwrap(),
         b"orig-modified"
@@ -317,9 +335,7 @@ async fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
         b"orig-replaced"
     );
 
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 2);
     assert!(!modified.exists() && !replaced.exists());
     assert_eq!(
@@ -332,8 +348,8 @@ async fn dropzone_toctou_hook_preserves_changed_replaced_and_removed_sources() {
     );
 }
 
-#[tokio::test]
-async fn dropzone_toctou_refuses_unlink_through_replaced_parent_symlink() {
+#[test]
+fn dropzone_toctou_refuses_unlink_through_replaced_parent_symlink() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("toctou-parent");
@@ -359,7 +375,6 @@ async fn dropzone_toctou_refuses_unlink_through_replaced_parent_symlink() {
             env.make_symlink(&nested, &outside);
         },
     )
-    .await
     .unwrap();
     assert_eq!(report.files_ingested, 1);
     assert_eq!(calls, 1);
@@ -375,8 +390,8 @@ async fn dropzone_toctou_refuses_unlink_through_replaced_parent_symlink() {
     );
 }
 
-#[tokio::test]
-async fn ingest_materialize_failure_preserves_source_and_retries_after_repair() {
+#[test]
+fn ingest_commits_and_unlinks_batch_even_if_final_materialize_fails() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("drop-fail");
@@ -390,13 +405,13 @@ async fn ingest_materialize_failure_preserves_source_and_retries_after_repair() 
     let broken = views.join("main");
     env.make_symlink(&broken, &outside);
     let source = dropzone("fail", "main", &src, 0);
-    let err = error_text(ingest_source(&source, &env.db, &env.store, None).await);
+    let err = error_text(ingest_source(&source, &env.db, &env.store, None));
     assert!(
         err.contains("materialize") || err.contains("symlink"),
         "unexpected error: {err}"
     );
-    assert!(file.exists(), "source must survive materialize failure");
-    assert_eq!(fs::read(&file).unwrap(), b"materialize-failure-content");
+    // Batch was durably committed (syncfs + SQLite) and unlinked so it will not be re-ingested.
+    assert!(!file.exists(), "committed batch source must be unlinked");
     assert_eq!(
         fs::read(outside.join("sentinel.txt")).unwrap(),
         b"outside sentinel"
@@ -407,26 +422,24 @@ async fn ingest_materialize_failure_preserves_source_and_retries_after_repair() 
         .get_tree_entry("main", "nested/keep.txt")
         .unwrap()
         .is_some());
+    let blob_path = env
+        .store
+        .resolve_path(&hash_of(b"materialize-failure-content"));
+    assert_eq!(
+        fs::read(&blob_path).unwrap(),
+        b"materialize-failure-content"
+    );
 
+    // Repairing views/ and running materialize_tree projects the committed blob directly.
     fs::remove_file(&broken).unwrap();
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
-    assert_eq!(report.files_ingested, 1);
-    assert!(!file.exists());
+    materialize_tree(&env.db, &env.store, "main", false).unwrap();
     let view = env.view_path("main", "nested/keep.txt");
     assert_eq!(fs::read(&view).unwrap(), b"materialize-failure-content");
-    assert_eq!(
-        ino_of(&view),
-        ino_of(
-            &env.store
-                .resolve_path(&hash_of(b"materialize-failure-content"))
-        )
-    );
+    assert_eq!(ino_of(&view), ino_of(&blob_path));
 }
 
-#[tokio::test]
-async fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() {
+#[test]
+fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("cleanup");
@@ -440,9 +453,7 @@ async fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() 
     // Fresh symlink is still inside cooldown, so it survives the unlink phase
     // and exercises empty-directory cleanup without following symlinks.
     let source = dropzone("cleanup", "main", &src, 10);
-    let report = ingest_source(&source, &env.db, &env.store, None)
-        .await
-        .unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None).unwrap();
     assert_eq!(report.files_ingested, 1);
     assert!(!src.join("nested").exists());
     assert!(!src.join("emptydir").exists());
@@ -457,8 +468,8 @@ async fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() 
     );
 }
 
-#[tokio::test]
-async fn watch_polls_with_env_interval_ingests_and_exits_gracefully_on_sigint() {
+#[test]
+fn watch_polls_with_env_interval_ingests_and_exits_gracefully_on_sigint() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     let src = env.source_dir("watch-src");

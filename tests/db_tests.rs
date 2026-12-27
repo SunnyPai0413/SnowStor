@@ -4,7 +4,6 @@ use snowstor::{
     cosine_similarity, decode_embedding_f32_le, default_orphan_grace, encode_embedding_f32_le,
     normalize_embedding_f32, validate_sqlite_vec_extension_path, AiSemanticInput, AiSemanticStatus,
     BlobHash, EntityKind, IngestBatchItem, MetaDb, NewEntityInput, VecBackend, VectorSearchHit,
-    VEC0_DIMENSION,
 };
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -239,6 +238,15 @@ fn entities_meta_trees_versions_and_atomic_batch() {
     assert!(db.remove_tree_entry("photos", "empty/dir").unwrap());
     assert!(!db.remove_tree_entry("photos", "empty/dir").unwrap());
     assert!(db.get_entity(&file.id).unwrap().is_some());
+    let joined = db
+        .list_resolved_tree_entries("photos", Some("dir"))
+        .unwrap();
+    assert_eq!(joined.len(), 1);
+    assert_eq!(joined[0].virtual_path, "dir/file.txt");
+    assert_eq!(
+        joined[0].entity.as_ref().unwrap().id.as_str(),
+        file.id.as_str()
+    );
     db.create_tree("ingest").unwrap();
     let h1 = hash_of(b"batch one");
     let h2 = hash_of(b"batch two");
@@ -375,7 +383,13 @@ fn relations_reject_cycles_atomically_and_fts_tracks_ai_semantics() {
         db.search_semantics("banana", Some(10)).unwrap().results[0].entity_id,
         "sem-a"
     );
+    db.store_embedding("sem-c", "ext", &[1.0, 2.0]).unwrap();
+    assert!(db.get_embedding("sem-c").unwrap().is_some());
     assert!(db.delete_ai_semantic("sem-c").unwrap());
+    assert!(db.get_embedding("sem-c").unwrap().is_none());
+    db.store_embedding("sem-b", "ext", &[3.0, 4.0]).unwrap();
+    assert!(db.delete_ai_semantic("sem-b").unwrap());
+    assert!(db.get_embedding("sem-b").unwrap().is_none());
     assert!(db
         .search_semantics("apple", Some(10))
         .unwrap()
@@ -446,8 +460,9 @@ fn embedding_primitives_normalization_validation_and_tie_aware_ranking() {
         db.store_embedding("missing", "m", &[1.0]),
         "not found: entity missing",
     );
+    const TEST_DIM: usize = 384;
     let unit = |idx: usize, value: f32| {
-        let mut v = vec![0.0f32; VEC0_DIMENSION];
+        let mut v = vec![0.0f32; TEST_DIM];
         v[idx] = value;
         v
     };
@@ -464,16 +479,39 @@ fn embedding_primitives_normalization_validation_and_tie_aware_ranking() {
             ("v-c", &unit(0, -2.0)),
         ],
     );
-    let query128 = {
+    let query_vec = {
         let mut v = unit(0, 4.0);
         v[1] = 1.0;
         v
     };
-    let exact = vdb.search_vector(&query128, Some(10)).unwrap();
+    let exact = vdb.search_vector(&query_vec, Some(10)).unwrap();
     assert_eq!(exact.backend, VecBackend::ExactCosine);
     // Normalized cosine order matches ascending L2 distance order, the
     // ordering contract vec0 uses; real sqlite-vec .so is unavailable locally.
     assert_eq!(ids_of(&exact.results), vec!["v-b", "v-a", "v-d", "v-c"]);
+
+    // Configured ai.embedding_dim enforces exact dimension match on both writes and queries.
+    let dim_db = MetaDb::open_in_memory_with_ai_config(None, Some(TEST_DIM)).unwrap();
+    let blob = hash_of(b"dim-check");
+    dim_db.record_blob(&blob, 1).unwrap();
+    create_file_entity(&dim_db, &blob, Some("d1"));
+    dim_db.store_embedding("d1", "ext", &unit(0, 1.0)).unwrap();
+    assert_err_contains(
+        dim_db.store_embedding("d1", "ext", &[1.0, 2.0]),
+        "dimension mismatch",
+    );
+    assert_err_contains(
+        dim_db.search_vector(&[1.0, 2.0], Some(5)),
+        "dimension mismatch",
+    );
+    assert_eq!(
+        dim_db
+            .search_vector(&unit(0, 2.0), Some(5))
+            .unwrap()
+            .results[0]
+            .entity_id,
+        "d1"
+    );
     let tdb = vector_db(
         &["tie-b", "tie-a", "tie-c", "best"],
         &[
@@ -577,4 +615,126 @@ fn extension_path_validation_warning_fallback_and_incompatible_vec0_table() {
     let plain = MetaDb::open(&incompatible).unwrap();
     assert_eq!(plain.vec_backend(), VecBackend::ExactCosine);
     assert!(plain.extension_warning().is_none());
+    assert_err_contains(
+        plain.rebuild_vec_index(Some(384)),
+        "sqlite-vec backend is not active",
+    );
+}
+
+#[test]
+fn orphan_gc_uses_detachment_time_not_creation_time() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("orphan.sqlite");
+    let db = MetaDb::open(&db_path).unwrap();
+    db.create_tree("main").unwrap();
+    let blob = hash_of(b"ancient-file");
+    db.record_blob(&blob, 12).unwrap();
+    let old_file = create_file_entity(&db, &blob, Some("old-file"));
+    let rel_parent = create_file_entity(&db, &blob, Some("rel-parent"));
+    let rel_child = create_file_entity(&db, &blob, Some("rel-child"));
+    db.set_tree_entry("main", "old.txt", Some(&old_file))
+        .unwrap();
+    db.add_entity_relation(&rel_parent, &rel_child, "contains")
+        .unwrap();
+
+    // Backdate created_at and updated_at to 30 days ago.
+    sql_exec(
+        &db_path,
+        "UPDATE entities SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z';",
+    );
+
+    // Detaching old-file from the tree and unlinking rel_parent->rel_child refreshes updated_at.
+    assert!(db.remove_tree_entry("main", "old.txt").unwrap());
+    assert!(db.remove_entity_relation(&rel_parent, &rel_child).unwrap());
+    assert_eq!(db.list_orphan_entities().unwrap().len(), 3);
+
+    let now = chrono::Utc::now();
+    let grace = chrono::Duration::days(7);
+    let immediate = db.gc_orphan_entities(true, now, grace).unwrap();
+    assert_eq!(immediate.total_orphans, 3);
+    assert_eq!(
+        immediate.eligible_orphans, 0,
+        "freshly detached old entities must be protected by orphan grace"
+    );
+    assert_eq!(immediate.pruned_entities, 0);
+    assert!(db.get_entity(&old_file).unwrap().is_some());
+
+    let after_grace = db
+        .gc_orphan_entities(true, now + chrono::Duration::days(8), grace)
+        .unwrap();
+    assert_eq!(after_grace.eligible_orphans, 3);
+    assert_eq!(after_grace.pruned_entities, 3);
+    assert!(db.get_entity(&old_file).unwrap().is_none());
+
+    // Overwriting an existing tree entry with a different entity also refreshes
+    // updated_at of the replaced entity so its grace starts at detachment.
+    let replaced = create_file_entity(&db, &blob, Some("replaced-old"));
+    let replacement = create_file_entity(&db, &blob, Some("replacement-new"));
+    db.set_tree_entry("main", "slot.txt", Some(&replaced))
+        .unwrap();
+    sql_exec(
+        &db_path,
+        "UPDATE entities SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z' WHERE id = 'replaced-old';",
+    );
+    db.set_tree_entry("main", "slot.txt", Some(&replacement))
+        .unwrap();
+    let immediate_replace = db
+        .gc_orphan_entities(true, chrono::Utc::now(), grace)
+        .unwrap();
+    assert_eq!(immediate_replace.eligible_orphans, 0);
+    assert!(db.get_entity(&replaced).unwrap().is_some());
+}
+
+#[test]
+fn corrupt_embedding_row_logs_warning_instead_of_silent_drop() {
+    #[derive(Clone)]
+    struct LogBuf(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> Self::Writer {
+            self.clone()
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("corrupt.sqlite");
+    let db = MetaDb::open(&db_path).unwrap();
+    let blob = hash_of(b"corrupt-vec");
+    db.record_blob(&blob, 11).unwrap();
+    create_file_entity(&db, &blob, Some("good"));
+    create_file_entity(&db, &blob, Some("corrupt"));
+    db.store_embedding("good", "ext", &[1.0, 0.0]).unwrap();
+    let nan_bytes = [f32::NAN.to_le_bytes(), 1.0f32.to_le_bytes()].concat();
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute(
+        "INSERT INTO ai_semantics_embeddings (entity_id, model, dim, embedding_f32, updated_at)
+         VALUES ('corrupt', 'ext', 2, ?1, '2026-01-01T00:00:00Z')",
+        rusqlite::params![nan_bytes],
+    )
+    .unwrap();
+    drop(conn);
+
+    let capture = LogBuf(std::sync::Arc::new(std::sync::Mutex::new(Vec::new())));
+    let subscriber = tracing_subscriber::fmt()
+        .with_writer(capture.clone())
+        .with_ansi(false)
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+
+    let hits = db.search_vector(&[1.0, 0.0], Some(5)).unwrap();
+    assert_eq!(ids_of(&hits.results), vec!["good"]);
+    let logs = String::from_utf8_lossy(&capture.0.lock().unwrap()).into_owned();
+    assert!(
+        logs.contains("skipping corrupt embedding row"),
+        "expected warning log for corrupt embedding row, got: {logs}"
+    );
 }

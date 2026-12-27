@@ -16,6 +16,7 @@ pub struct PathsConfig {
     pub data_root: PathBuf,
     pub sqlite_path: PathBuf,
 }
+
 impl Default for PathsConfig {
     fn default() -> Self {
         Self {
@@ -32,6 +33,7 @@ pub struct GcConfig {
     pub orphan_grace_secs: u64,
     pub staging_grace_secs: u64,
 }
+
 impl Default for GcConfig {
     fn default() -> Self {
         Self {
@@ -46,6 +48,7 @@ impl Default for GcConfig {
 #[serde(default)]
 pub struct AiConfig {
     pub sqlite_vec_path: Option<PathBuf>,
+    pub embedding_dim: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -68,6 +71,7 @@ pub struct SourceConfig {
     pub batch_max_files: u64,
     pub batch_max_bytes: u64,
 }
+
 impl Default for SourceConfig {
     fn default() -> Self {
         Self {
@@ -88,6 +92,7 @@ impl Default for SourceConfig {
 pub struct IngestConfig {
     pub poll_interval_secs: u64,
 }
+
 impl Default for IngestConfig {
     fn default() -> Self {
         Self {
@@ -108,10 +113,14 @@ pub struct AppConfig {
 
 impl AppConfig {
     pub fn load_raw(path: Option<&Path>) -> Result<Self> {
-        match path.filter(|p| !p.as_os_str().is_empty()) {
-            Some(p) => {
-                let s = std::fs::read_to_string(p).map_err(|e| anyhow!("config: {e}"))?;
-                toml::from_str(&s).map_err(|e| anyhow!("config: {e}"))
+        match path.filter(|candidate| !candidate.as_os_str().is_empty()) {
+            Some(config_path) => {
+                let raw_toml = std::fs::read_to_string(config_path).map_err(|err| {
+                    anyhow!("failed to read config {}: {err}", config_path.display())
+                })?;
+                toml::from_str(&raw_toml).map_err(|err| {
+                    anyhow!("failed to parse config {}: {err}", config_path.display())
+                })
             }
             None => Ok(Self::default()),
         }
@@ -121,16 +130,16 @@ impl AppConfig {
         if self.paths.sqlite_path.as_os_str().is_empty() {
             self.paths.sqlite_path = self.paths.data_root.join("snowstor.sqlite");
         }
-        if let Ok(v) = std::env::var("SNOWSTOR_POLL_INTERVAL_SECS") {
-            self.ingest.poll_interval_secs = v
+        if let Ok(raw_interval) = std::env::var("SNOWSTOR_POLL_INTERVAL_SECS") {
+            self.ingest.poll_interval_secs = raw_interval
                 .trim()
                 .parse()
-                .map_err(|_| anyhow!("bad poll_interval_secs"))?;
+                .map_err(|_| anyhow!("invalid SNOWSTOR_POLL_INTERVAL_SECS: {raw_interval:?}"))?;
         }
         self.ai.sqlite_vec_path = self
             .ai
             .sqlite_vec_path
-            .filter(|p| !p.as_os_str().is_empty());
+            .filter(|path| !path.as_os_str().is_empty());
         self.validate()?;
         Ok(self)
     }
@@ -142,26 +151,31 @@ impl AppConfig {
                 && self.ingest.poll_interval_secs >= 1,
             "invalid paths or poll interval"
         );
-        let mut seen = HashSet::new();
-        for s in &self.sources {
-            let b = s.id.as_bytes();
-            let ok = !b.is_empty()
-                && b.len() <= 64
-                && b[0].is_ascii_alphanumeric()
-                && b[1..]
+        if let Some(dim) = self.ai.embedding_dim {
+            ensure!(dim >= 1, "invalid ai.embedding_dim: must be >= 1");
+        }
+        let mut seen_ids = HashSet::new();
+        for source in &self.sources {
+            let bytes = source.id.as_bytes();
+            let valid_id = !bytes.is_empty()
+                && bytes.len() <= 64
+                && bytes[0].is_ascii_alphanumeric()
+                && bytes[1..]
                     .iter()
-                    .all(|x| x.is_ascii_alphanumeric() || matches!(x, b'.' | b'_' | b'-'));
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'));
             ensure!(
-                ok && seen.insert(s.id.as_str()),
-                "invalid source id {:?}",
-                s.id
+                valid_id && seen_ids.insert(source.id.as_str()),
+                "invalid or duplicate source id {:?}",
+                source.id
             );
             ensure!(
-                !s.path.as_os_str().is_empty() && s.batch_max_files >= 1 && s.batch_max_bytes >= 1,
+                !source.path.as_os_str().is_empty()
+                    && source.batch_max_files >= 1
+                    && source.batch_max_bytes >= 1,
                 "invalid source {}",
-                s.id
+                source.id
             );
-            validate_tree_name(&s.tree)?;
+            validate_tree_name(&source.tree)?;
         }
         Ok(())
     }

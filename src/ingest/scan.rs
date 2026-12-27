@@ -30,9 +30,6 @@ pub(super) struct ScannedEntry {
 pub fn system_time_to_utc(time: SystemTime) -> DateTime<Utc> {
     DateTime::<Utc>::from(time)
 }
-pub fn system_time_to_rfc3339(time: SystemTime) -> String {
-    DateTime::<Utc>::from(time).to_rfc3339_opts(SecondsFormat::Nanos, true)
-}
 fn meta_from_parts(
     mtime: DateTime<Utc>,
     mode: u32,

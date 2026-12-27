@@ -284,31 +284,6 @@ pub fn generate_ulid() -> String {
     }
     String::from_utf8(out.to_vec()).expect("Crockford alphabet is ASCII")
 }
-pub fn validate_ulid(value: &str) -> Result<()> {
-    let b = value.as_bytes();
-    if b.len() != ULID_LEN
-        || !(b'0'..=b'7').contains(&b[0])
-        || !b.iter().all(|x| CROCKFORD.contains(x))
-    {
-        bail!("invalid ULID: {value:?}");
-    }
-    Ok(())
-}
-pub fn is_valid_ulid(v: &str) -> bool {
-    validate_ulid(v).is_ok()
-}
-pub fn ulid_timestamp_millis(v: &str) -> Result<u64> {
-    validate_ulid(v)?;
-    let mut m = 0u64;
-    for b in v.as_bytes().iter().take(10) {
-        let i = CROCKFORD
-            .iter()
-            .position(|c| c == b)
-            .ok_or_else(|| anyhow::anyhow!("invalid ULID"))? as u64;
-        m = (m << 5) | i;
-    }
-    Ok(m)
-}
 pub fn generate_uuid_v4() -> String {
     let mut b = random_bytes::<16>();
     b[6] = (b[6] & 0x0f) | 0x40;

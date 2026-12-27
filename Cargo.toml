@@ -28,5 +28,10 @@ toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 
+[features]
+default = []
+test-util = []
+
 [dev-dependencies]
+snowstor = { path = ".", features = ["test-util"] }
 tempfile = "3"

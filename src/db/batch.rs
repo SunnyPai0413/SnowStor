@@ -148,6 +148,11 @@ pub(super) fn ingest_item_conn(
          ON CONFLICT(tree_id, virtual_path) DO UPDATE SET entity_id = excluded.entity_id, updated_at = excluded.updated_at",
         params![tree_id, item.virtual_path, entity_id, ts],
     )?;
+    if let Some(old_id) = existing_id {
+        if old_id != entity_id {
+            touch_entity_updated_at_conn(conn, &old_id, at)?;
+        }
+    }
     let mut mirror_updated = false;
     if let (Some(source_id), Some(hash), Some(size)) =
         (&item.source_id, &item.blob_hash, item.blob_size)

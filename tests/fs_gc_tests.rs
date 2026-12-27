@@ -7,8 +7,8 @@ use std::process::Command;
 
 use common::*;
 use snowstor::{
-    ensure_same_fs, run_blob_gc, validate_tree_name, validate_virtual_path, BlobHash, BlobStore,
-    GcOptions, IngestMethod, LocalIngestOptions,
+    ensure_same_fs, ingest_source, run_blob_gc, validate_tree_name, validate_virtual_path,
+    BlobHash, BlobStore, GcOptions, IngestMethod, LocalIngestOptions,
 };
 
 fn fresh_store() -> (tempfile::TempDir, BlobStore) {
@@ -358,10 +358,32 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
     assert!(env.view_path("main", "stale.txt").exists());
 
     env.db.remove_tree_entry("main", "stale.txt").unwrap();
+    // Even if created long ago, a freshly detached entity must be protected when grace > 0.
     sql_exec(
         env.sqlite_path(),
         &format!(
             "UPDATE entities SET created_at = '1970-01-01T00:00:00Z' WHERE id = '{stale_id}';"
+        ),
+    );
+    let protected = env.ok(&[
+        "gc",
+        "--prune-orphans",
+        "--orphan-grace-secs",
+        "3600",
+        "--grace-secs",
+        "3600",
+        "--staging-grace-secs",
+        "3600",
+    ]);
+    assert!(
+        protected.contains("orphans: total=1 eligible=0 pruned=0"),
+        "stdout: {protected}"
+    );
+    assert!(env.db.get_entity(&stale_id).unwrap().is_some());
+    sql_exec(
+        env.sqlite_path(),
+        &format!(
+            "UPDATE entities SET updated_at = '1970-01-01T00:00:00Z' WHERE id = '{stale_id}';"
         ),
     );
     let old_staging = env.data_root().join("staging/old.tmp");
@@ -372,7 +394,7 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
         "gc",
         "--prune-orphans",
         "--orphan-grace-secs",
-        "0",
+        "60",
         "--grace-secs",
         "60",
         "--staging-grace-secs",
@@ -382,7 +404,7 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
     let gc_pos = out.find("gc dry_run=false").unwrap();
     assert!(mat_pos < gc_pos, "materialize must run before gc: {out}");
     assert!(
-        out.contains("materialize dry_run=false linked=0 unchanged=1 unlinked=1 dirs_created=0 dirs_removed=0 symlinks_updated=0"),
+        out.contains("materialize dry_run=false linked=0 unchanged=1 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"),
         "stdout: {out}"
     );
     assert!(out.contains("pruned=1"), "stdout: {out}");
@@ -394,6 +416,10 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
     assert!(!env.view_path("main", "stale.txt").exists());
     assert!(!stale_blob.exists());
     assert!(env.db.get_entity(&stale_id).unwrap().is_none());
+    assert!(
+        env.db.get_blob(&stale_hash).unwrap().is_none(),
+        "GC must delete SQLite blobs row for physically deleted blob"
+    );
     assert!(!old_staging.exists());
     let active_view = env.view_path("main", "active.txt");
     assert_eq!(ino_of(&active_view), ino_of(&active_blob));
@@ -452,6 +478,64 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
     let skipped = env.ok(&["gc", "--gc-enabled", "false"]);
     assert!(skipped.contains("gc skipped:"), "stdout: {skipped}");
     assert!(doomed_path.is_file());
+}
+
+#[test]
+fn gc_clears_mirror_state_so_detached_and_gc_deleted_mirror_file_reingests() {
+    let env = Env::new();
+    env.db.create_tree("mirror").unwrap();
+    let src = env.source_dir("mirror-gc");
+    let src_file = src.join("photo.bin");
+    write_file(&src_file, b"mirror gc content");
+    set_mtime(&src_file, old_time(300));
+
+    let cfg = mirror("m-gc", "mirror", &src, 0);
+    let first = ingest_source(&cfg, &env.db, &env.store, None).unwrap();
+    assert_eq!(first.files_ingested, 1);
+    let hash = hash_of(b"mirror gc content");
+    let blob_path = env.store.resolve_path(&hash);
+    assert!(env
+        .db
+        .get_mirror_state("m-gc", "photo.bin")
+        .unwrap()
+        .is_some());
+
+    // Remove from tree, expire grace, and run full CLI gc --prune-orphans.
+    env.db.remove_tree_entry("mirror", "photo.bin").unwrap();
+    sql_exec(
+        env.sqlite_path(),
+        "UPDATE entities SET updated_at = '2020-01-01T00:00:00Z';",
+    );
+    set_mtime(&blob_path, old_time(300));
+    let out = env.ok(&[
+        "gc",
+        "--prune-orphans",
+        "--orphan-grace-secs",
+        "60",
+        "--grace-secs",
+        "60",
+        "--staging-grace-secs",
+        "60",
+    ]);
+    assert!(out.contains("pruned=1"), "stdout: {out}");
+    assert!(!blob_path.exists());
+    assert!(env.db.get_blob(&hash).unwrap().is_none());
+    assert!(
+        env.db
+            .get_mirror_state("m-gc", "photo.bin")
+            .unwrap()
+            .is_none(),
+        "GC must clear mirror_state rows pointing to deleted blobs"
+    );
+
+    // Subsequent mirror scan of the unchanged file must NOT skip it.
+    let reingest = ingest_source(&cfg, &env.db, &env.store, None).unwrap();
+    assert_eq!(reingest.files_ingested, 1);
+    assert!(blob_path.is_file());
+    assert_eq!(
+        fs::read(env.view_path("mirror", "photo.bin")).unwrap(),
+        b"mirror gc content"
+    );
 }
 
 #[test]

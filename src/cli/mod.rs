@@ -12,7 +12,7 @@ use crate::config::AppConfig;
 use crate::db::MetaDb;
 use crate::export::export_tree;
 use crate::fs::BlobStore;
-use crate::gc::{run_blob_gc, GcOptions};
+use crate::gc::{run_gc_with_db, GcOptions};
 use crate::ingest::{ingest_all, ingest_all_with_stop, IngestReport};
 use crate::materialize::{materialize, materialize_all, MaterializeReport};
 
@@ -52,6 +52,13 @@ pub struct GlobalArgs {
         value_name = "PATH"
     )]
     pub sqlite_vec_path: Option<PathBuf>,
+    #[arg(
+        long = "embedding-dim",
+        global = true,
+        env = "SNOWSTOR_EMBEDDING_DIM",
+        value_name = "DIM"
+    )]
+    pub embedding_dim: Option<usize>,
     #[arg(
         long = "gc-enabled",
         global = true,
@@ -249,24 +256,28 @@ pub enum AiCommand {
         #[arg(long)]
         limit: Option<usize>,
     },
+    RebuildVec {
+        #[arg(long = "dim", value_name = "DIM")]
+        dim: Option<usize>,
+    },
 }
 
 pub async fn run(cli: Cli) -> Result<()> {
     let config = load_config(&cli.global)?;
     match cli.command {
         Command::Migrate => run_migrate(&config),
-        Command::Ingest => run_ingest(&config).await,
+        Command::Ingest => run_ingest(&config),
         Command::Watch => run_watch(&config).await,
         Command::Export {
             tree,
             virtual_path,
             dest,
-        } => run_export(&config, &tree, virtual_path.as_deref(), &dest).await,
+        } => run_export(&config, &tree, virtual_path.as_deref(), &dest),
         Command::Materialize { tree, dry_run } => {
             run_materialize(&config, tree.as_deref(), dry_run)
         }
         Command::Tree { command } => run_tree(&config, command),
-        Command::Entity { command } => commands::run_entity(&config, command).await,
+        Command::Entity { command } => commands::run_entity(&config, command),
         Command::Gc {
             prune_orphans,
             grace_secs,
@@ -284,35 +295,43 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn load_config(g: &GlobalArgs) -> Result<AppConfig> {
-    let mut c = AppConfig::load_raw(g.config.as_deref())
-        .map_err(|e| anyhow!("failed to load configuration: {e}"))?;
-    if let Some(v) = &g.data_root {
-        c.paths.data_root = v.clone();
+fn load_config(global: &GlobalArgs) -> Result<AppConfig> {
+    let mut config = AppConfig::load_raw(global.config.as_deref())
+        .map_err(|err| anyhow!("failed to load configuration: {err}"))?;
+    if let Some(value) = &global.data_root {
+        config.paths.data_root = value.clone();
     }
-    if let Some(v) = &g.sqlite_path {
-        c.paths.sqlite_path = v.clone();
+    if let Some(value) = &global.sqlite_path {
+        config.paths.sqlite_path = value.clone();
     }
-    if let Some(v) = g.gc_enabled {
-        c.gc.enabled = v;
+    if let Some(value) = global.gc_enabled {
+        config.gc.enabled = value;
     }
-    if let Some(v) = g.orphan_grace_secs {
-        c.gc.orphan_grace_secs = v;
+    if let Some(value) = global.orphan_grace_secs {
+        config.gc.orphan_grace_secs = value;
     }
-    if let Some(v) = g.staging_grace_secs {
-        c.gc.staging_grace_secs = v;
+    if let Some(value) = global.staging_grace_secs {
+        config.gc.staging_grace_secs = value;
     }
-    if let Some(v) = &g.sqlite_vec_path {
-        c.ai.sqlite_vec_path = Some(v.clone());
+    if let Some(value) = &global.sqlite_vec_path {
+        config.ai.sqlite_vec_path = Some(value.clone());
     }
-    c.finalize()
-        .map_err(|e| anyhow!("failed to load configuration: {e}"))
+    if let Some(value) = global.embedding_dim {
+        config.ai.embedding_dim = Some(value);
+    }
+    config
+        .finalize()
+        .map_err(|err| anyhow!("failed to load configuration: {err}"))
 }
 
 pub(super) fn open_db(config: &AppConfig) -> Result<MetaDb> {
     let path = &config.paths.sqlite_path;
-    let db = MetaDb::open_with_vec_extension(path, config.ai.sqlite_vec_path.as_deref())
-        .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+    let db = MetaDb::open_with_ai_config(
+        path,
+        config.ai.sqlite_vec_path.as_deref(),
+        config.ai.embedding_dim,
+    )
+    .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
     if let Some(warning) = db.extension_warning() {
         eprintln!("warning: {warning}");
     }
@@ -350,10 +369,10 @@ fn print_ingest_report(report: &IngestReport) {
     }
 }
 
-async fn run_ingest(config: &AppConfig) -> Result<()> {
+fn run_ingest(config: &AppConfig) -> Result<()> {
     let db = open_db(config)?;
     let store = open_store(config)?;
-    print_ingest_report(&ingest_all(config, &db, &store).await?);
+    print_ingest_report(&ingest_all(config, &db, &store)?);
     Ok(())
 }
 
@@ -365,8 +384,18 @@ async fn run_watch(config: &AppConfig) -> Result<()> {
     let mut ctrl_c = Box::pin(tokio::signal::ctrl_c());
     loop {
         let mut stopping = stop.load(Ordering::SeqCst);
-        let pass = ingest_all_with_stop(config, &db, &store, Some(stop.as_ref()));
-        tokio::pin!(pass);
+        let pass_config = config.clone();
+        let pass_db = db.clone();
+        let pass_store = store.clone();
+        let pass_stop = stop.clone();
+        let mut handle = tokio::task::spawn_blocking(move || {
+            ingest_all_with_stop(
+                &pass_config,
+                &pass_db,
+                &pass_store,
+                Some(pass_stop.as_ref()),
+            )
+        });
         let report = loop {
             tokio::select! {
                 biased;
@@ -374,7 +403,7 @@ async fn run_watch(config: &AppConfig) -> Result<()> {
                     stopping = true;
                     stop.store(true, Ordering::SeqCst);
                 }
-                result = &mut pass => break result?,
+                result = &mut handle => break result.context("ingest worker panicked")??,
             }
         };
         print_ingest_report(&report);
@@ -390,7 +419,7 @@ async fn run_watch(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
-async fn run_export(
+fn run_export(
     config: &AppConfig,
     tree: &str,
     virtual_path: Option<&str>,
@@ -398,7 +427,7 @@ async fn run_export(
 ) -> Result<()> {
     let db = open_db(config)?;
     let store = open_store(config)?;
-    let report = export_tree(&db, &store, tree, virtual_path, dest).await?;
+    let report = export_tree(&db, &store, tree, virtual_path, dest)?;
     println!(
         "exported: files={} directories={} symlinks={} empty_directories={}",
         report.files_written,
@@ -446,17 +475,12 @@ fn run_tree(config: &AppConfig, command: TreeCommand) -> Result<()> {
             }
         }
         TreeCommand::Ls { name, virtual_path } => {
-            for e in db.list_tree_entries_with_prefix(&name, virtual_path.as_deref())? {
-                let (id, kind) = match e.entity_id.as_deref() {
-                    Some(id) => (
-                        id,
-                        db.get_entity(id)?
-                            .map(|x| x.kind.as_str())
-                            .unwrap_or("missing"),
-                    ),
+            for entry in db.list_resolved_tree_entries(&name, virtual_path.as_deref())? {
+                let (id, kind) = match entry.entity.as_ref() {
+                    Some(entity) => (entity.id.as_str(), entity.kind.as_str()),
                     None => ("-", "empty-dir"),
                 };
-                println!("{}\t{}\t{}", e.virtual_path, id, kind);
+                println!("{}\t{}\t{}", entry.virtual_path, id, kind);
             }
         }
         TreeCommand::Mount {
@@ -518,14 +542,12 @@ fn run_gc(
         let grace = ChronoDuration::seconds(i64::try_from(secs).unwrap_or(i64::MAX));
         orphan_report = Some(db.gc_orphan_entities(!dry_run, now, grace)?);
     }
-    let active = db.active_blob_hashes()?;
     let options = GcOptions {
         file_grace_secs: grace_secs.unwrap_or(config.gc.orphan_grace_secs),
         staging_grace_secs: config.gc.staging_grace_secs,
         dry_run,
     };
-    let report =
-        run_blob_gc(&store, active.iter(), options).context("filesystem blob GC failed")?;
+    let report = run_gc_with_db(&db, &store, options).context("filesystem blob GC failed")?;
     println!(
         "gc dry_run={} active_blobs={} deleted={} would_delete={} protected={} skipped={}",
         report.dry_run,

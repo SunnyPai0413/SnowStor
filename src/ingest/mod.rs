@@ -1,6 +1,5 @@
 //! Local directory ingester for dropzone and mirror sources.
-use std::ffi::OsString;
-use std::io::ErrorKind as EK;
+use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -17,7 +16,7 @@ use crate::model::{EntityKind, EntityMeta, IngestBatchItem, IngestClueInput};
 
 mod scan;
 pub(crate) use scan::hash_file;
-pub use scan::{entity_meta_from_metadata, system_time_to_rfc3339, system_time_to_utc};
+pub use scan::{entity_meta_from_metadata, system_time_to_utc};
 use scan::{is_stable, open_source_file_at, pinned_fd_path, rel_components, scan_source};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +35,7 @@ pub struct SourceIngestReport {
     pub syncfs_calls: usize,
     pub transactions: usize,
 }
+
 impl SourceIngestReport {
     pub fn total_ingested(&self) -> usize {
         self.files_ingested + self.symlinks_ingested + self.directories_ingested
@@ -46,6 +46,7 @@ impl SourceIngestReport {
 pub struct IngestReport {
     pub sources: Vec<SourceIngestReport>,
 }
+
 impl IngestReport {
     pub fn total_ingested(&self) -> usize {
         self.sources
@@ -53,21 +54,20 @@ impl IngestReport {
             .map(SourceIngestReport::total_ingested)
             .sum()
     }
-    pub fn total_files_ingested(&self) -> usize {
-        self.sources.iter().map(|s| s.files_ingested).sum()
-    }
 }
 
 struct PendingDelete {
     path: PathBuf,
     fingerprint: SourceFingerprint,
 }
+
 #[derive(Default)]
 struct BatchState {
     items: Vec<IngestBatchItem>,
     deletes: Vec<PendingDelete>,
     bytes: u64,
 }
+
 enum UnlinkOutcome {
     Removed,
     Missing,
@@ -84,15 +84,21 @@ fn existing_entity_matches(
     let Some(entry) = db.get_tree_entry(tree, virtual_path)? else {
         return Ok(false);
     };
-    let Some(id) = entry.entity_id else {
+    let Some(entity_id) = entry.entity_id else {
         return Ok(false);
     };
-    let Some(entity) = db.get_entity(&id)? else {
+    let Some(entity) = db.get_entity(&entity_id)? else {
         return Ok(false);
     };
     Ok(entity.kind == kind && entity.meta == *meta)
 }
 
+/// Safely unlink a committed dropzone source file or symlink without renaming it
+/// into any temporary/quarantine file inside the Syncthing-watched directory.
+///
+/// For regular files we open with `O_RDONLY | O_NOFOLLOW`, verify the `fstat`
+/// fingerprint `(dev, ino, size, mtime)` matches what was ingested, re-check
+/// `fstatat(AT_SYMLINK_NOFOLLOW)` right before `unlinkat`, and unlink directly.
 fn unlink_source_if_unchanged(
     root: &Path,
     path: &Path,
@@ -104,80 +110,88 @@ fn unlink_source_if_unchanged(
             path.display()
         )
     })?;
-    let mut comps = rel_components(rel)?;
-    let leaf = comps.pop().ok_or_else(|| {
+    let mut components = rel_components(rel)?;
+    let leaf = components.pop().ok_or_else(|| {
         anyhow!(
             "refusing to unlink source path without a file name: {}",
             path.display()
         )
     })?;
-    let root_fd = sfs::open_dir_nofollow(root)?;
-    let mut cur = root_fd;
-    for name in &comps {
-        cur = match sfs::openat_dir_nofollow(cur.as_raw_fd(), name) {
+
+    let mut parent_fd = sfs::open_dir_nofollow(root)?;
+    for segment in &components {
+        parent_fd = match sfs::openat_dir_nofollow(parent_fd.as_raw_fd(), segment) {
             Ok(fd) => fd,
-            Err(e) if e.kind() == EK::NotFound => return Ok(UnlinkOutcome::Missing),
-            Err(e) if sfs::is_no_follow_error(&e) => bail!(
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UnlinkOutcome::Missing),
+            Err(err) if sfs::is_no_follow_error(&err) => bail!(
                 "refusing to unlink source path {}: parent {:?} is a symlink or non-directory",
                 path.display(),
-                name.to_string_lossy()
+                segment.to_string_lossy()
             ),
-            Err(e) => return Err(e.into()),
+            Err(err) => return Err(err.into()),
         };
     }
-    let mut quarantine: Option<OsString> = None;
-    for _ in 0..16 {
-        let candidate = sfs::unique_temp_name("unlink");
-        match sfs::renameat2_noreplace(cur.as_raw_fd(), &leaf, cur.as_raw_fd(), &candidate) {
-            Ok(()) => {
-                quarantine = Some(candidate);
-                break;
-            }
-            Err(e) if e.kind() == EK::NotFound => return Ok(UnlinkOutcome::Missing),
-            Err(e) if e.kind() == EK::AlreadyExists => continue,
-            Err(e) => return Err(e.into()),
-        }
-    }
-    let Some(quarantine) = quarantine else {
+
+    let parent_raw_fd = parent_fd.as_raw_fd();
+    let initial_stat = match sfs::fstatat_nofollow(parent_raw_fd, &leaf) {
+        Ok(stat) => stat,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UnlinkOutcome::Missing),
+        Err(err) => return Err(err.into()),
+    };
+
+    if sfs::mode_is_dir(&initial_stat) {
         bail!(
-            "failed to allocate a quarantine name for source {}",
+            "refusing to unlink source path {}: path became a directory",
             path.display()
-        )
-    };
-    let st = match sfs::fstatat_nofollow(cur.as_raw_fd(), &quarantine) {
-        Ok(s) => s,
-        Err(e) if e.kind() == EK::NotFound => return Ok(UnlinkOutcome::Missing),
-        Err(e) => {
-            let _ = sfs::renameat2_noreplace(cur.as_raw_fd(), &quarantine, cur.as_raw_fd(), &leaf);
-            return Err(e.into());
-        }
-    };
-    if SourceFingerprint::from_stat(&st) != *expected {
-        return match sfs::renameat2_noreplace(cur.as_raw_fd(), &quarantine, cur.as_raw_fd(), &leaf)
-        {
-            Ok(()) => Ok(UnlinkOutcome::Changed),
-            Err(e) if e.kind() == EK::AlreadyExists => {
-                tracing::warn!(path = %path.display(), "source changed and name recreated; leaving quarantined");
-                Ok(UnlinkOutcome::Changed)
-            }
-            Err(e) if e.kind() == EK::NotFound => Ok(UnlinkOutcome::Changed),
-            Err(e) => Err(e.into()),
-        };
+        );
     }
-    match sfs::unlinkat(cur.as_raw_fd(), &quarantine, false) {
+
+    if sfs::mode_is_symlink(&initial_stat) {
+        if SourceFingerprint::from_stat(&initial_stat) != *expected {
+            return Ok(UnlinkOutcome::Changed);
+        }
+    } else if sfs::mode_is_file(&initial_stat) {
+        let file_fd = match sfs::openat_file_nofollow(parent_raw_fd, &leaf) {
+            Ok(fd) => fd,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UnlinkOutcome::Missing),
+            Err(err) if err.raw_os_error() == Some(libc::ELOOP) => {
+                return Ok(UnlinkOutcome::Changed)
+            }
+            Err(err) => return Err(err.into()),
+        };
+        let fd_stat = sfs::fstat(file_fd.as_raw_fd())?;
+        if !sfs::mode_is_file(&fd_stat) || SourceFingerprint::from_stat(&fd_stat) != *expected {
+            return Ok(UnlinkOutcome::Changed);
+        }
+        let latest_stat = match sfs::fstatat_nofollow(parent_raw_fd, &leaf) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => return Ok(UnlinkOutcome::Missing),
+            Err(err) => return Err(err.into()),
+        };
+        if !sfs::mode_is_file(&latest_stat)
+            || SourceFingerprint::from_stat(&latest_stat) != *expected
+        {
+            return Ok(UnlinkOutcome::Changed);
+        }
+        drop(file_fd);
+    } else {
+        return Ok(UnlinkOutcome::Changed);
+    }
+
+    match sfs::unlinkat(parent_raw_fd, &leaf, false) {
         Ok(()) => Ok(UnlinkOutcome::Removed),
-        Err(e) if e.kind() == EK::NotFound => Ok(UnlinkOutcome::Missing),
-        Err(e) if e.raw_os_error() == Some(libc::EISDIR) => {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(UnlinkOutcome::Missing),
+        Err(err) if err.raw_os_error() == Some(libc::EISDIR) => {
             bail!(
                 "refusing to unlink source path {}: path became a directory",
                 path.display()
             )
         }
-        Err(e) => Err(e.into()),
+        Err(err) => Err(err.into()),
     }
 }
 
-async fn flush_batch<F: FnMut(&Path)>(
+fn flush_batch<F: FnMut(&Path)>(
     source: &SourceConfig,
     db: &MetaDb,
     store: &BlobStore,
@@ -201,23 +215,34 @@ async fn flush_batch<F: FnMut(&Path)>(
             EntityKind::Group => report.directories_ingested += 1,
         }
     }
-    materialize_tree(db, store, &source.tree, false)
-        .context("incremental materialize failed after batch commit")?;
+    // Once blobs are durable (syncfs) and SQLite has committed this batch,
+    // immediately unlink this batch's dropzone sources so a failure in a later
+    // batch never causes already-committed batches to be re-ingested.
     if source.mode == SourceMode::Dropzone {
-        for delete in state.deletes.drain(..) {
-            if let Some(cb) = before_unlink.as_deref_mut() {
-                cb(&delete.path);
+        for pending in state.deletes.drain(..) {
+            if let Some(callback) = before_unlink.as_deref_mut() {
+                callback(&pending.path);
             }
-            match unlink_source_if_unchanged(&source.path, &delete.path, &delete.fingerprint) {
+            match unlink_source_if_unchanged(&source.path, &pending.path, &pending.fingerprint) {
                 Ok(UnlinkOutcome::Removed) => {}
                 Ok(UnlinkOutcome::Changed) => {
-                    tracing::warn!(path = %delete.path.display(), "source changed; refusing to delete")
+                    tracing::warn!(
+                        path = %pending.path.display(),
+                        "source changed; refusing to delete"
+                    )
                 }
                 Ok(UnlinkOutcome::Missing) => {
-                    tracing::warn!(path = %delete.path.display(), "source disappeared before unlink")
+                    tracing::warn!(
+                        path = %pending.path.display(),
+                        "source disappeared before unlink"
+                    )
                 }
-                Err(e) => {
-                    tracing::warn!(path = %delete.path.display(), error = %e, "refusing to delete source")
+                Err(err) => {
+                    tracing::warn!(
+                        path = %pending.path.display(),
+                        error = %err,
+                        "refusing to delete source"
+                    )
                 }
             }
         }
@@ -228,17 +253,18 @@ async fn flush_batch<F: FnMut(&Path)>(
     Ok(())
 }
 
-pub async fn ingest_source(
+pub fn ingest_source(
     source: &SourceConfig,
     db: &MetaDb,
     store: &BlobStore,
     stop: Option<&AtomicBool>,
 ) -> Result<SourceIngestReport> {
-    ingest_source_impl::<fn(&Path)>(source, db, store, stop, None).await
+    ingest_source_impl::<fn(&Path)>(source, db, store, stop, None)
 }
 
+#[cfg(any(test, feature = "test-util"))]
 #[doc(hidden)]
-pub async fn ingest_source_with_before_unlink_hook<F>(
+pub fn ingest_source_with_before_unlink_hook<F>(
     source: &SourceConfig,
     db: &MetaDb,
     store: &BlobStore,
@@ -247,10 +273,10 @@ pub async fn ingest_source_with_before_unlink_hook<F>(
 where
     F: FnMut(&Path),
 {
-    ingest_source_impl(source, db, store, None, Some(&mut hook)).await
+    ingest_source_impl(source, db, store, None, Some(&mut hook))
 }
 
-async fn ingest_source_impl<F: FnMut(&Path)>(
+fn ingest_source_impl<F: FnMut(&Path)>(
     source: &SourceConfig,
     db: &MetaDb,
     store: &BlobStore,
@@ -275,8 +301,9 @@ async fn ingest_source_impl<F: FnMut(&Path)>(
     let now = Utc::now();
     let mut state = BatchState::default();
     let mut stopped_early = false;
+
     for entry in &entries {
-        if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             stopped_early = true;
             break;
         }
@@ -330,8 +357,7 @@ async fn ingest_source_impl<F: FnMut(&Path)>(
                 &mut state,
                 &mut report,
                 before_unlink.as_deref_mut(),
-            )
-            .await?;
+            )?;
         }
         let mut item = IngestBatchItem {
             tree_name: source.tree.clone(),
@@ -390,27 +416,27 @@ async fn ingest_source_impl<F: FnMut(&Path)>(
                 &mut state,
                 &mut report,
                 before_unlink.as_deref_mut(),
-            )
-            .await?;
+            )?;
         }
     }
     if !state.items.is_empty() {
-        flush_batch(source, db, store, &mut state, &mut report, before_unlink).await?;
+        flush_batch(source, db, store, &mut state, &mut report, before_unlink)?;
     }
+
     if source.mode == SourceMode::Dropzone && !stopped_early {
         cleanup_empty_dirs(&source.path);
     }
-    if source.mode == SourceMode::Mirror
-        && !stopped_early
-        && !stop.is_some_and(|f| f.load(Ordering::SeqCst))
-    {
+
+    // Materialize once per scan and only when at least one item was ingested;
+    // idle polls (especially mirror mode) never walk views/.
+    if report.total_ingested() > 0 {
         materialize_tree(db, store, &source.tree, false)
-            .context("incremental materialize failed for mirror tree")?;
+            .context("incremental materialize failed after ingest commit")?;
     }
     Ok(report)
 }
 
-pub async fn ingest_all_with_stop(
+pub fn ingest_all_with_stop(
     config: &AppConfig,
     db: &MetaDb,
     store: &BlobStore,
@@ -418,33 +444,28 @@ pub async fn ingest_all_with_stop(
 ) -> Result<IngestReport> {
     let mut report = IngestReport::default();
     for source in &config.sources {
-        if stop.is_some_and(|f| f.load(Ordering::SeqCst)) {
+        if stop.is_some_and(|flag| flag.load(Ordering::SeqCst)) {
             break;
         }
-        report
-            .sources
-            .push(ingest_source(source, db, store, stop).await?);
+        report.sources.push(ingest_source(source, db, store, stop)?);
     }
     Ok(report)
 }
-pub async fn ingest_all(
-    config: &AppConfig,
-    db: &MetaDb,
-    store: &BlobStore,
-) -> Result<IngestReport> {
-    ingest_all_with_stop(config, db, store, None).await
+
+pub fn ingest_all(config: &AppConfig, db: &MetaDb, store: &BlobStore) -> Result<IngestReport> {
+    ingest_all_with_stop(config, db, store, None)
 }
 
 fn cleanup_empty_dirs(root: &Path) {
     let root_fd = match sfs::open_dir_nofollow(root) {
         Ok(fd) => fd,
-        Err(e) => {
-            tracing::warn!(path = %root.display(), error = %e, "failed to open dropzone root");
+        Err(err) => {
+            tracing::warn!(path = %root.display(), error = %err, "failed to open dropzone root");
             return;
         }
     };
-    if let Err(e) = cleanup_empty_dirs_at(root_fd.as_raw_fd(), Path::new(""), root) {
-        tracing::warn!(path = %root.display(), error = %e, "failed to clean dropzone directories");
+    if let Err(err) = cleanup_empty_dirs_at(root_fd.as_raw_fd(), Path::new(""), root) {
+        tracing::warn!(path = %root.display(), error = %err, "failed to clean dropzone directories");
     }
 }
 
@@ -455,35 +476,39 @@ fn cleanup_empty_dirs_at(dir_fd: RawFd, rel_dir: &Path, display: &Path) -> Resul
             continue;
         }
         let child_display = display.join(&name);
-        let st = match sfs::fstatat_nofollow(dir_fd, &name) {
-            Ok(s) => s,
-            Err(e) if e.kind() == EK::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let stat = match sfs::fstatat_nofollow(dir_fd, &name) {
+            Ok(stat) => stat,
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) => return Err(err.into()),
         };
-        if !sfs::mode_is_dir(&st) {
+        if !sfs::mode_is_dir(&stat) {
             continue;
         }
         let child_fd = match sfs::openat_dir_nofollow(dir_fd, &name) {
             Ok(fd) => fd,
-            Err(e) if e.kind() == EK::NotFound => continue,
-            Err(e) if sfs::is_no_follow_error(&e) => {
+            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+            Err(err) if sfs::is_no_follow_error(&err) => {
                 tracing::warn!(path = %child_display.display(), "skipping replaced dropzone path");
                 continue;
             }
-            Err(e) => return Err(e.into()),
+            Err(err) => return Err(err.into()),
         };
-        let res = cleanup_empty_dirs_at(child_fd.as_raw_fd(), &child_rel, &child_display);
+        let child_res = cleanup_empty_dirs_at(child_fd.as_raw_fd(), &child_rel, &child_display);
         drop(child_fd);
-        res?;
+        child_res?;
         match sfs::unlinkat(dir_fd, &name, true) {
             Ok(()) => {}
-            Err(e) if matches!(e.raw_os_error(), Some(libc::ENOTEMPTY) | Some(libc::EEXIST)) => {}
-            Err(e) if e.kind() == EK::NotFound => {}
-            Err(e) if sfs::is_no_follow_error(&e) => {
+            Err(err)
+                if matches!(
+                    err.raw_os_error(),
+                    Some(libc::ENOTEMPTY) | Some(libc::EEXIST)
+                ) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) if sfs::is_no_follow_error(&err) => {
                 tracing::warn!(path = %child_display.display(), "refusing to remove replaced directory");
             }
-            Err(e) => {
-                tracing::warn!(path = %child_display.display(), error = %e, "failed to remove directory")
+            Err(err) => {
+                tracing::warn!(path = %child_display.display(), error = %err, "failed to remove directory")
             }
         }
     }

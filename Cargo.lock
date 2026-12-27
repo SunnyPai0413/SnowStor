@@ -696,6 +696,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "snowstor",
  "tempfile",
  "tokio",
  "toml",

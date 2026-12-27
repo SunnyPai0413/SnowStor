@@ -12,6 +12,7 @@ use crate::model::{
     SqlitePragmaStatus, VecBackend,
 };
 
+pub mod ai;
 pub mod batch;
 pub mod entities;
 pub mod records;
@@ -20,7 +21,7 @@ pub mod vec;
 
 pub use vec::{
     cosine_similarity, decode_embedding_f32_le, encode_embedding_f32_le, normalize_embedding_f32,
-    validate_embedding_vector, VEC0_DIMENSION,
+    validate_embedding_vector,
 };
 
 pub fn default_orphan_grace() -> Duration {
@@ -90,47 +91,54 @@ CREATE INDEX IF NOT EXISTS idx_ai_semantics_status ON ai_semantics (status);
 pub struct MetaDb {
     pub(super) conn: Arc<Mutex<Connection>>,
     pub(super) vec_backend: VecBackend,
+    pub(super) configured_embedding_dim: Option<usize>,
     pub(super) extension_warning: Option<String>,
 }
+
 impl std::fmt::Debug for MetaDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetaDb")
             .field("vec_backend", &self.vec_backend)
+            .field("configured_embedding_dim", &self.configured_embedding_dim)
             .finish_non_exhaustive()
     }
 }
 
 /// Validate a configured `sqlite-vec` extension path before loading it.
 pub fn validate_sqlite_vec_extension_path(path: &Path) -> Result<()> {
-    let bad = |m: String| anyhow!("unsafe sqlite-vec extension path: {m}");
-    let md = fs::symlink_metadata(path).map_err(|e| bad(format!("{}: {e}", path.display())))?;
-    if !md.file_type().is_file() {
-        return Err(bad(format!("{} is not a regular file", path.display())));
+    let invalid = |msg: String| anyhow!("unsafe sqlite-vec extension path: {msg}");
+    let meta =
+        fs::symlink_metadata(path).map_err(|err| invalid(format!("{}: {err}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(invalid(format!("{} is not a regular file", path.display())));
     }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        if md.permissions().mode() & 0o022 != 0 {
-            return Err(bad(format!("{} is group/world writable", path.display())));
+        if meta.permissions().mode() & 0o022 != 0 {
+            return Err(invalid(format!(
+                "{} is group/world writable",
+                path.display()
+            )));
         }
         let parent = path
             .parent()
-            .filter(|p| !p.as_os_str().is_empty())
+            .filter(|dir| !dir.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        let canonical = fs::canonicalize(parent)
-            .map_err(|e| bad(format!("parent {}: {e}", parent.display())))?;
-        let pm = fs::metadata(&canonical)
-            .map_err(|e| bad(format!("parent {}: {e}", canonical.display())))?;
-        if !pm.is_dir() {
-            return Err(bad(format!(
+        let canonical_parent = fs::canonicalize(parent)
+            .map_err(|err| invalid(format!("parent {}: {err}", parent.display())))?;
+        let parent_meta = fs::metadata(&canonical_parent)
+            .map_err(|err| invalid(format!("parent {}: {err}", canonical_parent.display())))?;
+        if !parent_meta.is_dir() {
+            return Err(invalid(format!(
                 "parent {} is not a directory",
-                canonical.display()
+                canonical_parent.display()
             )));
         }
-        if pm.permissions().mode() & 0o022 != 0 {
-            return Err(bad(format!(
+        if parent_meta.permissions().mode() & 0o022 != 0 {
+            return Err(invalid(format!(
                 "parent {} is group/world writable",
-                canonical.display()
+                canonical_parent.display()
             )));
         }
     }
@@ -150,31 +158,48 @@ fn open_connection(path: &Path) -> Result<Connection> {
 
 impl MetaDb {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
-        Self::open_with_vec_extension(path, None)
+        Self::open_with_ai_config(path, None, None)
     }
+
     pub fn open_with_vec_extension(
         path: impl AsRef<Path>,
         vec_path: Option<&Path>,
     ) -> Result<Self> {
+        Self::open_with_ai_config(path, vec_path, None)
+    }
+
+    pub fn open_with_ai_config(
+        path: impl AsRef<Path>,
+        vec_path: Option<&Path>,
+        embedding_dim: Option<usize>,
+    ) -> Result<Self> {
         let conn = open_connection(path.as_ref())?;
-        Self::from_configured_connection(conn, vec_path)
+        Self::from_configured_connection(conn, vec_path, embedding_dim)
     }
+
     pub fn open_unmigrated(path: impl AsRef<Path>) -> Result<Self> {
-        Ok(Self::raw_unmigrated(open_connection(path.as_ref())?))
+        let conn = open_connection(path.as_ref())?;
+        Ok(Self {
+            conn: Arc::new(Mutex::new(conn)),
+            vec_backend: VecBackend::ExactCosine,
+            configured_embedding_dim: None,
+            extension_warning: None,
+        })
     }
+
     pub fn open_in_memory() -> Result<Self> {
-        Self::open_in_memory_with_vec_extension(None)
+        Self::open_in_memory_with_ai_config(None, None)
     }
-    pub fn open_in_memory_with_vec_extension(vec_path: Option<&Path>) -> Result<Self> {
+
+    pub fn open_in_memory_with_ai_config(
+        vec_path: Option<&Path>,
+        embedding_dim: Option<usize>,
+    ) -> Result<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
-        Self::from_configured_connection(conn, vec_path)
+        Self::from_configured_connection(conn, vec_path, embedding_dim)
     }
-    pub fn open_in_memory_unmigrated() -> Result<Self> {
-        let conn = Connection::open_in_memory()?;
-        configure_connection(&conn)?;
-        Ok(Self::raw_unmigrated(conn))
-    }
+
     pub fn open_read_only(path: impl AsRef<Path>) -> Result<Self> {
         let path = path.as_ref();
         if !path.exists() {
@@ -207,48 +232,60 @@ impl MetaDb {
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             vec_backend: VecBackend::ExactCosine,
+            configured_embedding_dim: None,
             extension_warning: None,
         })
     }
-    fn raw_unmigrated(conn: Connection) -> Self {
-        Self {
-            conn: Arc::new(Mutex::new(conn)),
-            vec_backend: VecBackend::ExactCosine,
-            extension_warning: None,
+
+    fn from_configured_connection(
+        conn: Connection,
+        vec_path: Option<&Path>,
+        configured_embedding_dim: Option<usize>,
+    ) -> Result<Self> {
+        if let Some(dim) = configured_embedding_dim {
+            if dim == 0 {
+                bail!("invalid embedding_dim: must be >= 1");
+            }
         }
-    }
-    fn from_configured_connection(conn: Connection, vec_path: Option<&Path>) -> Result<Self> {
         migrate_connection(&conn)?;
-        let (vec_backend, extension_warning) = vec::configure_vec_extension(&conn, vec_path);
+        let (vec_backend, extension_warning) =
+            vec::configure_vec_extension(&conn, vec_path, configured_embedding_dim);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             vec_backend,
+            configured_embedding_dim,
             extension_warning,
         })
     }
+
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
-        let guard = self.conn.lock();
-        guard.map_err(|_| anyhow!("database lock poisoned"))
+        self.conn
+            .lock()
+            .map_err(|_| anyhow!("database lock poisoned"))
     }
-    pub(super) fn with_tx<T>(&self, f: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
+
+    pub(super) fn with_tx<T>(&self, action: impl FnOnce(&Transaction) -> Result<T>) -> Result<T> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
+        let result = action(&tx)?;
         tx.commit()?;
-        Ok(out)
+        Ok(result)
     }
+
     pub fn vec_backend(&self) -> VecBackend {
         self.vec_backend
     }
+
     pub fn extension_warning(&self) -> Option<&str> {
         self.extension_warning.as_deref()
     }
+
     pub fn pragma_status(&self) -> Result<SqlitePragmaStatus> {
         let conn = self.lock()?;
-        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |r| r.get(0))?;
-        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |r| r.get(0))?;
-        let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |r| r.get(0))?;
+        let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
+        let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
+        let foreign_keys: i64 = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+        let busy_timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         Ok(SqlitePragmaStatus {
             journal_mode,
             synchronous,
@@ -256,14 +293,17 @@ impl MetaDb {
             busy_timeout,
         })
     }
+
     pub fn migrate(&self) -> Result<u32> {
         let conn = self.lock()?;
         migrate_connection(&conn)
     }
+
     pub fn schema_version(&self) -> Result<u32> {
         let conn = self.lock()?;
         schema_version_conn(&conn)
     }
+
     pub fn list_migrations(&self) -> Result<Vec<SchemaMigrationRecord>> {
         let conn = self.lock()?;
         if !table_exists(&conn, "schema_migrations")? {
@@ -273,14 +313,15 @@ impl MetaDb {
             &conn,
             "SELECT version, applied_at FROM schema_migrations ORDER BY version",
             [],
-            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
         )?;
         rows.into_iter()
-            .map(|(v, at)| {
+            .map(|(version, applied_at)| {
                 Ok(SchemaMigrationRecord {
-                    version: u32::try_from(v)
-                        .map_err(|_| anyhow!("invalid database data: invalid migration {v}"))?,
-                    applied_at: parse_utc(&at, "schema_migrations.applied_at")?,
+                    version: u32::try_from(version).map_err(|_| {
+                        anyhow!("invalid database data: invalid migration {version}")
+                    })?,
+                    applied_at: parse_utc(&applied_at, "schema_migrations.applied_at")?,
                 })
             })
             .collect()
@@ -288,31 +329,35 @@ impl MetaDb {
 }
 
 pub(super) fn configure_connection(conn: &Connection) -> Result<()> {
-    let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |r| r.get(0))?;
+    let _: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
     conn.execute_batch(
         "PRAGMA synchronous = FULL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;",
     )?;
     Ok(())
 }
-fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
+
+pub(super) fn table_exists(conn: &Connection, table: &str) -> Result<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![table],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
     Ok(exists != 0)
 }
+
 fn schema_version_conn(conn: &Connection) -> Result<u32> {
     if !table_exists(conn, "schema_migrations")? {
         return Ok(0);
     }
-    let v: i64 = conn.query_row(
+    let version: i64 = conn.query_row(
         "SELECT COALESCE(MAX(version), 0) FROM schema_migrations",
         [],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
-    u32::try_from(v).map_err(|_| anyhow!("invalid database data: invalid schema version {v}"))
+    u32::try_from(version)
+        .map_err(|_| anyhow!("invalid database data: invalid schema version {version}"))
 }
+
 fn migrate_connection(conn: &Connection) -> Result<u32> {
     let current = schema_version_conn(conn)?;
     if current >= LATEST_SCHEMA_VERSION {
@@ -328,45 +373,65 @@ fn migrate_connection(conn: &Connection) -> Result<u32> {
     schema_version_conn(conn)
 }
 
-pub(super) fn format_utc(v: DateTime<Utc>) -> String {
-    v.to_rfc3339_opts(SecondsFormat::Nanos, true)
+pub(super) fn format_utc(value: DateTime<Utc>) -> String {
+    value.to_rfc3339_opts(SecondsFormat::Nanos, true)
 }
-pub(super) fn parse_utc(v: &str, field: &str) -> Result<DateTime<Utc>> {
-    DateTime::parse_from_rfc3339(v)
-        .map(|p| p.with_timezone(&Utc))
-        .map_err(|e| anyhow!("invalid database data: bad timestamp {field}: {v:?}: {e}"))
+
+pub(super) fn parse_utc(value: &str, field: &str) -> Result<DateTime<Utc>> {
+    DateTime::parse_from_rfc3339(value)
+        .map(|parsed| parsed.with_timezone(&Utc))
+        .map_err(|err| anyhow!("invalid database data: bad timestamp {field}: {value:?}: {err}"))
 }
-pub(super) fn size_to_i64(s: u64) -> Result<i64> {
-    i64::try_from(s).map_err(|_| anyhow!("invalid database data: size {s} out of range"))
+
+pub(super) fn size_to_i64(size: u64) -> Result<i64> {
+    i64::try_from(size).map_err(|_| anyhow!("invalid database data: size {size} out of range"))
 }
-pub(super) fn size_from_i64(s: i64) -> Result<u64> {
-    u64::try_from(s).map_err(|_| anyhow!("invalid database data: negative size {s}"))
+
+pub(super) fn size_from_i64(size: i64) -> Result<u64> {
+    u64::try_from(size).map_err(|_| anyhow!("invalid database data: negative size {size}"))
 }
-pub(super) fn parse_blob_hash_str(v: &str, field: &str) -> Result<BlobHash> {
-    BlobHash::parse(v)
-        .map_err(|_| anyhow!("invalid database data: bad blob hash in {field}: {v:?}"))
+
+pub(super) fn parse_blob_hash_str(value: &str, field: &str) -> Result<BlobHash> {
+    BlobHash::parse(value)
+        .map_err(|_| anyhow!("invalid database data: bad blob hash in {field}: {value:?}"))
 }
-pub(super) fn validate_meta_json(j: &str, kind: EntityKind) -> Result<(EntityMeta, String)> {
-    let mut meta = EntityMeta::from_json_validated(j, kind)?;
+
+pub(super) fn validate_meta_json(json: &str, kind: EntityKind) -> Result<(EntityMeta, String)> {
+    let mut meta = EntityMeta::from_json_validated(json, kind)?;
     meta.mtime = format_utc(parse_utc(&meta.mtime, "entities.meta_json.mtime")?);
     meta.validate(kind)?;
     let canonical = meta.to_json()?;
     Ok((meta, canonical))
 }
+
 pub(super) fn validate_kind_blob_rule(kind: EntityKind, blob: Option<&BlobHash>) -> Result<()> {
     if matches!(kind, EntityKind::Group | EntityKind::Symlink) && blob.is_some() {
         bail!("invalid database data: {kind} entity must not carry a blob_hash");
     }
     Ok(())
 }
+
 pub(super) fn entity_exists_conn(conn: &Connection, id: &str) -> Result<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?1)",
         params![id],
-        |r| r.get(0),
+        |row| row.get(0),
     )?;
     Ok(exists != 0)
 }
+
+pub(super) fn touch_entity_updated_at_conn(
+    conn: &Connection,
+    entity_id: &str,
+    at: DateTime<Utc>,
+) -> Result<()> {
+    conn.execute(
+        "UPDATE entities SET updated_at = ?1 WHERE id = ?2",
+        params![format_utc(at), entity_id],
+    )?;
+    Ok(())
+}
+
 pub(super) fn get_raw_blob_conn(
     conn: &Connection,
     hash: &BlobHash,
@@ -375,30 +440,31 @@ pub(super) fn get_raw_blob_conn(
         .query_row(
             "SELECT hash, size, created_at, verified_at FROM blobs WHERE hash = ?1",
             params![hash.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
         .optional()?)
 }
+
 pub(super) fn ensure_blob_conn(
     conn: &Connection,
     hash: &BlobHash,
     size: u64,
     at: DateTime<Utc>,
 ) -> Result<(BlobRecord, bool)> {
-    let ts = format_utc(at);
+    let timestamp = format_utc(at);
     if let Some((raw_hash, raw_size, created, _)) = get_raw_blob_conn(conn, hash)? {
-        let stored = size_from_i64(raw_size)?;
-        if stored != size {
-            bail!("invalid database data: blob {hash} size mismatch: {stored} vs {size}");
+        let stored_size = size_from_i64(raw_size)?;
+        if stored_size != size {
+            bail!("invalid database data: blob {hash} size mismatch: {stored_size} vs {size}");
         }
         conn.execute(
             "UPDATE blobs SET verified_at = ?1 WHERE hash = ?2",
-            params![ts, hash.as_str()],
+            params![timestamp, hash.as_str()],
         )?;
         return Ok((
             BlobRecord {
                 hash: parse_blob_hash_str(&raw_hash, "blobs.hash")?,
-                size: stored,
+                size: stored_size,
                 created_at: parse_utc(&created, "blobs.created_at")?,
                 verified_at: at,
             },
@@ -407,7 +473,7 @@ pub(super) fn ensure_blob_conn(
     }
     conn.execute(
         "INSERT INTO blobs (hash, size, created_at, verified_at) VALUES (?1, ?2, ?3, ?3)",
-        params![hash.as_str(), size_to_i64(size)?, ts],
+        params![hash.as_str(), size_to_i64(size)?, timestamp],
     )?;
     Ok((
         BlobRecord {
@@ -419,16 +485,18 @@ pub(super) fn ensure_blob_conn(
         true,
     ))
 }
+
 pub(super) fn get_entity_conn(conn: &Connection, id: &str) -> Result<Option<EntityRecord>> {
     let raw: Option<(String, String, Option<String>, String, String, String)> = conn
         .query_row(
             "SELECT id, kind, blob_hash, meta_json, created_at, updated_at FROM entities WHERE id = ?1",
             params![id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+            select_entity,
         )
         .optional()?;
     raw.map(entity_from_raw).transpose()
 }
+
 pub(super) fn entity_from_raw(
     raw: (String, String, Option<String>, String, String, String),
 ) -> Result<EntityRecord> {
@@ -436,7 +504,7 @@ pub(super) fn entity_from_raw(
     let kind = kind_text.parse::<EntityKind>()?;
     let meta = EntityMeta::from_json_validated(&meta_json, kind)?;
     let blob_hash = match blob_text {
-        Some(v) => Some(parse_blob_hash_str(&v, "entities.blob_hash")?),
+        Some(value) => Some(parse_blob_hash_str(&value, "entities.blob_hash")?),
         None => None,
     };
     Ok(EntityRecord {
@@ -449,37 +517,40 @@ pub(super) fn entity_from_raw(
         updated_at: parse_utc(&updated_at, "entities.updated_at")?,
     })
 }
+
 pub(super) fn select_entity(
-    r: &rusqlite::Row<'_>,
+    row: &rusqlite::Row<'_>,
 ) -> rusqlite::Result<(String, String, Option<String>, String, String, String)> {
     Ok((
-        r.get(0)?,
-        r.get(1)?,
-        r.get(2)?,
-        r.get(3)?,
-        r.get(4)?,
-        r.get(5)?,
+        row.get(0)?,
+        row.get(1)?,
+        row.get(2)?,
+        row.get(3)?,
+        row.get(4)?,
+        row.get(5)?,
     ))
 }
 
 pub(super) fn collect_rows<T>(rows: impl Iterator<Item = rusqlite::Result<T>>) -> Result<Vec<T>> {
     Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }
+
 pub(super) fn query_opt<T>(
     conn: &Connection,
     sql: &str,
-    p: impl rusqlite::Params,
-    f: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    params: impl rusqlite::Params,
+    mapper: impl FnOnce(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Option<T>> {
-    Ok(conn.query_row(sql, p, f).optional()?)
+    Ok(conn.query_row(sql, params, mapper).optional()?)
 }
+
 pub(super) fn query_all<T>(
     conn: &Connection,
     sql: &str,
-    p: impl rusqlite::Params,
-    f: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
+    params: impl rusqlite::Params,
+    mapper: impl FnMut(&rusqlite::Row<'_>) -> rusqlite::Result<T>,
 ) -> Result<Vec<T>> {
-    let mut st = conn.prepare(sql)?;
-    let rows = st.query_map(p, f)?;
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params, mapper)?;
     collect_rows(rows)
 }
