@@ -1,13 +1,11 @@
 //! Authoritative SQLite database: connection management, schema, shared helpers.
 use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
-use tracing::warn;
 
 use crate::model::{
     BlobHash, BlobRecord, EntityKind, EntityMeta, EntityRecord, SchemaMigrationRecord,
@@ -15,13 +13,12 @@ use crate::model::{
 };
 
 pub mod batch;
-pub mod embeddings;
 pub mod entities;
 pub mod records;
 pub mod trees;
-pub mod vec0;
+pub mod vec;
 
-pub use vec0::{
+pub use vec::{
     cosine_similarity, decode_embedding_f32_le, encode_embedding_f32_le, normalize_embedding_f32,
     validate_embedding_vector, VEC0_DIMENSION,
 };
@@ -92,47 +89,13 @@ CREATE INDEX IF NOT EXISTS idx_ai_semantics_status ON ai_semantics (status);
 #[derive(Clone)]
 pub struct MetaDb {
     pub(super) conn: Arc<Mutex<Connection>>,
-    pub(super) vec_state: Arc<VecState>,
+    pub(super) vec_backend: VecBackend,
     pub(super) extension_warning: Option<String>,
-}
-
-pub(super) struct VecState {
-    backend: AtomicU8,
-    retry_setup: AtomicBool,
-    recovered: AtomicBool,
-}
-const VEC_COSINE: u8 = 0;
-const VEC_SQLITE: u8 = 1;
-impl VecState {
-    fn new(backend: VecBackend, retry: bool) -> Self {
-        let s = Self {
-            backend: AtomicU8::new(VEC_COSINE),
-            retry_setup: AtomicBool::new(retry),
-            recovered: AtomicBool::new(false),
-        };
-        s.set_backend(backend);
-        s
-    }
-    fn backend(&self) -> VecBackend {
-        if self.backend.load(Ordering::Acquire) == VEC_SQLITE {
-            VecBackend::SqliteVec
-        } else {
-            VecBackend::ExactCosine
-        }
-    }
-    fn set_backend(&self, b: VecBackend) {
-        let v = if b == VecBackend::SqliteVec {
-            VEC_SQLITE
-        } else {
-            VEC_COSINE
-        };
-        self.backend.store(v, Ordering::Release);
-    }
 }
 impl std::fmt::Debug for MetaDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("MetaDb")
-            .field("vec_backend", &self.current_vec_backend())
+            .field("vec_backend", &self.vec_backend)
             .finish_non_exhaustive()
     }
 }
@@ -243,24 +206,24 @@ impl MetaDb {
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            vec_state: Arc::new(VecState::new(VecBackend::ExactCosine, false)),
+            vec_backend: VecBackend::ExactCosine,
             extension_warning: None,
         })
     }
     fn raw_unmigrated(conn: Connection) -> Self {
         Self {
             conn: Arc::new(Mutex::new(conn)),
-            vec_state: Arc::new(VecState::new(VecBackend::ExactCosine, false)),
+            vec_backend: VecBackend::ExactCosine,
             extension_warning: None,
         }
     }
     fn from_configured_connection(conn: Connection, vec_path: Option<&Path>) -> Result<Self> {
         migrate_connection(&conn)?;
-        let outcome = vec0::configure_vec_extension(&conn, vec_path);
+        let (vec_backend, extension_warning) = vec::configure_vec_extension(&conn, vec_path);
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            vec_state: Arc::new(VecState::new(outcome.backend, outcome.retryable)),
-            extension_warning: outcome.warning,
+            vec_backend,
+            extension_warning,
         })
     }
     pub(super) fn lock(&self) -> Result<MutexGuard<'_, Connection>> {
@@ -274,55 +237,11 @@ impl MetaDb {
         tx.commit()?;
         Ok(out)
     }
-    pub(super) fn with_tx_refresh<T>(
-        &self,
-        f: impl FnOnce(&Transaction) -> Result<T>,
-    ) -> Result<T> {
-        let conn = self.lock()?;
-        self.refresh_vec_backend(&conn);
-        let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
-        let out = f(&tx)?;
-        tx.commit()?;
-        Ok(out)
-    }
-    fn current_vec_backend(&self) -> VecBackend {
-        self.vec_state.backend()
-    }
-    pub(super) fn refresh_vec_backend(&self, conn: &Connection) {
-        if !self.vec_state.retry_setup.load(Ordering::Acquire) {
-            return;
-        }
-        if self.current_vec_backend() == VecBackend::SqliteVec {
-            self.vec_state.retry_setup.store(false, Ordering::Release);
-            return;
-        }
-        match vec0::try_setup_vec0_nonblocking(conn) {
-            Ok(()) => {
-                self.vec_state.set_backend(VecBackend::SqliteVec);
-                self.vec_state.retry_setup.store(false, Ordering::Release);
-                self.vec_state.recovered.store(true, Ordering::Release);
-            }
-            Err(e) if vec0::is_sqlite_busy_or_locked(&e) => {}
-            Err(e) => {
-                self.vec_state.retry_setup.store(false, Ordering::Release);
-                warn!("sqlite-vec retry failed, staying on exact cosine: {e}");
-            }
-        }
-    }
     pub fn vec_backend(&self) -> VecBackend {
-        if self.vec_state.retry_setup.load(Ordering::Acquire) {
-            if let Ok(conn) = self.conn.try_lock() {
-                self.refresh_vec_backend(&conn);
-            }
-        }
-        self.current_vec_backend()
+        self.vec_backend
     }
     pub fn extension_warning(&self) -> Option<&str> {
-        if self.vec_state.recovered.load(Ordering::Acquire) {
-            None
-        } else {
-            self.extension_warning.as_deref()
-        }
+        self.extension_warning.as_deref()
     }
     pub fn pragma_status(&self) -> Result<SqlitePragmaStatus> {
         let conn = self.lock()?;

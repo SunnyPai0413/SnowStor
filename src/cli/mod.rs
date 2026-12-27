@@ -8,7 +8,7 @@ use anyhow::{anyhow, Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Args, Parser, Subcommand};
 
-use crate::config::{AppConfig, CliConfigOverrides};
+use crate::config::AppConfig;
 use crate::db::MetaDb;
 use crate::export::export_tree;
 use crate::fs::BlobStore;
@@ -29,19 +29,50 @@ pub struct Cli {
 
 #[derive(Debug, Clone, Args)]
 pub struct GlobalArgs {
-    #[arg(long, global = true, value_name = "PATH")]
+    #[arg(long, global = true, env = "SNOWSTOR_CONFIG", value_name = "PATH")]
     pub config: Option<PathBuf>,
-    #[arg(long = "data-root", global = true, value_name = "PATH")]
+    #[arg(
+        long = "data-root",
+        global = true,
+        env = "SNOWSTOR_DATA_ROOT",
+        value_name = "PATH"
+    )]
     pub data_root: Option<PathBuf>,
-    #[arg(long = "sqlite-path", global = true, value_name = "PATH")]
+    #[arg(
+        long = "sqlite-path",
+        global = true,
+        env = "SNOWSTOR_SQLITE_PATH",
+        value_name = "PATH"
+    )]
     pub sqlite_path: Option<PathBuf>,
-    #[arg(long = "sqlite-vec-path", global = true, value_name = "PATH")]
+    #[arg(
+        long = "sqlite-vec-path",
+        global = true,
+        env = "SNOWSTOR_SQLITE_VEC_PATH",
+        value_name = "PATH"
+    )]
     pub sqlite_vec_path: Option<PathBuf>,
-    #[arg(long = "gc-enabled", global = true, value_name = "BOOL", value_parser = parse_bool_arg)]
+    #[arg(
+        long = "gc-enabled",
+        global = true,
+        env = "SNOWSTOR_GC_ENABLED",
+        value_name = "BOOL",
+        value_parser = parse_bool_arg
+    )]
     pub gc_enabled: Option<bool>,
-    #[arg(long = "orphan-grace-secs", global = true, value_name = "SECS")]
+    #[arg(
+        long = "orphan-grace-secs",
+        global = true,
+        env = "SNOWSTOR_ORPHAN_GRACE_SECS",
+        value_name = "SECS"
+    )]
     pub orphan_grace_secs: Option<u64>,
-    #[arg(long = "staging-grace-secs", global = true, value_name = "SECS")]
+    #[arg(
+        long = "staging-grace-secs",
+        global = true,
+        env = "SNOWSTOR_STAGING_GRACE_SECS",
+        value_name = "SECS"
+    )]
     pub staging_grace_secs: Option<u64>,
 }
 
@@ -253,16 +284,28 @@ pub async fn run(cli: Cli) -> Result<()> {
     }
 }
 
-fn load_config(global: &GlobalArgs) -> Result<AppConfig> {
-    let overrides = CliConfigOverrides {
-        data_root: global.data_root.clone(),
-        sqlite_path: global.sqlite_path.clone(),
-        orphan_grace_secs: global.orphan_grace_secs,
-        staging_grace_secs: global.staging_grace_secs,
-        gc_enabled: global.gc_enabled,
-        sqlite_vec_path: global.sqlite_vec_path.clone(),
-    };
-    AppConfig::load_with_overrides(global.config.as_deref(), &overrides)
+fn load_config(g: &GlobalArgs) -> Result<AppConfig> {
+    let mut c = AppConfig::load_raw(g.config.as_deref())
+        .map_err(|e| anyhow!("failed to load configuration: {e}"))?;
+    if let Some(v) = &g.data_root {
+        c.paths.data_root = v.clone();
+    }
+    if let Some(v) = &g.sqlite_path {
+        c.paths.sqlite_path = v.clone();
+    }
+    if let Some(v) = g.gc_enabled {
+        c.gc.enabled = v;
+    }
+    if let Some(v) = g.orphan_grace_secs {
+        c.gc.orphan_grace_secs = v;
+    }
+    if let Some(v) = g.staging_grace_secs {
+        c.gc.staging_grace_secs = v;
+    }
+    if let Some(v) = &g.sqlite_vec_path {
+        c.ai.sqlite_vec_path = Some(v.clone());
+    }
+    c.finalize()
         .map_err(|e| anyhow!("failed to load configuration: {e}"))
 }
 

@@ -7,7 +7,7 @@
 - **纯本地**：无网络监听、无 HTTP API / WebDAV、无远程客户端、无凭据配置字段。远程投递交给 Syncthing，只读暴露由外部 Caddy / dufs / rclone 挂载 `<data_root>/views/{tree_name}/` 负责。
 - **单一权威元数据**：NVMe SQLite（`paths.sqlite_path`，未配置默认 `<data_root>/snowstor.sqlite`），必须启用 `journal_mode=WAL`、`synchronous=FULL`、`foreign_keys=ON`。
 - **同盘约束**：`data_root/blobs/`、`staging/`、`views/` 必须同盘；`views/` 的 `st_dev` 校验发生在投影时（`ensure_views_root`），跨盘（`EXDEV`）fail-closed，绝不降级复制。
-- **模块布局**：单 crate `src/` —— `model.rs`（核心模型与校验）、`config.rs`、`ignore.rs`、`fs.rs`（统一 POSIX dirfd 原语与 `BlobStore`）、`db/{mod,entities,trees,batch,records,embeddings,vec0}.rs`、`ingest/`、`materialize/`、`export.rs`、`gc.rs`、`cli/`。
+- **模块布局**：单 crate `src/` —— `model.rs`（核心模型与校验）、`config.rs`、`ignore.rs`、`fs.rs`（统一 POSIX dirfd 原语与 `BlobStore`）、`db/{mod,entities,trees,batch,records,vec}.rs`、`ingest/`、`materialize.rs`、`export.rs`、`gc.rs`、`cli/`。
 - **不做项**：不支持 xattr/ACL/硬链接组；不跟随 symlink；无后台 GC/清理任务；无跨站节点角色切换。
 
 ## 2. 存储与底层文件层（`src/fs.rs`）
