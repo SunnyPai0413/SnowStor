@@ -1,38 +1,32 @@
-[workspace]
-resolver = "2"
-members = [
-    "crates/snowstor-core",
-    "crates/snowstor-db",
-    "crates/snowstor-storage",
-    "crates/snowstor-cli",
-]
-
-[workspace.package]
+[package]
+name = "snowstor"
 version = "0.2.0"
 edition = "2021"
 license = "MIT"
 rust-version = "1.80"
 
-[workspace.dependencies]
-snowstor-core = { path = "crates/snowstor-core" }
-snowstor-db = { path = "crates/snowstor-db" }
-snowstor-storage = { path = "crates/snowstor-storage" }
+[lib]
+name = "snowstor"
+path = "src/lib.rs"
 
+[[bin]]
+name = "snow"
+path = "src/main.rs"
+
+[dependencies]
 anyhow = "1"
-bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
-futures = "0.3"
 hex = "0.4"
 libc = "0.2"
-rusqlite = "0.32"
+rusqlite = { version = "0.32", features = ["load_extension"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
-tempfile = "3"
-thiserror = "2"
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "signal", "time"] }
 toml = "0.8"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
-uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"

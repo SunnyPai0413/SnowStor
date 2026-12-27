@@ -71,11 +71,10 @@
           SQLITE3_LIB_DIR = "${pkgs.sqlite.out}/lib";
           SQLITE3_INCLUDE_DIR = "${pkgs.sqlite.dev}/include";
 
-          # Run workspace library unit tests plus the four local integration
-          # test targets (`blobstore_tests`, `db_tests`, `ingest_tests`,
-          # `cli_tests`). Full workspace verification runs via
-          # `nix develop . -c cargo test --workspace`.
-          cargoTestFlags = [ "--workspace" "--lib" "--test" "blobstore_tests" "--test" "db_tests" "--test" "ingest_tests" "--test" "cli_tests" ];
+          # Run library unit tests plus the four local integration test targets
+          # (`fs_gc_tests`, `db_tests`, `ingest_tests`, `cli_tests`). Full
+          # verification runs via `nix develop . -c cargo test`.
+          cargoTestFlags = [ "--lib" "--test" "fs_gc_tests" "--test" "db_tests" "--test" "ingest_tests" "--test" "cli_tests" ];
         };
       });
     };
