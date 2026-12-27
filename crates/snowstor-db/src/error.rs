@@ -1,11 +1,11 @@
-//! Error types for the SnowStor authoritative local SQLite sidecar.
+//! Error types for the SnowStor authoritative local SQLite database.
 
 use snowstor_core::CoreError;
 use thiserror::Error;
 
-/// All errors that can be produced by `snowstor-sidecar`.
+/// All errors that can be produced by `snowstor-db`.
 #[derive(Debug, Error)]
-pub enum SidecarError {
+pub enum DbError {
     /// An underlying SQLite operation failed.
     #[error("SQLite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
@@ -18,8 +18,8 @@ pub enum SidecarError {
     /// A core SnowStor type failed validation.
     #[error("core error: {0}")]
     Core(#[from] CoreError),
-    /// Stored or supplied sidecar data was structurally invalid or out of range.
-    #[error("invalid sidecar data: {0}")]
+    /// Stored or supplied database data was structurally invalid or out of range.
+    #[error("invalid database data: {0}")]
     InvalidData(String),
     /// A requested object does not exist.
     #[error("not found: {0}")]
@@ -36,9 +36,9 @@ pub enum SidecarError {
     #[error("unsafe sqlite-vec extension path: {0}")]
     UnsafeExtension(String),
     /// The internal connection mutex was poisoned by a panicking thread.
-    #[error("sidecar database lock poisoned")]
+    #[error("database lock poisoned")]
     LockPoisoned,
 }
 
 /// Convenience result alias used throughout the crate.
-pub type SidecarResult<T> = Result<T, SidecarError>;
+pub type DbResult<T> = Result<T, DbError>;

@@ -1,4 +1,4 @@
-//! Domain data transfer objects for the single authoritative SQLite sidecar.
+//! Domain data transfer objects for the single authoritative SQLite database.
 
 use std::fmt;
 use std::str::FromStr;
@@ -7,14 +7,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use snowstor_core::{BlobHash, EntityKind, EntityMeta};
 
-use crate::error::SidecarError;
+use crate::error::DbError;
 
 /// Default limit for FTS5 and vector searches.
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 /// Maximum allowed search limit.
 pub const MAX_SEARCH_LIMIT: usize = 200;
-/// The only allowed tree mode (`trees.mode CHECK(mode IN ('ro'))`).
-pub const TREE_MODE_RO: &str = "ro";
 
 /// Clamp a requested search limit into `1..=200`, defaulting to `50`.
 pub fn clamp_search_limit(limit: Option<usize>) -> usize {
@@ -23,24 +21,24 @@ pub fn clamp_search_limit(limit: Option<usize>) -> usize {
         .clamp(1, MAX_SEARCH_LIMIT)
 }
 
-/// Vector backend actually active on a sidecar database handle.
+/// Vector backend actually active on a database handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum VecBackend {
     /// The optional `sqlite-vec` loadable extension was loaded and its `vec0`
     /// virtual table is available.
     SqliteVec,
-    /// Deterministic local fallback using exact cosine similarity over
+    /// Exact cosine similarity fallback over
     /// `ai_semantics_embeddings.embedding_f32`.
-    DeterministicCosine,
+    ExactCosine,
 }
 
 impl VecBackend {
-    /// Stable identifier reported by health endpoints and search responses.
+    /// Stable identifier reported in vector search responses.
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::SqliteVec => "sqlite-vec",
-            Self::DeterministicCosine => "deterministic-cosine",
+            Self::ExactCosine => "exact-cosine",
         }
     }
 }
@@ -86,21 +84,21 @@ impl fmt::Display for AiSemanticStatus {
 }
 
 impl FromStr for AiSemanticStatus {
-    type Err = SidecarError;
+    type Err = DbError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
             "pending" => Ok(Self::Pending),
             "done" => Ok(Self::Done),
             "ignored" => Ok(Self::Ignored),
-            other => Err(SidecarError::InvalidData(format!(
+            other => Err(DbError::InvalidData(format!(
                 "unknown AI semantic status {other:?}"
             ))),
         }
     }
 }
 
-/// Actual SQLite pragma values observed on a live sidecar connection.
+/// Actual SQLite pragma values observed on a live database connection.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SqlitePragmaStatus {
     /// Current `PRAGMA journal_mode` value (`"wal"` for file databases).
@@ -200,7 +198,7 @@ impl NewEntityInput {
         kind: EntityKind,
         meta: &EntityMeta,
         blob_hash: Option<BlobHash>,
-    ) -> Result<Self, SidecarError> {
+    ) -> Result<Self, DbError> {
         let meta_json = meta.to_json()?;
         Ok(Self {
             id: None,
@@ -238,12 +236,10 @@ pub struct EntityRelationRecord {
 /// One read-only tree row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeRecord {
-    /// Tree identifier.
-    pub id: String,
+    /// Auto-incrementing integer tree identifier.
+    pub id: i64,
     /// Validated unique tree name.
     pub name: String,
-    /// Tree mode; always `"ro"`.
-    pub mode: String,
     /// When the tree was created.
     pub created_at: DateTime<Utc>,
 }
@@ -252,7 +248,7 @@ pub struct TreeRecord {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TreeEntryRecord {
     /// Owning tree identifier.
-    pub tree_id: String,
+    pub tree_id: i64,
     /// Normalized POSIX virtual path.
     pub virtual_path: String,
     /// Referenced entity id, or `None` for an empty directory.

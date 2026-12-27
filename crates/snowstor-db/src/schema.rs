@@ -49,14 +49,13 @@ CREATE TABLE IF NOT EXISTS entity_relations (
 );
 
 CREATE TABLE IF NOT EXISTS trees (
-    id TEXT PRIMARY KEY,
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
     name TEXT NOT NULL UNIQUE,
-    mode TEXT NOT NULL DEFAULT 'ro' CHECK(mode IN ('ro')),
     created_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS tree_entries (
-    tree_id TEXT NOT NULL REFERENCES trees(id) ON DELETE CASCADE,
+    tree_id INTEGER NOT NULL REFERENCES trees(id) ON DELETE CASCADE,
     virtual_path TEXT NOT NULL,
     entity_id TEXT REFERENCES entities(id),
     updated_at TEXT NOT NULL,

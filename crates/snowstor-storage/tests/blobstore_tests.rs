@@ -263,100 +263,176 @@ async fn ingest_reflink_or_copy_probe_and_mismatch_cleanup() {
 }
 
 #[tokio::test]
-async fn hardlink_ingest_preserves_inode_and_restores_mode_on_failure() {
-    let (dir, store) = setup();
-    let source = dir.path().join("dropzone.bin");
-    let content = b"dropzone hardlink content";
-    fs::write(&source, content).unwrap();
-    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+async fn dropzone_ingest_never_hardlinks_or_modifies_source() {
+    for (label, options) in [
+        ("dropzone_auto", LocalIngestOptions::dropzone_auto()),
+        ("reflink_or_copy", LocalIngestOptions::reflink_or_copy()),
+        (
+            "streaming_copy",
+            LocalIngestOptions {
+                disable_reflink: true,
+            },
+        ),
+    ] {
+        let (dir, store) = setup();
+        let source = dir.path().join(format!("{label}.bin"));
+        let content = b"dropzone independent copy content";
+        fs::write(&source, content).unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+        let before = fs::metadata(&source).unwrap();
+        assert_eq!(mode(&source), 0o640);
+        assert_eq!(before.nlink(), 1);
 
-    let hash = BlobHash::sha256_from_bytes(content);
-    let method = store.ingest_hardlink_or_copy(&hash, &source).await.unwrap();
-    assert_eq!(method, IngestMethod::Hardlink);
-    assert!(staging_is_empty(&store));
+        let hash = BlobHash::sha256_from_bytes(content);
+        let method = store
+            .ingest_local_file(&hash, &source, options)
+            .await
+            .unwrap();
+        assert!(
+            matches!(method, IngestMethod::Reflink | IngestMethod::Copy),
+            "{label}: unexpected ingest method {method:?}"
+        );
+        assert!(staging_is_empty(&store));
 
-    let blob = store.resolve_path(&hash);
-    assert_eq!(
-        fs::metadata(&blob).unwrap().ino(),
-        fs::metadata(&source).unwrap().ino()
-    );
-    assert_eq!(mode(&blob), 0o444);
-    assert_eq!(fs::read(&blob).unwrap(), content);
+        let blob = store.resolve_path(&hash);
+        assert_eq!(mode(&blob), 0o444);
+        assert_eq!(fs::read(&blob).unwrap(), content);
 
-    // Failure after chmod must restore the source file's original mode.
-    let (dir2, store2) = setup();
-    let source2 = dir2.path().join("dropzone-fail.bin");
-    fs::write(&source2, content).unwrap();
-    fs::set_permissions(&source2, fs::Permissions::from_mode(0o640)).unwrap();
-    let blob2 = store2.resolve_path(&hash);
-    fs::create_dir_all(&blob2).unwrap();
-    let result = store2
-        .ingest_local_file(&hash, &source2, LocalIngestOptions::hardlink_or_copy())
-        .await;
-    assert!(matches!(result, Err(StorageError::InvalidState(_))));
-    assert_eq!(mode(&source2), 0o640);
-    assert_eq!(fs::read(&source2).unwrap(), content);
-    assert!(blob2.is_dir());
-    assert!(staging_is_empty(&store2));
-
-    // Hardlink dedup against an existing blob also restores the source mode.
-    let (dir3, store3) = setup();
-    let source3 = dir3.path().join("dropzone-dedup.bin");
-    fs::write(&source3, content).unwrap();
-    fs::set_permissions(&source3, fs::Permissions::from_mode(0o640)).unwrap();
-    let existing = put_blob(&store3, content).await;
-    let existing_ino = fs::metadata(store3.resolve_path(&existing)).unwrap().ino();
-    let method = store3
-        .ingest_hardlink_or_copy(&hash, &source3)
-        .await
-        .unwrap();
-    assert_eq!(method, IngestMethod::Deduplicated);
-    assert_eq!(mode(&source3), 0o640);
-    assert_eq!(
-        fs::metadata(store3.resolve_path(&existing)).unwrap().ino(),
-        existing_ino
-    );
-    assert_ne!(
-        fs::metadata(&source3).unwrap().ino(),
-        fs::metadata(store3.resolve_path(&existing)).unwrap().ino()
-    );
-    assert!(staging_is_empty(&store3));
+        let after = fs::metadata(&source).unwrap();
+        assert_eq!(mode(&source), 0o640, "{label}: source mode changed");
+        assert_eq!(fs::read(&source).unwrap(), content);
+        assert_eq!(after.ino(), before.ino(), "{label}: source inode changed");
+        assert_eq!(after.nlink(), 1, "{label}: source gained a hardlink");
+        assert_ne!(
+            after.ino(),
+            fs::metadata(&blob).unwrap().ino(),
+            "{label}: blob must never share the source inode"
+        );
+    }
 }
 
 #[tokio::test]
-async fn hardlink_publish_sync_failure_keeps_blob_read_only() {
+async fn dropzone_ingest_preserves_0644_source_mode() {
     let (dir, store) = setup();
-    let source = dir.path().join("dropzone-sync-fail.bin");
-    let content = b"hardlink published before directory sync failure";
+    let source = dir.path().join("dropzone-0644.bin");
+    let content = b"world-readable dropzone source";
+    fs::write(&source, content).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let hash = BlobHash::sha256_from_bytes(content);
+    let method = store
+        .ingest_local_file(&hash, &source, LocalIngestOptions::dropzone_auto())
+        .await
+        .unwrap();
+    assert!(matches!(method, IngestMethod::Reflink | IngestMethod::Copy));
+    assert_eq!(mode(&source), 0o644);
+    assert_eq!(fs::read(&source).unwrap(), content);
+
+    let blob = store.resolve_path(&hash);
+    assert_eq!(mode(&blob), 0o444);
+    assert_ne!(
+        fs::metadata(&source).unwrap().ino(),
+        fs::metadata(&blob).unwrap().ino()
+    );
+    assert!(staging_is_empty(&store));
+}
+
+#[tokio::test]
+async fn dropzone_dedup_returns_deduplicated_and_leaves_source_untouched() {
+    let (dir, store) = setup();
+    let source = dir.path().join("dropzone-dedup.bin");
+    let content = b"already stored dropzone content";
     fs::write(&source, content).unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&source).unwrap();
+
+    let existing = put_blob(&store, content).await;
+    let existing_ino = fs::metadata(store.resolve_path(&existing)).unwrap().ino();
+
+    let hash = BlobHash::sha256_from_bytes(content);
+    let method = store
+        .ingest_local_file(&hash, &source, LocalIngestOptions::dropzone_auto())
+        .await
+        .unwrap();
+    assert_eq!(method, IngestMethod::Deduplicated);
+    assert!(staging_is_empty(&store));
+
+    let after = fs::metadata(&source).unwrap();
+    assert_eq!(mode(&source), 0o640);
+    assert_eq!(fs::read(&source).unwrap(), content);
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.nlink(), 1);
+    assert_eq!(
+        fs::metadata(store.resolve_path(&existing)).unwrap().ino(),
+        existing_ino
+    );
+    assert_ne!(
+        after.ino(),
+        fs::metadata(store.resolve_path(&existing)).unwrap().ino()
+    );
+}
+
+#[tokio::test]
+async fn dropzone_hash_mismatch_preserves_source_and_cleans_staging() {
+    let (dir, store) = setup();
+    let source = dir.path().join("dropzone-bad-hash.bin");
+    let content = b"actual dropzone bytes";
+    fs::write(&source, content).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&source).unwrap();
+
+    let bad_hash = BlobHash::sha256_from_bytes(b"expected other bytes");
+    let result = store
+        .ingest_local_file(&bad_hash, &source, LocalIngestOptions::dropzone_auto())
+        .await;
+    assert!(matches!(
+        result,
+        Err(StorageError::IntegrityMismatch { .. })
+    ));
+    assert!(!store.resolve_path(&bad_hash).exists());
+    assert!(staging_is_empty(&store));
+
+    let after = fs::metadata(&source).unwrap();
+    assert_eq!(mode(&source), 0o640);
+    assert_eq!(fs::read(&source).unwrap(), content);
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.nlink(), 1);
+}
+
+#[tokio::test]
+async fn dropzone_publish_failure_preserves_source_and_cleans_staging() {
+    let (dir, store) = setup();
+    let source = dir.path().join("dropzone-publish-fail.bin");
+    let content = b"dropzone publish failure content";
+    fs::write(&source, content).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::metadata(&source).unwrap();
 
     let hash = BlobHash::sha256_from_bytes(content);
     let blob = store.resolve_path(&hash);
-    let blob_parent = blob.parent().unwrap().to_path_buf();
-    fs::create_dir_all(&blob_parent).unwrap();
-    // Write+execute but no read: renaming the hardlinked staging file into the
-    // shard directory succeeds, while `sync_dir` cannot open the directory and
-    // fails with EACCES after the blob has been published.
-    fs::set_permissions(&blob_parent, fs::Permissions::from_mode(0o300)).unwrap();
+    fs::create_dir_all(&blob).unwrap();
 
     let result = store
-        .ingest_local_file(&hash, &source, LocalIngestOptions::hardlink_or_copy())
+        .ingest_local_file(&hash, &source, LocalIngestOptions::dropzone_auto())
         .await;
-
-    // Restore directory permissions before inspecting/cleaning up.
-    fs::set_permissions(&blob_parent, fs::Permissions::from_mode(0o755)).unwrap();
-
-    assert!(matches!(result, Err(StorageError::Io(_))));
-    assert!(blob.is_file());
-    assert_eq!(fs::read(&blob).unwrap(), content);
-    assert_eq!(mode(&blob), 0o444, "published blob must stay immutable");
-    assert_eq!(
-        fs::metadata(&blob).unwrap().ino(),
-        fs::metadata(&source).unwrap().ino()
-    );
-    assert_eq!(mode(&source), 0o444);
+    assert!(matches!(result, Err(StorageError::InvalidState(_))));
+    assert!(blob.is_dir());
     assert!(staging_is_empty(&store));
+
+    let after = fs::metadata(&source).unwrap();
+    assert_eq!(mode(&source), 0o640);
+    assert_eq!(fs::read(&source).unwrap(), content);
+    assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.nlink(), 1);
+}
+
+#[tokio::test]
+async fn dropzone_auto_options_match_reflink_or_copy() {
+    assert_eq!(
+        LocalIngestOptions::dropzone_auto(),
+        LocalIngestOptions::reflink_or_copy()
+    );
+    assert!(!LocalIngestOptions::dropzone_auto().disable_reflink);
 }
 
 #[tokio::test]
@@ -383,12 +459,12 @@ async fn mirror_safe_ingest_keeps_source_mode_mtime_and_inode() {
         .await
         .unwrap();
     assert!(matches!(method, IngestMethod::Reflink | IngestMethod::Copy));
-    assert_ne!(method, IngestMethod::Hardlink);
 
     let after = fs::metadata(&source).unwrap();
     assert_eq!(mode(&source), 0o640);
     assert_eq!(after.modified().unwrap(), before_mtime);
     assert_eq!(after.ino(), before.ino());
+    assert_eq!(after.nlink(), 1);
     assert_eq!(fs::read(&source).unwrap(), content);
 
     let blob = store.resolve_path(&hash);
@@ -725,20 +801,29 @@ async fn export_refuses_dangling_symlink_with_parent_dir_or_blobs_target() {
     let dotdot_link = dir.path().join("dotdot-dangling-link.bin");
     let dotdot_target = "missing-dir/../missing-target.bin";
     std::os::unix::fs::symlink(dotdot_target, &dotdot_link).unwrap();
-    let err = store.export_to_path(&hash_a, &dotdot_link).await.unwrap_err();
+    let err = store
+        .export_to_path(&hash_a, &dotdot_link)
+        .await
+        .unwrap_err();
     assert!(matches!(err, StorageError::InvalidState(_)));
     assert!(fs::symlink_metadata(&dotdot_link)
         .unwrap()
         .file_type()
         .is_symlink());
-    assert_eq!(fs::read_link(&dotdot_link).unwrap(), Path::new(dotdot_target));
+    assert_eq!(
+        fs::read_link(&dotdot_link).unwrap(),
+        Path::new(dotdot_target)
+    );
     assert!(!missing.exists());
 
     // Dangling symlink pointing inside `blobs/` (without `..`).
     let blobs_target = store.blobs_root().join("missing-dir").join("escape.bin");
     let blobs_link = dir.path().join("blobs-dangling-link.bin");
     std::os::unix::fs::symlink(&blobs_target, &blobs_link).unwrap();
-    let err = store.export_to_path(&hash_a, &blobs_link).await.unwrap_err();
+    let err = store
+        .export_to_path(&hash_a, &blobs_link)
+        .await
+        .unwrap_err();
     assert!(matches!(err, StorageError::InvalidState(_)));
     assert!(fs::symlink_metadata(&blobs_link)
         .unwrap()

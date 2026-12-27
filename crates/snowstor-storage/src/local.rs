@@ -4,8 +4,10 @@
 //! published atomically from `staging/`: a staged file is fully written,
 //! fsynced, hash-verified, chmodded to `0444`, and then renamed into place.
 //! Ingest/export helpers add same-filesystem `reflink` (Linux `FICLONE` /
-//! `copy_file_range`), optional dropzone-only `hardlink`, and streaming-copy
-//! fallbacks without polluting the [`BlobStore`] trait.
+//! `copy_file_range`) and streaming-copy fallbacks without polluting the
+//! [`BlobStore`] trait. Ingestion never hardlinks the source: the staged file
+//! is always an independent copy, so the source file's permissions, content,
+//! and inode are never modified by ingesting it.
 
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
@@ -37,8 +39,6 @@ const COPY_RANGE_CHUNK_BYTES: usize = 1024 * 1024;
 pub enum IngestMethod {
     /// Staged via Linux `FICLONE` ioctl or `copy_file_range` (zero-copy where supported).
     Reflink,
-    /// Staged via a hardlink to the source file (only safe for dropzone sources).
-    Hardlink,
     /// Staged via a streaming read/write copy.
     Copy,
     /// The target blob already existed; the staged duplicate was discarded.
@@ -48,41 +48,29 @@ pub enum IngestMethod {
 /// Options controlling [`LocalFsBlobStore::ingest_local_file`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct LocalIngestOptions {
-    /// Allow hardlinking the source file into staging.
-    ///
-    /// A hardlink shares the source inode, so the subsequent `chmod 0444` on
-    /// the published blob also changes the source file's permissions. This
-    /// must only be enabled for dropzone sources whose source path will be
-    /// deleted by the caller after the SQLite commit succeeds. Mirror sources
-    /// must never enable it; use [`LocalIngestOptions::reflink_or_copy`].
-    pub allow_hardlink: bool,
-    /// Skip reflink/copy_file_range attempts and go straight to hardlink/copy.
+    /// Skip reflink/copy_file_range attempts and go straight to streaming copy.
     pub disable_reflink: bool,
 }
 
 impl LocalIngestOptions {
-    /// Reflink/copy_file_range first, then streaming copy fallback (mirror-safe).
+    /// Reflink/copy_file_range first, then streaming copy fallback.
+    ///
+    /// The source is never hardlinked; staging always holds an independent
+    /// copy, so the source file's mode, content, and inode are untouched.
     pub fn reflink_or_copy() -> Self {
         Self {
-            allow_hardlink: false,
             disable_reflink: false,
         }
     }
 
-    /// Try hardlink first (dropzone only), then streaming copy fallback.
-    pub fn hardlink_or_copy() -> Self {
-        Self {
-            allow_hardlink: true,
-            disable_reflink: true,
-        }
-    }
-
-    /// Try reflink first, then hardlink when allowed, then streaming copy.
+    /// Dropzone ingestion options.
+    ///
+    /// Strictly equivalent to [`LocalIngestOptions::reflink_or_copy`]: dropzone
+    /// sources are staged as an independent reflink or streaming copy and are
+    /// never hardlinked, so the `chmod 0444` applied to the staged copy before
+    /// publication can never alter the source file's permissions.
     pub fn dropzone_auto() -> Self {
-        Self {
-            allow_hardlink: true,
-            disable_reflink: false,
-        }
+        Self::reflink_or_copy()
     }
 }
 
@@ -148,33 +136,16 @@ impl LocalFsBlobStore {
     /// Ingest a local source file under an already-known `hash`.
     ///
     /// Strategy order is: reflink (`FICLONE` / `copy_file_range`) unless
-    /// disabled, then hardlink when `allow_hardlink` is set, then a streaming
-    /// copy into `staging/`. The staged bytes are verified against `hash`,
-    /// chmodded to `0444`, and atomically renamed into `blobs/`. If the target
-    /// blob already exists the staged duplicate is discarded and
-    /// [`IngestMethod::Deduplicated`] is returned.
+    /// disabled, then a streaming copy into an independent `staging/` temporary
+    /// file. The staged bytes are verified against `hash`, chmodded to `0444`,
+    /// and atomically renamed into `blobs/`. If the target blob already exists
+    /// the staged duplicate is discarded and [`IngestMethod::Deduplicated`] is
+    /// returned.
     ///
-    /// # Hardlink contract (dropzone only)
-    ///
-    /// When a hardlink is used, the staged file and the source file share one
-    /// inode, so the `chmod 0444` applied to the published blob also changes
-    /// the source file's mode (the source is never deleted or rewritten by
-    /// this method). Consequently `allow_hardlink` is only valid for dropzone
-    /// sources, whose source file is removed by the CLI after the SQLite
-    /// commit succeeds. Mirror ingestion must use
-    /// [`LocalIngestOptions::reflink_or_copy`] /
-    /// [`LocalFsBlobStore::ingest_reflink_or_copy`] (`allow_hardlink = false`)
-    /// so the source directory's files keep their mode, mtime, and inode.
-    ///
-    /// Permission restoration for hardlinked sources is best-effort and only
-    /// applies before the blob is published: on deduplication or on a failure
-    /// before the staged file is renamed into `blobs/`, the source file's
-    /// original mode is restored. If the rename into `blobs/` succeeds but a
-    /// subsequent step (such as syncing the shard directory) fails, the source
-    /// permissions are deliberately left at `0444` because restoring them
-    /// would also make the published shared-inode blob writable, violating the
-    /// immutable `0444` blob contract; the caller keeps its source file on
-    /// ingest failure.
+    /// Ingestion never hardlinks the source, for both dropzone and mirror
+    /// sources: the staged file is always an independent inode, so the source
+    /// file's permissions, content, and inode are never modified by this
+    /// method (the `chmod 0444` only ever applies to the staging copy).
     pub async fn ingest_local_file(
         &self,
         hash: &BlobHash,
@@ -193,45 +164,25 @@ impl LocalFsBlobStore {
                 source.display()
             )));
         }
-        let original_permissions = source_meta.permissions();
 
         let temp = tempfile::Builder::new()
             .prefix("staging-")
             .tempfile_in(&self.staging_root)?;
         let temp_path = temp.into_temp_path();
 
-        let mut method: Option<IngestMethod> = None;
-        let mut hardlinked = false;
-
-        if !options.disable_reflink {
-            match try_reflink(source, temp_path.as_ref()) {
-                Ok(true) => method = Some(IngestMethod::Reflink),
-                Ok(false) => {}
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        if method.is_none() && options.allow_hardlink {
-            match tokio::fs::remove_file(&temp_path).await {
-                Ok(()) => {}
-                Err(err) if err.kind() == ErrorKind::NotFound => {}
-                Err(err) => return Err(err.into()),
-            }
-            match tokio::fs::hard_link(source, &temp_path).await {
-                Ok(()) => {
-                    method = Some(IngestMethod::Hardlink);
-                    hardlinked = true;
-                }
-                Err(_) => {
-                    // Fall through to the streaming copy fallback.
-                }
-            }
-        }
-
-        if method.is_none() {
+        let method = if options.disable_reflink {
             copy_file_streaming(source, temp_path.as_ref()).await?;
-            method = Some(IngestMethod::Copy);
-        }
+            IngestMethod::Copy
+        } else {
+            match try_reflink(source, temp_path.as_ref()) {
+                Ok(true) => IngestMethod::Reflink,
+                Ok(false) => {
+                    copy_file_streaming(source, temp_path.as_ref()).await?;
+                    IngestMethod::Copy
+                }
+                Err(err) => return Err(err.into()),
+            }
+        };
 
         let actual_hex = compute_file_sha256_hex(temp_path.as_ref()).await?;
         if actual_hex != hash.hex() {
@@ -241,43 +192,11 @@ impl LocalFsBlobStore {
             });
         }
 
-        if let Err(err) =
-            tokio::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o444)).await
-        {
-            if hardlinked {
-                let _ = restore_permissions(source, &original_permissions).await;
-            }
-            return Err(err.into());
-        }
+        tokio::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o444)).await?;
 
-        match self.finalize_staged_file(hash, temp_path.as_ref()).await {
-            Ok(FinalizeOutcome::Created) => Ok(method.unwrap_or(IngestMethod::Copy)),
-            Ok(FinalizeOutcome::Deduplicated) => {
-                if hardlinked {
-                    restore_permissions(source, &original_permissions).await?;
-                }
-                Ok(IngestMethod::Deduplicated)
-            }
-            Err(FinalizeError::BeforePublish(err)) => {
-                if hardlinked {
-                    if let Err(restore_err) =
-                        restore_permissions(source, &original_permissions).await
-                    {
-                        return Err(StorageError::InvalidState(format!(
-                            "{err}; additionally failed to restore source permissions: {restore_err}"
-                        )));
-                    }
-                }
-                Err(err)
-            }
-            Err(FinalizeError::AfterPublish(err)) => {
-                // The staged file has already been renamed into `blobs/`. When
-                // it was hardlinked to the source, restoring the source mode
-                // would also make the published blob writable, violating the
-                // immutable `0444` blob contract. Leave the shared inode at
-                // `0444`; the caller keeps its source on ingest failure.
-                Err(err)
-            }
+        match self.finalize_staged_file(hash, temp_path.as_ref()).await? {
+            FinalizeOutcome::Created => Ok(method),
+            FinalizeOutcome::Deduplicated => Ok(IngestMethod::Deduplicated),
         }
     }
 
@@ -288,16 +207,6 @@ impl LocalFsBlobStore {
         source: impl AsRef<Path>,
     ) -> StorageResult<IngestMethod> {
         self.ingest_local_file(hash, source, LocalIngestOptions::reflink_or_copy())
-            .await
-    }
-
-    /// Convenience wrapper: hardlink-or-copy ingestion for dropzone sources.
-    pub async fn ingest_hardlink_or_copy(
-        &self,
-        hash: &BlobHash,
-        source: impl AsRef<Path>,
-    ) -> StorageResult<IngestMethod> {
-        self.ingest_local_file(hash, source, LocalIngestOptions::hardlink_or_copy())
             .await
     }
 
@@ -364,9 +273,7 @@ impl LocalFsBlobStore {
             export_to_path_blocking(&source, &blobs_root, &dest, &hash_label)
         })
         .await
-        .map_err(|err| {
-            StorageError::InvalidState(format!("export blocking task failed: {err}"))
-        })?
+        .map_err(|err| StorageError::InvalidState(format!("export blocking task failed: {err}")))?
     }
 
     /// Flush all dirty filesystem data for the filesystem containing the data
@@ -395,12 +302,10 @@ impl LocalFsBlobStore {
         &self,
         hash: &BlobHash,
         temp_path: &Path,
-    ) -> Result<FinalizeOutcome, FinalizeError> {
+    ) -> StorageResult<FinalizeOutcome> {
         let target = self.resolve_path(hash);
         if let Some(parent) = target.parent() {
-            tokio::fs::create_dir_all(parent)
-                .await
-                .map_err(|err| FinalizeError::BeforePublish(err.into()))?;
+            tokio::fs::create_dir_all(parent).await?;
         }
 
         match tokio::fs::symlink_metadata(&target).await {
@@ -408,26 +313,22 @@ impl LocalFsBlobStore {
                 match tokio::fs::remove_file(temp_path).await {
                     Ok(()) => {}
                     Err(err) if err.kind() == ErrorKind::NotFound => {}
-                    Err(err) => return Err(FinalizeError::BeforePublish(err.into())),
+                    Err(err) => return Err(err.into()),
                 }
                 Ok(FinalizeOutcome::Deduplicated)
             }
-            Ok(_) => Err(FinalizeError::BeforePublish(StorageError::InvalidState(
-                format!(
-                    "blob target path exists and is not a regular file: {}",
-                    target.display()
-                ),
+            Ok(_) => Err(StorageError::InvalidState(format!(
+                "blob target path exists and is not a regular file: {}",
+                target.display()
             ))),
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                tokio::fs::rename(temp_path, &target)
-                    .await
-                    .map_err(|err| FinalizeError::BeforePublish(err.into()))?;
+                tokio::fs::rename(temp_path, &target).await?;
                 if let Some(parent) = target.parent() {
-                    sync_dir(parent).map_err(FinalizeError::AfterPublish)?;
+                    sync_dir(parent)?;
                 }
                 Ok(FinalizeOutcome::Created)
             }
-            Err(err) => Err(FinalizeError::BeforePublish(err.into())),
+            Err(err) => Err(err.into()),
         }
     }
 }
@@ -837,21 +738,6 @@ enum FinalizeOutcome {
     Deduplicated,
 }
 
-enum FinalizeError {
-    /// Failed before the staged file was renamed into `blobs/`.
-    BeforePublish(StorageError),
-    /// Failed after the staged file was already renamed into `blobs/`.
-    AfterPublish(StorageError),
-}
-
-impl FinalizeError {
-    fn into_error(self) -> StorageError {
-        match self {
-            FinalizeError::BeforePublish(err) | FinalizeError::AfterPublish(err) => err,
-        }
-    }
-}
-
 fn is_same_file(a: &std::fs::Metadata, b: &std::fs::Metadata) -> bool {
     a.dev() == b.dev() && a.ino() == b.ino()
 }
@@ -873,10 +759,7 @@ enum PendingPathComponent {
 /// created inside it, resolution fails with [`StorageError::InvalidState`].
 /// This rejects a path that traverses `blobs/` even when a later `..` would
 /// lexically escape again, keeping validation and directory creation aligned.
-fn canonicalize_target(
-    dest: &Path,
-    canonical_blobs_root: &Path,
-) -> StorageResult<PathBuf> {
+fn canonicalize_target(dest: &Path, canonical_blobs_root: &Path) -> StorageResult<PathBuf> {
     let absolute = if dest.is_absolute() {
         dest.to_path_buf()
     } else {
@@ -998,9 +881,7 @@ impl BlobStore for LocalFsBlobStore {
             }
 
             tokio::fs::set_permissions(&temp_path, std::fs::Permissions::from_mode(0o444)).await?;
-            self.finalize_staged_file(hash, temp_path.as_ref())
-                .await
-                .map_err(FinalizeError::into_error)?;
+            self.finalize_staged_file(hash, temp_path.as_ref()).await?;
             Ok(())
         })
     }
@@ -1092,11 +973,6 @@ async fn copy_file_streaming(source: &Path, dest: &Path) -> StorageResult<()> {
     }
     dst.flush().await?;
     dst.sync_all().await?;
-    Ok(())
-}
-
-async fn restore_permissions(path: &Path, permissions: &std::fs::Permissions) -> StorageResult<()> {
-    tokio::fs::set_permissions(path, permissions.clone()).await?;
     Ok(())
 }
 

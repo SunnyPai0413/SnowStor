@@ -1,6 +1,6 @@
 //! Pure-filesystem Mark-and-Sweep garbage collection for local blobs.
 //!
-//! The active blob set is computed by the caller (the sidecar SQLite database);
+//! The active blob set is computed by the caller (the SQLite catalog in `MetaDb`);
 //! this module never opens SQLite. It scans only well-formed sharded blob paths
 //! under `blobs/` and regular staging files directly under `staging/`, leaving
 //! any unexpected path untouched and reported as skipped.

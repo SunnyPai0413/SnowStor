@@ -1,5 +1,4 @@
-//! SnowStor core domain models for the local Blob + SQLite + read-only WebDAV
-//! architecture.
+//! SnowStor core domain models for the local Blob + SQLite architecture.
 //!
 //! The crate is organized into focused modules:
 //!
@@ -23,11 +22,10 @@ pub mod path;
 
 pub use blob_hash::{BlobHash, HashAlgorithm, HASH_HEX_LEN};
 pub use config::{
-    AiConfig, AppConfig, CliConfigOverrides, GcConfig, IngestConfig, PathsConfig, ServerConfig,
-    SourceConfig, SourceMode, DEFAULT_BATCH_MAX_BYTES, DEFAULT_BATCH_MAX_FILES,
-    DEFAULT_COOLDOWN_SECS, DEFAULT_DATA_ROOT, DEFAULT_HTTP_BIND, DEFAULT_ORPHAN_GRACE_SECS,
-    DEFAULT_POLL_INTERVAL_SECS, DEFAULT_SOURCE_HOST, DEFAULT_SQLITE_FILE,
-    DEFAULT_STAGING_GRACE_SECS, MAX_SOURCE_ID_LEN,
+    AiConfig, AppConfig, CliConfigOverrides, GcConfig, IngestConfig, PathsConfig, SourceConfig,
+    SourceMode, DEFAULT_BATCH_MAX_BYTES, DEFAULT_BATCH_MAX_FILES, DEFAULT_COOLDOWN_SECS,
+    DEFAULT_DATA_ROOT, DEFAULT_ORPHAN_GRACE_SECS, DEFAULT_POLL_INTERVAL_SECS, DEFAULT_SOURCE_HOST,
+    DEFAULT_SQLITE_FILE, DEFAULT_STAGING_GRACE_SECS, MAX_SOURCE_ID_LEN,
 };
 pub use error::{CoreError, CoreResult};
 pub use id::{
@@ -36,6 +34,4 @@ pub use id::{
 };
 pub use ignore::{is_ignored_name, is_ignored_path};
 pub use model::{EntityKind, EntityMeta, MAX_UNIX_MODE};
-pub use path::{
-    validate_tree_name, validate_virtual_path, TreeName, MAX_TREE_NAME_LEN,
-};
+pub use path::{validate_tree_name, validate_virtual_path, TreeName, MAX_TREE_NAME_LEN};

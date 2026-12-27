@@ -1,7 +1,6 @@
 //! Clap CLI definitions and command execution for the `snow` binary.
 
 use std::fs;
-use std::io::Write;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -10,26 +9,19 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{Duration as ChronoDuration, Utc};
 use clap::{Args, Parser, Subcommand};
-use snowstor_api::{AppState, RunningServer, ServerBindConfig};
 use snowstor_core::{AppConfig, CliConfigOverrides, EntityKind};
-use snowstor_sidecar::{
-    AiSemanticInput, AiSemanticStatus, SidecarDb,
-};
+use snowstor_db::{AiSemanticInput, AiSemanticStatus, MetaDb};
 use snowstor_storage::{GcOptions, LocalFsBlobStore, LocalIngestOptions};
 
 use crate::fs_ops::export_tree;
 use crate::ingest::{
-    compute_sha256_file, entity_meta_from_metadata, ingest_all, ingest_all_with_stop,
-    IngestReport,
+    compute_sha256_file, entity_meta_from_metadata, ingest_all, ingest_all_with_stop, IngestReport,
 };
+use crate::materialize::{materialize, materialize_all, MaterializeReport};
 
 /// SnowStor command-line interface.
 #[derive(Debug, Parser)]
-#[command(
-    name = "snow",
-    version,
-    about = "SnowStor local ingestion engine and read-only WebDAV server"
-)]
+#[command(name = "snow", version, about = "SnowStor local ingestion engine")]
 pub struct Cli {
     /// Global flags accepted by every subcommand.
     #[command(flatten)]
@@ -51,9 +43,6 @@ pub struct GlobalArgs {
     /// Override `[paths].sqlite_path`.
     #[arg(long = "sqlite-path", global = true, value_name = "PATH")]
     pub sqlite_path: Option<PathBuf>,
-    /// Override `[server].http_bind`.
-    #[arg(long = "http-bind", global = true, value_name = "ADDR")]
-    pub http_bind: Option<String>,
     /// Override `[ai].sqlite_vec_path`.
     #[arg(long = "sqlite-vec-path", global = true, value_name = "PATH")]
     pub sqlite_vec_path: Option<PathBuf>,
@@ -78,7 +67,6 @@ impl GlobalArgs {
         CliConfigOverrides {
             data_root: self.data_root.clone(),
             sqlite_path: self.sqlite_path.clone(),
-            http_bind: self.http_bind.clone(),
             orphan_grace_secs: self.orphan_grace_secs,
             staging_grace_secs: self.staging_grace_secs,
             gc_enabled: self.gc_enabled,
@@ -98,8 +86,6 @@ fn parse_bool_arg(value: &str) -> Result<bool, String> {
 /// Top-level `snow` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Command {
-    /// Start the read-only plain HTTP / WebDAV server.
-    Serve,
     /// Initialize or migrate the authoritative SQLite schema.
     Migrate,
     /// Scan every configured source once and ingest new entries.
@@ -108,6 +94,8 @@ pub enum Command {
     Watch,
     /// Export a whole tree or subtree to a local directory.
     Export(ExportArgs),
+    /// Incrementally project trees into `<data_root>/views/` as hardlinks.
+    Materialize(MaterializeArgs),
     /// Manage read-only trees and tree entries.
     Tree(TreeArgs),
     /// Inspect and manage entities and entity relations.
@@ -116,7 +104,7 @@ pub enum Command {
     Gc(GcArgs),
     /// FTS5 semantic full-text search.
     Search(SearchArgs),
-    /// Manage AI semantic records and embeddings.
+    /// Manage AI semantic records and externally supplied embeddings.
     Ai(AiArgs),
 }
 
@@ -132,6 +120,18 @@ pub struct ExportArgs {
     /// Destination directory.
     #[arg(long, value_name = "DIR")]
     pub dest: PathBuf,
+}
+
+/// Arguments for `snow materialize`.
+#[derive(Debug, Args)]
+pub struct MaterializeArgs {
+    /// Tree name to materialize; omit to materialize all trees and clean
+    /// deleted-tree views.
+    #[arg(long, value_name = "NAME")]
+    pub tree: Option<String>,
+    /// Compute statistics without changing the filesystem.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
 }
 
 /// Arguments for `snow tree ...`.
@@ -299,22 +299,49 @@ pub enum AiCommand {
         /// Entity id.
         entity_id: String,
     },
-    /// Generate and store embeddings for pending or specified entities.
-    Embed {
-        /// Optional explicit entity ids; when omitted pending semantics are embedded.
-        #[arg(value_name = "ENTITY_ID")]
-        entity_ids: Vec<String>,
-        /// Optional explicit entity id (repeatable).
+    /// Import an externally computed embedding vector for an entity.
+    SetVec {
+        /// Entity id.
         #[arg(long = "entity", value_name = "ENTITY_ID")]
-        entity: Vec<String>,
-        /// Embed every semantic record instead of only pending ones.
-        #[arg(long)]
-        all: bool,
+        entity: String,
+        /// Embedding model identifier.
+        #[arg(long = "model", value_name = "MODEL")]
+        model: String,
+        /// Vector as a JSON array of numbers.
+        #[arg(
+            long = "vec",
+            value_name = "JSON",
+            conflicts_with = "file",
+            required_unless_present = "file"
+        )]
+        vec: Option<String>,
+        /// Path to a JSON file containing an array of numbers.
+        #[arg(
+            long = "file",
+            value_name = "PATH",
+            conflicts_with = "vec",
+            required_unless_present = "vec"
+        )]
+        file: Option<PathBuf>,
     },
-    /// Vector similarity search using `sqlite-vec` or deterministic cosine.
+    /// Vector similarity search using `sqlite-vec` or exact cosine.
     VecSearch {
-        /// Query text.
-        query: String,
+        /// Query vector as a JSON array of numbers.
+        #[arg(
+            long = "vec",
+            value_name = "JSON",
+            conflicts_with = "file",
+            required_unless_present = "file"
+        )]
+        vec: Option<String>,
+        /// Path to a JSON file containing the query vector.
+        #[arg(
+            long = "file",
+            value_name = "PATH",
+            conflicts_with = "vec",
+            required_unless_present = "vec"
+        )]
+        file: Option<PathBuf>,
         /// Result limit (default 50, clamped to 1..=200).
         #[arg(long)]
         limit: Option<usize>,
@@ -347,11 +374,11 @@ pub struct AiSetArgs {
 pub async fn run(cli: Cli) -> Result<()> {
     let config = load_config(&cli.global)?;
     match cli.command {
-        Command::Serve => run_serve(config).await,
         Command::Migrate => run_migrate(&config),
         Command::Ingest => run_ingest(&config).await,
         Command::Watch => run_watch(&config).await,
         Command::Export(args) => run_export(&config, args).await,
+        Command::Materialize(args) => run_materialize(&config, args),
         Command::Tree(args) => run_tree(&config, args),
         Command::Entity(args) => run_entity(&config, args).await,
         Command::Gc(args) => run_gc(&config, args),
@@ -366,14 +393,14 @@ fn load_config(global: &GlobalArgs) -> Result<AppConfig> {
         .map_err(|err| anyhow!("failed to load configuration: {err}"))
 }
 
-fn open_db(config: &AppConfig) -> Result<SidecarDb> {
-    let db = SidecarDb::open_with_vec_extension(
+fn open_db(config: &AppConfig) -> Result<MetaDb> {
+    let db = MetaDb::open_with_vec_extension(
         &config.paths.sqlite_path,
         config.ai.sqlite_vec_path.as_deref(),
     )
     .with_context(|| {
         format!(
-            "failed to open SQLite sidecar at {}",
+            "failed to open SQLite catalog database at {}",
             config.paths.sqlite_path.display()
         )
     })?;
@@ -390,33 +417,6 @@ fn open_store(config: &AppConfig) -> Result<LocalFsBlobStore> {
             config.paths.data_root.display()
         )
     })
-}
-
-fn is_loopback_bind(bind: &str) -> bool {
-    let host = if let Some(rest) = bind.strip_prefix('[') {
-        rest.split(']').next().unwrap_or("")
-    } else {
-        bind.rsplit_once(':').map(|(host, _)| host).unwrap_or(bind)
-    };
-    host == "localhost" || host == "::1" || host == "127.0.0.1" || host.starts_with("127.")
-}
-
-async fn run_serve(config: AppConfig) -> Result<()> {
-    if !is_loopback_bind(&config.server.http_bind) {
-        eprintln!(
-            "warning: snow serve is binding to non-loopback address {} without authentication or TLS; expose only behind a trusted reverse proxy or private network",
-            config.server.http_bind
-        );
-    }
-    let db = open_db(&config)?;
-    let state = AppState::new(db, config.paths.data_root.clone());
-    let bind = ServerBindConfig::new(config.server.http_bind.clone());
-    let server = RunningServer::start(state, bind).map_err(|err| anyhow!("{err}"))?;
-    println!("snow serve listening on http://{}", server.http_addr);
-    let _ = std::io::stdout().flush();
-    let _ = tokio::signal::ctrl_c().await;
-    server.shutdown().await;
-    Ok(())
 }
 
 fn run_migrate(config: &AppConfig) -> Result<()> {
@@ -511,19 +511,40 @@ async fn run_export(config: &AppConfig, args: ExportArgs) -> Result<()> {
     Ok(())
 }
 
+fn print_materialize_report(report: &MaterializeReport, dry_run: bool) {
+    println!(
+        "materialize dry_run={} linked={} unchanged={} unlinked={} dirs_created={} dirs_removed={} symlinks_updated={}",
+        dry_run,
+        report.linked,
+        report.unchanged,
+        report.unlinked,
+        report.dirs_created,
+        report.dirs_removed,
+        report.symlinks_updated
+    );
+}
+
+fn run_materialize(config: &AppConfig, args: MaterializeArgs) -> Result<()> {
+    let db = open_db(config)?;
+    let store = open_store(config)?;
+    let report = materialize(&db, &store, args.tree.as_deref(), args.dry_run)
+        .context("incremental materialize failed")?;
+    print_materialize_report(&report, args.dry_run);
+    Ok(())
+}
+
 fn run_tree(config: &AppConfig, args: TreeArgs) -> Result<()> {
     let db = open_db(config)?;
     match args.command {
         TreeCommand::Create { name } => {
             let tree = db.create_tree(&name)?;
-            println!("created tree {} (id={}, mode={})", tree.name, tree.id, tree.mode);
+            println!("created tree {} (id={})", tree.name, tree.id);
         }
         TreeCommand::List => {
             for tree in db.list_trees()? {
                 println!(
-                    "{}\t{}\t{}\t{}",
+                    "{}\t{}\t{}",
                     tree.name,
-                    tree.mode,
                     tree.id,
                     tree.created_at.to_rfc3339()
                 );
@@ -581,8 +602,8 @@ fn parse_octal_mode(raw: &str) -> Result<u32> {
         .strip_prefix("0o")
         .or_else(|| trimmed.strip_prefix("0O"))
         .unwrap_or(trimmed);
-    let mode = u32::from_str_radix(digits, 8)
-        .map_err(|_| anyhow!("invalid octal mode: {raw:?}"))?;
+    let mode =
+        u32::from_str_radix(digits, 8).map_err(|_| anyhow!("invalid octal mode: {raw:?}"))?;
     if mode > 0o7777 {
         bail!("mode out of range (0..=0o7777): {raw:?}");
     }
@@ -642,7 +663,10 @@ async fn run_entity(config: &AppConfig, args: EntityArgs) -> Result<()> {
             meta.validate(entity.kind)?;
             let meta_json = meta.to_json()?;
             let updated = db.update_entity_meta(&args.id, &meta_json)?;
-            println!("updated entity {}: meta_json={}", updated.id, updated.meta_json);
+            println!(
+                "updated entity {}: meta_json={}",
+                updated.id, updated.meta_json
+            );
         }
         EntityCommand::Replace { id, source_file } => {
             let entity = db
@@ -651,9 +675,8 @@ async fn run_entity(config: &AppConfig, args: EntityArgs) -> Result<()> {
             if entity.kind != EntityKind::File {
                 bail!("entity {id} is not a file entity");
             }
-            let metadata = fs::symlink_metadata(&source_file).with_context(|| {
-                format!("failed to stat source file {}", source_file.display())
-            })?;
+            let metadata = fs::symlink_metadata(&source_file)
+                .with_context(|| format!("failed to stat source file {}", source_file.display()))?;
             if !metadata.file_type().is_file() {
                 bail!(
                     "source file {} must be a regular file (symlinks are not followed)",
@@ -663,11 +686,7 @@ async fn run_entity(config: &AppConfig, args: EntityArgs) -> Result<()> {
             let (hash, size) = compute_sha256_file(&source_file).await?;
             let store = open_store(config)?;
             store
-                .ingest_local_file(
-                    &hash,
-                    &source_file,
-                    LocalIngestOptions::reflink_or_copy(),
-                )
+                .ingest_local_file(&hash, &source_file, LocalIngestOptions::reflink_or_copy())
                 .await
                 .with_context(|| {
                     format!(
@@ -744,7 +763,14 @@ fn run_gc(config: &AppConfig, args: GcArgs) -> Result<()> {
         return Ok(());
     }
     let db = open_db(config)?;
+    let store = open_store(config)?;
     let now = Utc::now();
+    // Project every tree (and clean deleted-tree views) before GC so stale
+    // hardlinks under views/ are removed before blobs are deleted. A failure
+    // here aborts GC before any blob is touched.
+    let materialize_report = materialize_all(&db, &store, args.dry_run)
+        .context("pre-GC incremental materialize failed; aborting gc before deleting blobs or pruning orphans")?;
+    print_materialize_report(&materialize_report, args.dry_run);
     let mut orphan_report = None;
     if args.prune_orphans {
         let grace_secs = args
@@ -756,7 +782,6 @@ fn run_gc(config: &AppConfig, args: GcArgs) -> Result<()> {
     }
 
     let active = db.active_blob_hashes()?;
-    let store = open_store(config)?;
     let file_grace_secs = args.grace_secs.unwrap_or(config.gc.orphan_grace_secs);
     let options = GcOptions::new(file_grace_secs)
         .with_staging_grace_secs(config.gc.staging_grace_secs)
@@ -809,10 +834,20 @@ fn run_search(config: &AppConfig, args: SearchArgs) -> Result<()> {
     Ok(())
 }
 
-fn parse_tags(
-    tags: Option<&str>,
-    extra_tags: &[String],
-) -> Result<Option<String>> {
+fn load_vector_arg(vec_json: Option<&str>, vec_file: Option<&PathBuf>) -> Result<Vec<f32>> {
+    let raw = match (vec_json, vec_file) {
+        (Some(json), None) => json.to_string(),
+        (None, Some(path)) => fs::read_to_string(path)
+            .with_context(|| format!("failed to read vector file {}", path.display()))?,
+        (Some(_), Some(_)) => bail!("specify exactly one of --vec or --file"),
+        (None, None) => bail!("one of --vec or --file is required"),
+    };
+    let vector: Vec<f32> = serde_json::from_str(&raw)
+        .with_context(|| "invalid vector JSON: expected an array of numbers")?;
+    Ok(vector)
+}
+
+fn parse_tags(tags: Option<&str>, extra_tags: &[String]) -> Result<Option<String>> {
     if tags.is_none() && extra_tags.is_empty() {
         return Ok(None);
     }
@@ -863,11 +898,15 @@ fn run_ai(config: &AppConfig, args: AiArgs) -> Result<()> {
             let parsed_tags = parse_tags(args.tags.as_deref(), &args.tag)?;
             let description = match args.description {
                 Some(value) => Some(value),
-                None => existing.as_ref().and_then(|record| record.description.clone()),
+                None => existing
+                    .as_ref()
+                    .and_then(|record| record.description.clone()),
             };
             let tags_json = match parsed_tags {
                 Some(value) => Some(value),
-                None => existing.as_ref().and_then(|record| record.tags_json.clone()),
+                None => existing
+                    .as_ref()
+                    .and_then(|record| record.tags_json.clone()),
             };
             let status = match args.status.as_deref() {
                 Some(raw) => raw
@@ -901,39 +940,22 @@ fn run_ai(config: &AppConfig, args: AiArgs) -> Result<()> {
             let removed = db.delete_ai_semantic(&entity_id)?;
             println!("cleared ai semantic for {entity_id}: {removed}");
         }
-        AiCommand::Embed {
-            entity_ids,
+        AiCommand::SetVec {
             entity,
-            all,
+            model,
+            vec,
+            file,
         } => {
-            let mut explicit = entity_ids;
-            explicit.extend(entity);
-            let targets: Vec<String> = if !explicit.is_empty() {
-                explicit
-            } else if all {
-                db.list_ai_semantics()?
-                    .into_iter()
-                    .map(|record| record.entity_id)
-                    .collect()
-            } else {
-                db.list_ai_pending()?
-                    .into_iter()
-                    .map(|record| record.entity_id)
-                    .collect()
-            };
-            let mut count = 0usize;
-            for entity_id in targets {
-                let record = db.embed_semantic(&entity_id)?;
-                println!(
-                    "embedded {}: model={} dim={}",
-                    record.entity_id, record.model, record.dim
-                );
-                count += 1;
-            }
-            println!("embedded_count: {count}");
+            let embedding = load_vector_arg(vec.as_deref(), file.as_ref())?;
+            let record = db.store_embedding(&entity, &model, &embedding)?;
+            println!(
+                "set-vec {}: model={} dim={}",
+                record.entity_id, record.model, record.dim
+            );
         }
-        AiCommand::VecSearch { query, limit } => {
-            let result = db.search_vector_text(&query, limit)?;
+        AiCommand::VecSearch { vec, file, limit } => {
+            let query = load_vector_arg(vec.as_deref(), file.as_ref())?;
+            let result = db.search_vector(&query, limit)?;
             println!("limit: {}", result.limit);
             println!("backend: {}", result.backend);
             for hit in result.results {
@@ -948,4 +970,16 @@ fn run_ai(config: &AppConfig, args: AiArgs) -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_rejects_removed_serve_subcommand_and_http_bind_flag() {
+        assert!(Cli::try_parse_from(["snow", "serve"]).is_err());
+        assert!(Cli::try_parse_from(["snow", "--http-bind", "127.0.0.1:0", "migrate"]).is_err());
+        assert!(Cli::try_parse_from(["snow", "migrate"]).is_ok());
+    }
 }

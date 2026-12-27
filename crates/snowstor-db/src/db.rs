@@ -12,16 +12,16 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use chrono::{DateTime, Duration, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use snowstor_core::{
-    generate_ulid, generate_uuid_v4, new_entity_id, validate_tree_name, validate_virtual_path,
-    BlobHash, EntityKind, EntityMeta,
+    generate_ulid, new_entity_id, validate_tree_name, validate_virtual_path, BlobHash, EntityKind,
+    EntityMeta,
 };
 use tracing::warn;
 
 use crate::embeddings::{
-    cosine_similarity, decode_embedding_f32_le, embed_text, encode_embedding_f32_le,
-    validate_embedding_vector, DETERMINISTIC_EMBEDDING_DIM, DETERMINISTIC_EMBEDDING_MODEL,
+    cosine_similarity, decode_embedding_f32_le, encode_embedding_f32_le, normalize_embedding_f32,
+    VEC0_DIMENSION,
 };
-use crate::error::{SidecarError, SidecarResult};
+use crate::error::{DbError, DbResult};
 use crate::model::*;
 use crate::schema::{LATEST_SCHEMA_VERSION, SCHEMA_SQL};
 use crate::time::{format_utc, normalize_utc_text, parse_utc};
@@ -37,28 +37,28 @@ pub fn default_orphan_grace() -> Duration {
 /// A cheaply cloneable, thread-safe handle to the authoritative SQLite DB.
 ///
 /// The underlying `rusqlite::Connection` is guarded by a process-local
-/// `std::sync::Mutex`, allowing async API handlers and CLI code to share one
-/// database handle safely.
+/// `std::sync::Mutex`, allowing CLI code to share one database handle safely.
 #[derive(Clone)]
-pub struct SidecarDb {
+pub struct MetaDb {
     conn: Arc<Mutex<Connection>>,
     vec_state: Arc<VecState>,
     extension_warning: Option<String>,
-    /// Unit tests cannot load the optional `sqlite-vec` extension, so they
-    /// exercise the vec0 setup/reconcile path with ordinary stand-in tables.
-    /// Production handles always validate strictly.
-    #[cfg(test)]
+    /// Unit tests and `test-util` builds cannot rely on loading the optional
+    /// `sqlite-vec` extension, so they may exercise the vec0 setup/search
+    /// paths with ordinary stand-in tables. Production handles always validate
+    /// strictly and never use the stand-in.
+    #[cfg(any(test, feature = "test-util"))]
     allow_vec0_standin: bool,
 }
 
-/// Mutable vector-backend state shared by all clones of a `SidecarDb` handle.
+/// Mutable vector-backend state shared by all clones of a `MetaDb` handle.
 ///
 /// `retry_setup` is set only when a validated/loaded `sqlite-vec` extension
 /// could not finish its idempotent startup reconciliation because another
 /// writer held the SQLite write lock past `busy_timeout`, or a similar
-/// transient lock error. The next vector operation (or a health/status query)
-/// retries non-blockingly instead of staying on the cosine fallback for the
-/// rest of the process lifetime.
+/// transient lock error. The next vector operation retries non-blockingly
+/// instead of staying on the cosine fallback for the rest of the process
+/// lifetime.
 struct VecState {
     backend: AtomicU8,
     retry_setup: AtomicBool,
@@ -82,22 +82,22 @@ impl VecState {
     fn backend(&self) -> VecBackend {
         match self.backend.load(Ordering::Acquire) {
             VEC_BACKEND_SQLITE_VEC => VecBackend::SqliteVec,
-            _ => VecBackend::DeterministicCosine,
+            _ => VecBackend::ExactCosine,
         }
     }
 
     fn set_backend(&self, backend: VecBackend) {
         let encoded = match backend {
             VecBackend::SqliteVec => VEC_BACKEND_SQLITE_VEC,
-            VecBackend::DeterministicCosine => VEC_BACKEND_COSINE,
+            VecBackend::ExactCosine => VEC_BACKEND_COSINE,
         };
         self.backend.store(encoded, Ordering::Release);
     }
 }
 
-impl std::fmt::Debug for SidecarDb {
+impl std::fmt::Debug for MetaDb {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("SidecarDb")
+        f.debug_struct("MetaDb")
             .field("vec_backend", &self.current_vec_backend())
             .finish_non_exhaustive()
     }
@@ -109,17 +109,17 @@ impl std::fmt::Debug for SidecarDb {
 /// * path must exist and be a regular file (symlinks and directories rejected);
 /// * file must not be group- or world-writable (`mode & 0o022 == 0`);
 /// * the canonicalized parent directory must not be group- or world-writable.
-pub fn validate_sqlite_vec_extension_path(path: &Path) -> SidecarResult<()> {
+pub fn validate_sqlite_vec_extension_path(path: &Path) -> DbResult<()> {
     if path.as_os_str().is_empty() {
-        return Err(SidecarError::UnsafeExtension(
+        return Err(DbError::UnsafeExtension(
             "extension path is empty".to_string(),
         ));
     }
     let metadata = fs::symlink_metadata(path).map_err(|error| {
-        SidecarError::UnsafeExtension(format!("cannot stat extension {}: {error}", path.display()))
+        DbError::UnsafeExtension(format!("cannot stat extension {}: {error}", path.display()))
     })?;
     if !metadata.file_type().is_file() {
-        return Err(SidecarError::UnsafeExtension(format!(
+        return Err(DbError::UnsafeExtension(format!(
             "extension {} is not a regular file",
             path.display()
         )));
@@ -131,7 +131,7 @@ pub fn validate_sqlite_vec_extension_path(path: &Path) -> SidecarResult<()> {
 
         let file_mode = metadata.permissions().mode();
         if file_mode & 0o022 != 0 {
-            return Err(SidecarError::UnsafeExtension(format!(
+            return Err(DbError::UnsafeExtension(format!(
                 "extension {} is group/world writable (mode {file_mode:o})",
                 path.display()
             )));
@@ -142,26 +142,26 @@ pub fn validate_sqlite_vec_extension_path(path: &Path) -> SidecarResult<()> {
             .filter(|parent| !parent.as_os_str().is_empty())
             .unwrap_or_else(|| Path::new("."));
         let canonical_parent = fs::canonicalize(parent).map_err(|error| {
-            SidecarError::UnsafeExtension(format!(
+            DbError::UnsafeExtension(format!(
                 "cannot resolve extension parent directory {}: {error}",
                 parent.display()
             ))
         })?;
         let parent_metadata = fs::metadata(&canonical_parent).map_err(|error| {
-            SidecarError::UnsafeExtension(format!(
+            DbError::UnsafeExtension(format!(
                 "cannot stat extension parent directory {}: {error}",
                 canonical_parent.display()
             ))
         })?;
         if !parent_metadata.is_dir() {
-            return Err(SidecarError::UnsafeExtension(format!(
+            return Err(DbError::UnsafeExtension(format!(
                 "extension parent {} is not a directory",
                 canonical_parent.display()
             )));
         }
         let parent_mode = parent_metadata.permissions().mode();
         if parent_mode & 0o022 != 0 {
-            return Err(SidecarError::UnsafeExtension(format!(
+            return Err(DbError::UnsafeExtension(format!(
                 "extension parent directory {} is group/world writable (mode {parent_mode:o})",
                 canonical_parent.display()
             )));
@@ -171,23 +171,23 @@ pub fn validate_sqlite_vec_extension_path(path: &Path) -> SidecarResult<()> {
     Ok(())
 }
 
-impl SidecarDb {
-    /// Open (or create) the sidecar database at `path`, configure connection
-    /// pragmas, apply pending schema migrations, and use the deterministic
-    /// cosine vector fallback.
-    pub fn open(path: impl AsRef<Path>) -> SidecarResult<Self> {
+impl MetaDb {
+    /// Open (or create) the database at `path`, configure connection pragmas,
+    /// apply pending schema migrations, and use the exact cosine vector
+    /// fallback.
+    pub fn open(path: impl AsRef<Path>) -> DbResult<Self> {
         Self::open_with_vec_extension(path, None)
     }
 
-    /// Open (or create) the sidecar database and optionally load a validated
-    /// local `sqlite-vec` extension.
+    /// Open (or create) the database and optionally load a validated local
+    /// `sqlite-vec` extension.
     ///
     /// Extension validation or load failure is logged as a warning and falls
-    /// back to deterministic cosine similarity; it never blocks opening.
+    /// back to exact cosine similarity; it never blocks opening.
     pub fn open_with_vec_extension(
         path: impl AsRef<Path>,
         sqlite_vec_path: Option<&Path>,
-    ) -> SidecarResult<Self> {
+    ) -> DbResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -202,8 +202,8 @@ impl SidecarDb {
     /// Open (or create) the database without applying schema migrations.
     ///
     /// Primarily useful for exercising `schema_version() == 0` before calling
-    /// [`SidecarDb::migrate`]. No vector extension is loaded in this mode.
-    pub fn open_unmigrated(path: impl AsRef<Path>) -> SidecarResult<Self> {
+    /// [`MetaDb::migrate`]. No vector extension is loaded in this mode.
+    pub fn open_unmigrated(path: impl AsRef<Path>) -> DbResult<Self> {
         let path = path.as_ref();
         if let Some(parent) = path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -214,38 +214,36 @@ impl SidecarDb {
         configure_connection(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            vec_state: Arc::new(VecState::new(VecBackend::DeterministicCosine, false)),
+            vec_state: Arc::new(VecState::new(VecBackend::ExactCosine, false)),
             extension_warning: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             allow_vec0_standin: false,
         })
     }
 
-    /// Open a migrated in-memory sidecar database (primarily for tests and
+    /// Open a migrated in-memory database (primarily for tests and
     /// short-lived read-only tooling).
-    pub fn open_in_memory() -> SidecarResult<Self> {
+    pub fn open_in_memory() -> DbResult<Self> {
         Self::open_in_memory_with_vec_extension(None)
     }
 
-    /// Open a migrated in-memory sidecar database with an optional validated
+    /// Open a migrated in-memory database with an optional validated
     /// `sqlite-vec` extension path.
-    pub fn open_in_memory_with_vec_extension(
-        sqlite_vec_path: Option<&Path>,
-    ) -> SidecarResult<Self> {
+    pub fn open_in_memory_with_vec_extension(sqlite_vec_path: Option<&Path>) -> DbResult<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
         Self::from_configured_connection(conn, sqlite_vec_path, true)
     }
 
-    /// Open an unmigrated in-memory sidecar database.
-    pub fn open_in_memory_unmigrated() -> SidecarResult<Self> {
+    /// Open an unmigrated in-memory database.
+    pub fn open_in_memory_unmigrated() -> DbResult<Self> {
         let conn = Connection::open_in_memory()?;
         configure_connection(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
-            vec_state: Arc::new(VecState::new(VecBackend::DeterministicCosine, false)),
+            vec_state: Arc::new(VecState::new(VecBackend::ExactCosine, false)),
             extension_warning: None,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             allow_vec0_standin: false,
         })
     }
@@ -254,7 +252,7 @@ impl SidecarDb {
         conn: Connection,
         sqlite_vec_path: Option<&Path>,
         migrate: bool,
-    ) -> SidecarResult<Self> {
+    ) -> DbResult<Self> {
         if migrate {
             migrate_connection(&conn, Utc::now())?;
         }
@@ -262,7 +260,7 @@ impl SidecarDb {
             configure_vec_extension(&conn, sqlite_vec_path)
         } else {
             VecSetupOutcome {
-                backend: VecBackend::DeterministicCosine,
+                backend: VecBackend::ExactCosine,
                 warning: None,
                 retryable: false,
             }
@@ -271,13 +269,13 @@ impl SidecarDb {
             conn: Arc::new(Mutex::new(conn)),
             vec_state: Arc::new(VecState::new(outcome.backend, outcome.retryable)),
             extension_warning: outcome.warning,
-            #[cfg(test)]
+            #[cfg(any(test, feature = "test-util"))]
             allow_vec0_standin: false,
         })
     }
 
-    fn lock(&self) -> SidecarResult<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| SidecarError::LockPoisoned)
+    fn lock(&self) -> DbResult<MutexGuard<'_, Connection>> {
+        self.conn.lock().map_err(|_| DbError::LockPoisoned)
     }
 
     fn current_vec_backend(&self) -> VecBackend {
@@ -306,15 +304,13 @@ impl SidecarDb {
             }
             Err(error) => {
                 self.vec_state.retry_setup.store(false, Ordering::Release);
-                warn!(
-                    "sqlite-vec lazy setup retry failed, staying on deterministic cosine: {error}"
-                );
+                warn!("sqlite-vec lazy setup retry failed, staying on exact cosine: {error}");
             }
         }
     }
 
-    fn setup_vec0_for_refresh(&self, conn: &Connection) -> SidecarResult<()> {
-        #[cfg(test)]
+    fn setup_vec0_for_refresh(&self, conn: &Connection) -> DbResult<()> {
+        #[cfg(any(test, feature = "test-util"))]
         {
             if self.allow_vec0_standin {
                 return try_setup_vec0_nonblocking_with(conn, setup_vec0_standin);
@@ -339,7 +335,7 @@ impl SidecarDb {
     }
 
     /// Return the warning recorded when `sqlite-vec` validation/loading fell
-    /// back to deterministic cosine, if any.
+    /// back to exact cosine, if any.
     pub fn extension_warning(&self) -> Option<&str> {
         if self.vec_state.recovered.load(Ordering::Acquire) {
             None
@@ -350,7 +346,7 @@ impl SidecarDb {
 
     /// Return the actual `journal_mode`, `synchronous`, `foreign_keys`, and
     /// `busy_timeout` pragma values on the live connection.
-    pub fn pragma_status(&self) -> SidecarResult<SqlitePragmaStatus> {
+    pub fn pragma_status(&self) -> DbResult<SqlitePragmaStatus> {
         let conn = self.lock()?;
         let journal_mode: String = conn.query_row("PRAGMA journal_mode", [], |row| row.get(0))?;
         let synchronous: i64 = conn.query_row("PRAGMA synchronous", [], |row| row.get(0))?;
@@ -364,15 +360,32 @@ impl SidecarDb {
         })
     }
 
+    /// Enable the test-only ordinary-table `vec0` stand-in and mark the
+    /// `sqlite-vec` backend active for this handle.
+    ///
+    /// Only compiled for unit tests and `test-util` builds. Callers are
+    /// responsible for creating a compatible ordinary
+    /// `ai_semantics_vec(entity_id, embedding)` table; production builds never
+    /// expose or use this stand-in.
+    #[cfg(any(test, feature = "test-util"))]
+    #[doc(hidden)]
+    pub fn enable_vec0_standin(&mut self) {
+        self.allow_vec0_standin = true;
+        self.vec_state.set_backend(VecBackend::SqliteVec);
+        self.vec_state.retry_setup.store(false, Ordering::Release);
+    }
+
     /// Low-level escape hatch that runs a closure with the raw connection.
     ///
-    /// This intentionally bypasses sidecar validation and is meant for
-    /// diagnostics, migrations, and constraint tests only.
+    /// This intentionally bypasses database validation and is only compiled
+    /// for unit tests and `test-util` builds; production builds never expose
+    /// the raw `rusqlite::Connection`.
+    #[cfg(any(test, feature = "test-util"))]
     #[doc(hidden)]
     pub fn with_raw_connection<T>(
         &self,
         f: impl FnOnce(&Connection) -> rusqlite::Result<T>,
-    ) -> SidecarResult<T> {
+    ) -> DbResult<T> {
         let conn = self.lock()?;
         Ok(f(&conn)?)
     }
@@ -383,20 +396,20 @@ impl SidecarDb {
 
     /// Apply all pending schema migrations idempotently and return the current
     /// schema version.
-    pub fn migrate(&self) -> SidecarResult<u32> {
+    pub fn migrate(&self) -> DbResult<u32> {
         let conn = self.lock()?;
         migrate_connection(&conn, Utc::now())
     }
 
     /// Return the highest applied schema migration version, or `0` when the
     /// database has not been migrated.
-    pub fn schema_version(&self) -> SidecarResult<u32> {
+    pub fn schema_version(&self) -> DbResult<u32> {
         let conn = self.lock()?;
         schema_version_conn(&conn)
     }
 
     /// List applied schema migrations ordered by version.
-    pub fn list_migrations(&self) -> SidecarResult<Vec<SchemaMigrationRecord>> {
+    pub fn list_migrations(&self) -> DbResult<Vec<SchemaMigrationRecord>> {
         let conn = self.lock()?;
         if !table_exists(&conn, "schema_migrations")? {
             return Ok(Vec::new());
@@ -410,7 +423,7 @@ impl SidecarDb {
         for row in rows {
             let (version, applied_at) = row?;
             let version = u32::try_from(version)
-                .map_err(|_| SidecarError::InvalidData(format!("invalid migration {version}")))?;
+                .map_err(|_| DbError::InvalidData(format!("invalid migration {version}")))?;
             migrations.push(SchemaMigrationRecord {
                 version,
                 applied_at: parse_utc(&applied_at, "schema_migrations.applied_at")?,
@@ -424,7 +437,7 @@ impl SidecarDb {
     // ------------------------------------------------------------------
 
     /// Record (or re-verify) a blob row at the current time.
-    pub fn record_blob(&self, hash: &BlobHash, size: u64) -> SidecarResult<BlobRecord> {
+    pub fn record_blob(&self, hash: &BlobHash, size: u64) -> DbResult<BlobRecord> {
         self.record_blob_at(hash, size, Utc::now())
     }
 
@@ -434,33 +447,33 @@ impl SidecarDb {
         hash: &BlobHash,
         size: u64,
         at: DateTime<Utc>,
-    ) -> SidecarResult<BlobRecord> {
+    ) -> DbResult<BlobRecord> {
         let conn = self.lock()?;
         let (record, _) = ensure_blob_conn(&conn, hash, size, at)?;
         Ok(record)
     }
 
     /// Fetch one blob row.
-    pub fn get_blob(&self, hash: &BlobHash) -> SidecarResult<Option<BlobRecord>> {
+    pub fn get_blob(&self, hash: &BlobHash) -> DbResult<Option<BlobRecord>> {
         let conn = self.lock()?;
         get_blob_conn(&conn, hash)
     }
 
     /// List all blob rows ordered by hash.
-    pub fn list_blobs(&self) -> SidecarResult<Vec<BlobRecord>> {
+    pub fn list_blobs(&self) -> DbResult<Vec<BlobRecord>> {
         let conn = self.lock()?;
         list_blobs_conn(&conn)
     }
 
     /// Return the active blob hash set:
     /// `entities.blob_hash UNION entity_versions.blob_hash` ignoring NULLs.
-    pub fn active_blob_hashes(&self) -> SidecarResult<BTreeSet<BlobHash>> {
+    pub fn active_blob_hashes(&self) -> DbResult<BTreeSet<BlobHash>> {
         let conn = self.lock()?;
         active_blob_hashes_conn(&conn)
     }
 
     /// List blob rows that are not part of the active blob set.
-    pub fn list_inactive_blobs(&self) -> SidecarResult<Vec<BlobRecord>> {
+    pub fn list_inactive_blobs(&self) -> DbResult<Vec<BlobRecord>> {
         let conn = self.lock()?;
         let active = active_blob_hashes_conn(&conn)?;
         let blobs = list_blobs_conn(&conn)?;
@@ -474,20 +487,20 @@ impl SidecarDb {
     ///
     /// Returns `false` when no blob row existed. Deleting a blob that is still
     /// active (referenced by an entity or entity version) is rejected.
-    pub fn delete_blob(&self, hash: &BlobHash) -> SidecarResult<bool> {
+    pub fn delete_blob(&self, hash: &BlobHash) -> DbResult<bool> {
         let deleted = self.delete_blobs(std::slice::from_ref(hash))?;
         Ok(deleted > 0)
     }
 
     /// Delete multiple inactive blob rows atomically, synchronously cleaning
     /// `mirror_state` rows that reference them.
-    pub fn delete_blobs(&self, hashes: &[BlobHash]) -> SidecarResult<usize> {
+    pub fn delete_blobs(&self, hashes: &[BlobHash]) -> DbResult<usize> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let active = active_blob_hashes_conn(&tx)?;
         for hash in hashes {
             if active.contains(hash) {
-                return Err(SidecarError::InvalidData(format!(
+                return Err(DbError::InvalidData(format!(
                     "cannot delete active blob {hash}"
                 )));
             }
@@ -509,7 +522,7 @@ impl SidecarDb {
     // ------------------------------------------------------------------
 
     /// Create a new entity at the current time.
-    pub fn create_entity(&self, input: NewEntityInput) -> SidecarResult<EntityRecord> {
+    pub fn create_entity(&self, input: NewEntityInput) -> DbResult<EntityRecord> {
         self.create_entity_at(input, Utc::now())
     }
 
@@ -522,7 +535,7 @@ impl SidecarDb {
         &self,
         input: NewEntityInput,
         at: DateTime<Utc>,
-    ) -> SidecarResult<EntityRecord> {
+    ) -> DbResult<EntityRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let record = create_entity_conn(&tx, &input, at)?;
@@ -531,23 +544,19 @@ impl SidecarDb {
     }
 
     /// Fetch one entity by id.
-    pub fn get_entity(&self, id: &str) -> SidecarResult<Option<EntityRecord>> {
+    pub fn get_entity(&self, id: &str) -> DbResult<Option<EntityRecord>> {
         let conn = self.lock()?;
         get_entity_conn(&conn, id)
     }
 
     /// List all entities ordered by id.
-    pub fn list_entities(&self) -> SidecarResult<Vec<EntityRecord>> {
+    pub fn list_entities(&self) -> DbResult<Vec<EntityRecord>> {
         let conn = self.lock()?;
         list_entities_conn(&conn)
     }
 
     /// Update an entity's validated `meta_json` at the current time.
-    pub fn update_entity_meta(
-        &self,
-        entity_id: &str,
-        meta_json: &str,
-    ) -> SidecarResult<EntityRecord> {
+    pub fn update_entity_meta(&self, entity_id: &str, meta_json: &str) -> DbResult<EntityRecord> {
         self.update_entity_meta_at(entity_id, meta_json, Utc::now())
     }
 
@@ -557,18 +566,18 @@ impl SidecarDb {
         entity_id: &str,
         meta_json: &str,
         at: DateTime<Utc>,
-    ) -> SidecarResult<EntityRecord> {
+    ) -> DbResult<EntityRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let existing = get_entity_conn(&tx, entity_id)?
-            .ok_or_else(|| SidecarError::NotFound(format!("entity {entity_id}")))?;
+            .ok_or_else(|| DbError::NotFound(format!("entity {entity_id}")))?;
         let (_, canonical) = validate_meta_json(meta_json, existing.kind)?;
         tx.execute(
             "UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
             params![canonical, format_utc(at), entity_id],
         )?;
         let updated = get_entity_conn(&tx, entity_id)?
-            .ok_or_else(|| SidecarError::NotFound(format!("entity {entity_id}")))?;
+            .ok_or_else(|| DbError::NotFound(format!("entity {entity_id}")))?;
         tx.commit()?;
         Ok(updated)
     }
@@ -582,11 +591,11 @@ impl SidecarDb {
         blob_hash: &BlobHash,
         size: u64,
         meta_json: &str,
-    ) -> SidecarResult<EntityVersionRecord> {
+    ) -> DbResult<EntityVersionRecord> {
         self.replace_entity_blob_at(entity_id, blob_hash, size, meta_json, Utc::now())
     }
 
-    /// Same as [`SidecarDb::replace_entity_blob`] with an explicit timestamp.
+    /// Same as [`MetaDb::replace_entity_blob`] with an explicit timestamp.
     pub fn replace_entity_blob_at(
         &self,
         entity_id: &str,
@@ -594,13 +603,13 @@ impl SidecarDb {
         size: u64,
         meta_json: &str,
         at: DateTime<Utc>,
-    ) -> SidecarResult<EntityVersionRecord> {
+    ) -> DbResult<EntityVersionRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let existing = get_entity_conn(&tx, entity_id)?
-            .ok_or_else(|| SidecarError::NotFound(format!("entity {entity_id}")))?;
+            .ok_or_else(|| DbError::NotFound(format!("entity {entity_id}")))?;
         if existing.kind != EntityKind::File {
-            return Err(SidecarError::InvalidData(format!(
+            return Err(DbError::InvalidData(format!(
                 "entity {entity_id} is not a file entity"
             )));
         }
@@ -635,7 +644,7 @@ impl SidecarDb {
     }
 
     /// List all historical versions of an entity ordered by version.
-    pub fn list_entity_versions(&self, entity_id: &str) -> SidecarResult<Vec<EntityVersionRecord>> {
+    pub fn list_entity_versions(&self, entity_id: &str) -> DbResult<Vec<EntityVersionRecord>> {
         let conn = self.lock()?;
         list_entity_versions_conn(&conn, entity_id)
     }
@@ -654,17 +663,17 @@ impl SidecarDb {
         parent_id: &str,
         child_id: &str,
         rel_name: &str,
-    ) -> SidecarResult<EntityRelationRecord> {
+    ) -> DbResult<EntityRelationRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         if !entity_exists_conn(&tx, parent_id)? {
-            return Err(SidecarError::NotFound(format!("entity {parent_id}")));
+            return Err(DbError::NotFound(format!("entity {parent_id}")));
         }
         if !entity_exists_conn(&tx, child_id)? {
-            return Err(SidecarError::NotFound(format!("entity {child_id}")));
+            return Err(DbError::NotFound(format!("entity {child_id}")));
         }
         if parent_id == child_id {
-            return Err(SidecarError::RelationCycle {
+            return Err(DbError::RelationCycle {
                 parent_id: parent_id.to_string(),
                 child_id: child_id.to_string(),
             });
@@ -682,7 +691,7 @@ impl SidecarDb {
             |row| row.get(0),
         )?;
         if reaches_parent != 0 {
-            return Err(SidecarError::RelationCycle {
+            return Err(DbError::RelationCycle {
                 parent_id: parent_id.to_string(),
                 child_id: child_id.to_string(),
             });
@@ -702,7 +711,7 @@ impl SidecarDb {
     }
 
     /// Remove one relation edge.
-    pub fn remove_entity_relation(&self, parent_id: &str, child_id: &str) -> SidecarResult<bool> {
+    pub fn remove_entity_relation(&self, parent_id: &str, child_id: &str) -> DbResult<bool> {
         let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM entity_relations WHERE parent_id = ?1 AND child_id = ?2",
@@ -712,10 +721,7 @@ impl SidecarDb {
     }
 
     /// List relations where `entity_id` is either the parent or the child.
-    pub fn list_entity_relations(
-        &self,
-        entity_id: &str,
-    ) -> SidecarResult<Vec<EntityRelationRecord>> {
+    pub fn list_entity_relations(&self, entity_id: &str) -> DbResult<Vec<EntityRelationRecord>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT parent_id, child_id, rel_name
@@ -743,7 +749,7 @@ impl SidecarDb {
     }
 
     /// List all entity relations ordered by `(parent_id, child_id)`.
-    pub fn list_all_entity_relations(&self) -> SidecarResult<Vec<EntityRelationRecord>> {
+    pub fn list_all_entity_relations(&self) -> DbResult<Vec<EntityRelationRecord>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT parent_id, child_id, rel_name
@@ -774,12 +780,12 @@ impl SidecarDb {
     // ------------------------------------------------------------------
 
     /// Create a new read-only tree at the current time.
-    pub fn create_tree(&self, name: &str) -> SidecarResult<TreeRecord> {
+    pub fn create_tree(&self, name: &str) -> DbResult<TreeRecord> {
         self.create_tree_at(name, Utc::now())
     }
 
     /// Create a new read-only tree with an explicit timestamp.
-    pub fn create_tree_at(&self, name: &str, at: DateTime<Utc>) -> SidecarResult<TreeRecord> {
+    pub fn create_tree_at(&self, name: &str, at: DateTime<Utc>) -> DbResult<TreeRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let record = create_tree_conn(&tx, name, at)?;
@@ -788,12 +794,12 @@ impl SidecarDb {
     }
 
     /// Return the existing tree with `name`, or create it if absent.
-    pub fn ensure_tree(&self, name: &str) -> SidecarResult<TreeRecord> {
+    pub fn ensure_tree(&self, name: &str) -> DbResult<TreeRecord> {
         self.ensure_tree_at(name, Utc::now())
     }
 
     /// Return the existing tree with `name`, or create it at `at` if absent.
-    pub fn ensure_tree_at(&self, name: &str, at: DateTime<Utc>) -> SidecarResult<TreeRecord> {
+    pub fn ensure_tree_at(&self, name: &str, at: DateTime<Utc>) -> DbResult<TreeRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let record = match get_tree_by_name_conn(&tx, name)? {
@@ -805,19 +811,19 @@ impl SidecarDb {
     }
 
     /// Fetch a tree by validated name.
-    pub fn get_tree_by_name(&self, name: &str) -> SidecarResult<Option<TreeRecord>> {
+    pub fn get_tree_by_name(&self, name: &str) -> DbResult<Option<TreeRecord>> {
         let conn = self.lock()?;
         get_tree_by_name_conn(&conn, name)
     }
 
-    /// Fetch a tree by id.
-    pub fn get_tree_by_id(&self, id: &str) -> SidecarResult<Option<TreeRecord>> {
+    /// Fetch a tree by integer id.
+    pub fn get_tree_by_id(&self, id: i64) -> DbResult<Option<TreeRecord>> {
         let conn = self.lock()?;
         get_tree_by_id_conn(&conn, id)
     }
 
     /// List all trees ordered by name.
-    pub fn list_trees(&self) -> SidecarResult<Vec<TreeRecord>> {
+    pub fn list_trees(&self) -> DbResult<Vec<TreeRecord>> {
         let conn = self.lock()?;
         list_trees_conn(&conn)
     }
@@ -831,7 +837,7 @@ impl SidecarDb {
         tree_name: &str,
         virtual_path: &str,
         entity_id: Option<&str>,
-    ) -> SidecarResult<TreeEntryRecord> {
+    ) -> DbResult<TreeEntryRecord> {
         self.set_tree_entry_at(tree_name, virtual_path, entity_id, Utc::now())
     }
 
@@ -842,15 +848,15 @@ impl SidecarDb {
         virtual_path: &str,
         entity_id: Option<&str>,
         at: DateTime<Utc>,
-    ) -> SidecarResult<TreeEntryRecord> {
+    ) -> DbResult<TreeEntryRecord> {
         validate_virtual_path(virtual_path)?;
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let tree_id = resolve_tree_id_conn(&tx, tree_name)?
-            .ok_or_else(|| SidecarError::NotFound(format!("tree {tree_name}")))?;
+            .ok_or_else(|| DbError::NotFound(format!("tree {tree_name}")))?;
         if let Some(entity_id) = entity_id {
             if !entity_exists_conn(&tx, entity_id)? {
-                return Err(SidecarError::NotFound(format!("entity {entity_id}")));
+                return Err(DbError::NotFound(format!("entity {entity_id}")));
             }
         }
         let updated_at = format_utc(at);
@@ -872,7 +878,7 @@ impl SidecarDb {
     }
 
     /// Remove one tree entry (does not delete the entity or blob).
-    pub fn remove_tree_entry(&self, tree_name: &str, virtual_path: &str) -> SidecarResult<bool> {
+    pub fn remove_tree_entry(&self, tree_name: &str, virtual_path: &str) -> DbResult<bool> {
         validate_virtual_path(virtual_path)?;
         let conn = self.lock()?;
         let Some(tree_id) = resolve_tree_id_conn(&conn, tree_name)? else {
@@ -890,17 +896,17 @@ impl SidecarDb {
         &self,
         tree_name: &str,
         virtual_path: &str,
-    ) -> SidecarResult<Option<TreeEntryRecord>> {
+    ) -> DbResult<Option<TreeEntryRecord>> {
         validate_virtual_path(virtual_path)?;
         let conn = self.lock()?;
         let Some(tree_id) = resolve_tree_id_conn(&conn, tree_name)? else {
             return Ok(None);
         };
-        get_tree_entry_by_ids_conn(&conn, &tree_id, virtual_path)
+        get_tree_entry_by_ids_conn(&conn, tree_id, virtual_path)
     }
 
     /// List all entries in a tree ordered by `virtual_path`.
-    pub fn list_tree_entries(&self, tree_name: &str) -> SidecarResult<Vec<TreeEntryRecord>> {
+    pub fn list_tree_entries(&self, tree_name: &str) -> DbResult<Vec<TreeEntryRecord>> {
         let conn = self.lock()?;
         list_tree_entries_conn(&conn, tree_name)
     }
@@ -911,7 +917,7 @@ impl SidecarDb {
         &self,
         tree_name: &str,
         prefix: Option<&str>,
-    ) -> SidecarResult<Vec<TreeEntryRecord>> {
+    ) -> DbResult<Vec<TreeEntryRecord>> {
         let prefix = match prefix {
             Some(prefix) if !prefix.is_empty() => {
                 validate_virtual_path(prefix)?;
@@ -937,22 +943,19 @@ impl SidecarDb {
     // ------------------------------------------------------------------
 
     /// List all ingestion clues ordered by `ingested_at`, then id.
-    pub fn list_ingest_clues(&self) -> SidecarResult<Vec<IngestClueRecord>> {
+    pub fn list_ingest_clues(&self) -> DbResult<Vec<IngestClueRecord>> {
         let conn = self.lock()?;
         list_ingest_clues_conn(&conn, None)
     }
 
     /// List ingestion clues for one entity.
-    pub fn list_ingest_clues_for_entity(
-        &self,
-        entity_id: &str,
-    ) -> SidecarResult<Vec<IngestClueRecord>> {
+    pub fn list_ingest_clues_for_entity(&self, entity_id: &str) -> DbResult<Vec<IngestClueRecord>> {
         let conn = self.lock()?;
         list_ingest_clues_conn(&conn, Some(entity_id))
     }
 
     /// Fetch one ingestion clue by id.
-    pub fn get_ingest_clue(&self, id: &str) -> SidecarResult<Option<IngestClueRecord>> {
+    pub fn get_ingest_clue(&self, id: &str) -> DbResult<Option<IngestClueRecord>> {
         let conn = self.lock()?;
         let raw: Option<(String, String, String, String, String, String)> = conn
             .query_row(
@@ -979,13 +982,13 @@ impl SidecarDb {
         &self,
         source_id: &str,
         rel_path: &str,
-    ) -> SidecarResult<Option<MirrorStateRecord>> {
+    ) -> DbResult<Option<MirrorStateRecord>> {
         let conn = self.lock()?;
         get_mirror_state_conn(&conn, source_id, rel_path)
     }
 
     /// List all mirror state rows for a source ordered by `rel_path`.
-    pub fn list_mirror_state(&self, source_id: &str) -> SidecarResult<Vec<MirrorStateRecord>> {
+    pub fn list_mirror_state(&self, source_id: &str) -> DbResult<Vec<MirrorStateRecord>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT source_id, rel_path, size, mtime, blob_hash, updated_at
@@ -1016,7 +1019,7 @@ impl SidecarDb {
         rel_path: &str,
         size: u64,
         mtime: DateTime<Utc>,
-    ) -> SidecarResult<bool> {
+    ) -> DbResult<bool> {
         let Some(record) = self.get_mirror_state(source_id, rel_path)? else {
             return Ok(false);
         };
@@ -1024,10 +1027,7 @@ impl SidecarDb {
     }
 
     /// Insert or update a `mirror_state` row at the current time.
-    pub fn upsert_mirror_state(
-        &self,
-        input: &MirrorStateInput,
-    ) -> SidecarResult<MirrorStateRecord> {
+    pub fn upsert_mirror_state(&self, input: &MirrorStateInput) -> DbResult<MirrorStateRecord> {
         self.upsert_mirror_state_at(input, Utc::now())
     }
 
@@ -1036,7 +1036,7 @@ impl SidecarDb {
         &self,
         input: &MirrorStateInput,
         at: DateTime<Utc>,
-    ) -> SidecarResult<MirrorStateRecord> {
+    ) -> DbResult<MirrorStateRecord> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let record = upsert_mirror_state_conn(&tx, input, at)?;
@@ -1045,7 +1045,7 @@ impl SidecarDb {
     }
 
     /// Remove one mirror state row.
-    pub fn remove_mirror_state(&self, source_id: &str, rel_path: &str) -> SidecarResult<bool> {
+    pub fn remove_mirror_state(&self, source_id: &str, rel_path: &str) -> DbResult<bool> {
         let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM mirror_state WHERE source_id = ?1 AND rel_path = ?2",
@@ -1065,16 +1065,16 @@ impl SidecarDb {
     /// entity, append a monotonically increasing `entity_versions` row, and
     /// update `entities`, `tree_entries`, and optional `mirror_state` /
     /// `ingest_clues` rows.
-    pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> SidecarResult<IngestBatchResult> {
+    pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> DbResult<IngestBatchResult> {
         self.ingest_batch_at(items, Utc::now())
     }
 
-    /// Same as [`SidecarDb::ingest_batch`] with an explicit commit timestamp.
+    /// Same as [`MetaDb::ingest_batch`] with an explicit commit timestamp.
     pub fn ingest_batch_at(
         &self,
         items: &[IngestBatchItem],
         at: DateTime<Utc>,
-    ) -> SidecarResult<IngestBatchResult> {
+    ) -> DbResult<IngestBatchResult> {
         let conn = self.lock()?;
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
         let mut result = IngestBatchResult::default();
@@ -1113,7 +1113,7 @@ impl SidecarDb {
 
     /// List orphan entities: entities that do not appear in any
     /// `tree_entries` row and do not appear in any `entity_relations` row.
-    pub fn list_orphan_entities(&self) -> SidecarResult<Vec<EntityRecord>> {
+    pub fn list_orphan_entities(&self) -> DbResult<Vec<EntityRecord>> {
         let conn = self.lock()?;
         orphan_entities_conn(&conn)
     }
@@ -1128,7 +1128,7 @@ impl SidecarDb {
         prune_orphans: bool,
         now: DateTime<Utc>,
         grace: Duration,
-    ) -> SidecarResult<OrphanGcReport> {
+    ) -> DbResult<OrphanGcReport> {
         let conn = self.lock()?;
         self.refresh_vec_backend(&conn);
         let vec_backend = self.current_vec_backend();
@@ -1190,7 +1190,7 @@ impl SidecarDb {
 
     /// Upsert an AI semantic row at the current time; FTS5 triggers sync the
     /// index automatically.
-    pub fn upsert_ai_semantic(&self, input: &AiSemanticInput) -> SidecarResult<AiSemanticRecord> {
+    pub fn upsert_ai_semantic(&self, input: &AiSemanticInput) -> DbResult<AiSemanticRecord> {
         self.upsert_ai_semantic_at(input, Utc::now())
     }
 
@@ -1199,13 +1199,10 @@ impl SidecarDb {
         &self,
         input: &AiSemanticInput,
         at: DateTime<Utc>,
-    ) -> SidecarResult<AiSemanticRecord> {
+    ) -> DbResult<AiSemanticRecord> {
         let conn = self.lock()?;
         if !entity_exists_conn(&conn, &input.entity_id)? {
-            return Err(SidecarError::NotFound(format!(
-                "entity {}",
-                input.entity_id
-            )));
+            return Err(DbError::NotFound(format!("entity {}", input.entity_id)));
         }
         conn.execute(
             "INSERT INTO ai_semantics
@@ -1237,13 +1234,13 @@ impl SidecarDb {
     }
 
     /// Fetch one AI semantic row.
-    pub fn get_ai_semantic(&self, entity_id: &str) -> SidecarResult<Option<AiSemanticRecord>> {
+    pub fn get_ai_semantic(&self, entity_id: &str) -> DbResult<Option<AiSemanticRecord>> {
         let conn = self.lock()?;
         get_ai_semantic_conn(&conn, entity_id)
     }
 
     /// List all AI semantic rows ordered by `entity_id`.
-    pub fn list_ai_semantics(&self) -> SidecarResult<Vec<AiSemanticRecord>> {
+    pub fn list_ai_semantics(&self) -> DbResult<Vec<AiSemanticRecord>> {
         let conn = self.lock()?;
         list_ai_semantics_conn(&conn, None)
     }
@@ -1252,18 +1249,18 @@ impl SidecarDb {
     pub fn list_ai_semantics_by_status(
         &self,
         status: AiSemanticStatus,
-    ) -> SidecarResult<Vec<AiSemanticRecord>> {
+    ) -> DbResult<Vec<AiSemanticRecord>> {
         let conn = self.lock()?;
         list_ai_semantics_conn(&conn, Some(status))
     }
 
     /// List AI semantic rows whose status is `pending`.
-    pub fn list_ai_pending(&self) -> SidecarResult<Vec<AiSemanticRecord>> {
+    pub fn list_ai_pending(&self) -> DbResult<Vec<AiSemanticRecord>> {
         self.list_ai_semantics_by_status(AiSemanticStatus::Pending)
     }
 
     /// Delete one AI semantic row; FTS5 triggers remove it from the index.
-    pub fn delete_ai_semantic(&self, entity_id: &str) -> SidecarResult<bool> {
+    pub fn delete_ai_semantic(&self, entity_id: &str) -> DbResult<bool> {
         let conn = self.lock()?;
         let deleted = conn.execute(
             "DELETE FROM ai_semantics WHERE entity_id = ?1",
@@ -1280,7 +1277,7 @@ impl SidecarDb {
         &self,
         query: &str,
         limit: Option<usize>,
-    ) -> SidecarResult<SemanticSearchResult> {
+    ) -> DbResult<SemanticSearchResult> {
         let effective_limit = clamp_search_limit(limit);
         let match_query = build_fts_match_query(query);
         if match_query.is_empty() {
@@ -1336,7 +1333,7 @@ impl SidecarDb {
         entity_id: &str,
         model: &str,
         embedding: &[f32],
-    ) -> SidecarResult<AiSemanticEmbeddingRecord> {
+    ) -> DbResult<AiSemanticEmbeddingRecord> {
         self.store_embedding_at(entity_id, model, embedding, Utc::now())
     }
 
@@ -1347,7 +1344,7 @@ impl SidecarDb {
         model: &str,
         embedding: &[f32],
         at: DateTime<Utc>,
-    ) -> SidecarResult<AiSemanticEmbeddingRecord> {
+    ) -> DbResult<AiSemanticEmbeddingRecord> {
         let conn = self.lock()?;
         self.refresh_vec_backend(&conn);
         store_embedding_conn(
@@ -1360,76 +1357,14 @@ impl SidecarDb {
         )
     }
 
-    /// Generate and store a deterministic embedding for raw text.
-    pub fn store_text_embedding(
-        &self,
-        entity_id: &str,
-        text: &str,
-    ) -> SidecarResult<AiSemanticEmbeddingRecord> {
-        self.store_text_embedding_at(entity_id, text, Utc::now())
-    }
-
-    /// Generate and store a deterministic embedding for raw text at `at`.
-    pub fn store_text_embedding_at(
-        &self,
-        entity_id: &str,
-        text: &str,
-        at: DateTime<Utc>,
-    ) -> SidecarResult<AiSemanticEmbeddingRecord> {
-        let embedding = embed_text(text);
-        self.store_embedding_at(entity_id, DETERMINISTIC_EMBEDDING_MODEL, &embedding, at)
-    }
-
-    /// Build a deterministic embedding from an entity's stored AI semantic
-    /// record (description + tags JSON) and persist it.
-    pub fn embed_semantic(&self, entity_id: &str) -> SidecarResult<AiSemanticEmbeddingRecord> {
-        self.embed_semantic_at(entity_id, Utc::now())
-    }
-
-    /// Same as [`SidecarDb::embed_semantic`] with an explicit timestamp.
-    pub fn embed_semantic_at(
-        &self,
-        entity_id: &str,
-        at: DateTime<Utc>,
-    ) -> SidecarResult<AiSemanticEmbeddingRecord> {
-        let conn = self.lock()?;
-        self.refresh_vec_backend(&conn);
-        let semantic = get_ai_semantic_conn(&conn, entity_id)?
-            .ok_or_else(|| SidecarError::NotFound(format!("ai_semantics {entity_id}")))?;
-        let mut parts = Vec::new();
-        if let Some(description) = semantic.description.as_deref() {
-            if !description.trim().is_empty() {
-                parts.push(description.trim().to_string());
-            }
-        }
-        if let Some(tags_json) = semantic.tags_json.as_deref() {
-            if !tags_json.trim().is_empty() {
-                parts.push(tags_json.trim().to_string());
-            }
-        }
-        let text = parts.join(" ");
-        let embedding = embed_text(&text);
-        store_embedding_conn(
-            &conn,
-            self.current_vec_backend(),
-            entity_id,
-            DETERMINISTIC_EMBEDDING_MODEL,
-            &embedding,
-            at,
-        )
-    }
-
     /// Fetch one stored embedding.
-    pub fn get_embedding(
-        &self,
-        entity_id: &str,
-    ) -> SidecarResult<Option<AiSemanticEmbeddingRecord>> {
+    pub fn get_embedding(&self, entity_id: &str) -> DbResult<Option<AiSemanticEmbeddingRecord>> {
         let conn = self.lock()?;
         get_embedding_conn(&conn, entity_id)
     }
 
     /// List all stored embeddings ordered by `entity_id`.
-    pub fn list_embeddings(&self) -> SidecarResult<Vec<AiSemanticEmbeddingRecord>> {
+    pub fn list_embeddings(&self) -> DbResult<Vec<AiSemanticEmbeddingRecord>> {
         let conn = self.lock()?;
         let mut statement = conn.prepare(
             "SELECT entity_id, model, dim, embedding_f32, updated_at
@@ -1452,7 +1387,7 @@ impl SidecarDb {
     }
 
     /// Delete one stored embedding.
-    pub fn delete_embedding(&self, entity_id: &str) -> SidecarResult<bool> {
+    pub fn delete_embedding(&self, entity_id: &str) -> DbResult<bool> {
         let conn = self.lock()?;
         self.refresh_vec_backend(&conn);
         let tx = Transaction::new_unchecked(&conn, TransactionBehavior::Immediate)?;
@@ -1469,26 +1404,36 @@ impl SidecarDb {
 
     /// Search stored embeddings by cosine similarity.
     ///
-    /// Uses the `sqlite-vec` index when it is active and compatible, otherwise
-    /// falls back to deterministic exact cosine similarity over
+    /// The query is L2-normalized first. Uses the `sqlite-vec` index when it
+    /// is active and the query has [`VEC0_DIMENSION`] dimensions, otherwise
+    /// falls back to exact cosine similarity over L2-normalized embeddings in
     /// `ai_semantics_embeddings.embedding_f32`.
+    ///
+    /// The vec0 candidate window is tie-aware: when the candidate at the
+    /// `limit` boundary shares its distance with further rows, every tied row
+    /// is fetched, hydrated, and re-ranked by exact cosine similarity with the
+    /// deterministic `entity_id` tie-break. This keeps the `sqlite-vec` result
+    /// identical to exact cosine search even at Top-K tie boundaries.
     pub fn search_vector(
         &self,
         query: &[f32],
         limit: Option<usize>,
-    ) -> SidecarResult<VectorSearchResult> {
+    ) -> DbResult<VectorSearchResult> {
         let effective_limit = clamp_search_limit(limit);
-        validate_embedding_vector(query)?;
+        let query = normalize_embedding_f32(query)?;
         let conn = self.lock()?;
         self.refresh_vec_backend(&conn);
-        if self.current_vec_backend() == VecBackend::SqliteVec
-            && query.len() == DETERMINISTIC_EMBEDDING_DIM
-        {
-            let query_bytes = encode_embedding_f32_le(query)?;
-            match vec0_search_conn(&conn, &query_bytes, effective_limit) {
-                Ok(entity_ids) => {
-                    match vector_hits_for_ids_conn(&conn, &entity_ids, query) {
-                        Ok(results) => {
+        if self.current_vec_backend() == VecBackend::SqliteVec && query.len() == VEC0_DIMENSION {
+            let query_bytes = encode_embedding_f32_le(&query)?;
+            match self.vec0_search_candidates(&conn, &query, &query_bytes, effective_limit) {
+                Ok(candidates) => {
+                    let entity_ids: Vec<String> = candidates
+                        .into_iter()
+                        .map(|candidate| candidate.entity_id)
+                        .collect();
+                    match vector_hits_for_ids_conn(&conn, &entity_ids, &query) {
+                        Ok(mut results) => {
+                            results.truncate(effective_limit);
                             return Ok(VectorSearchResult {
                                 limit: effective_limit,
                                 backend: VecBackend::SqliteVec,
@@ -1505,23 +1450,48 @@ impl SidecarDb {
                 }
             }
         }
-        let results = vector_search_fallback_conn(&conn, query, effective_limit)?;
+        let results = vector_search_fallback_conn(&conn, &query, effective_limit)?;
         Ok(VectorSearchResult {
             limit: effective_limit,
-            backend: VecBackend::DeterministicCosine,
+            backend: VecBackend::ExactCosine,
             results,
         })
     }
 
-    /// Embed `text` with the deterministic local embedder and run a vector
-    /// search.
-    pub fn search_vector_text(
+    /// Fetch the `sqlite-vec` candidate window for `limit` results, expanding
+    /// past the boundary while further rows share the boundary distance.
+    fn vec0_search_candidates(
         &self,
-        text: &str,
-        limit: Option<usize>,
-    ) -> SidecarResult<VectorSearchResult> {
-        let embedding = embed_text(text);
-        self.search_vector(&embedding, limit)
+        conn: &Connection,
+        query: &[f32],
+        query_bytes: &[u8],
+        limit: usize,
+    ) -> DbResult<Vec<Vec0Candidate>> {
+        let total: i64 = conn.query_row("SELECT COUNT(*) FROM ai_semantics_vec", [], |row| {
+            row.get(0)
+        })?;
+        let total = usize::try_from(total)
+            .map_err(|_| DbError::InvalidData(format!("negative vec0 row count {total}")))?;
+        collect_vec0_candidates(total, limit, |k| {
+            self.vec0_search_k(conn, query, query_bytes, k)
+        })
+    }
+
+    fn vec0_search_k(
+        &self,
+        conn: &Connection,
+        query: &[f32],
+        query_bytes: &[u8],
+        k: usize,
+    ) -> DbResult<Vec<Vec0Candidate>> {
+        let _ = query;
+        #[cfg(any(test, feature = "test-util"))]
+        {
+            if self.allow_vec0_standin {
+                return vec0_search_standin_conn(conn, query, k);
+            }
+        }
+        vec0_search_conn(conn, query_bytes, k)
     }
 }
 
@@ -1529,7 +1499,7 @@ impl SidecarDb {
 // Internal connection helpers
 // ----------------------------------------------------------------------
 
-fn configure_connection(conn: &Connection) -> SidecarResult<()> {
+fn configure_connection(conn: &Connection) -> DbResult<()> {
     // In-memory databases keep journal_mode = "memory"; file databases switch
     // to WAL. Both accept the statement without error.
     let _journal_mode: String =
@@ -1550,7 +1520,7 @@ struct VecSetupOutcome {
 
 fn configure_vec_extension(conn: &Connection, configured: Option<&Path>) -> VecSetupOutcome {
     let cosine = |warning: Option<String>, retryable: bool| VecSetupOutcome {
-        backend: VecBackend::DeterministicCosine,
+        backend: VecBackend::ExactCosine,
         warning,
         retryable,
     };
@@ -1605,10 +1575,10 @@ fn configure_vec_extension(conn: &Connection, configured: Option<&Path>) -> VecS
     }
 }
 
-fn is_sqlite_busy_or_locked(error: &SidecarError) -> bool {
+fn is_sqlite_busy_or_locked(error: &DbError) -> bool {
     matches!(
         error,
-        SidecarError::Sqlite(sqlite_error)
+        DbError::Sqlite(sqlite_error)
             if matches!(
                 sqlite_error.sqlite_error_code(),
                 Some(rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
@@ -1616,7 +1586,7 @@ fn is_sqlite_busy_or_locked(error: &SidecarError) -> bool {
     )
 }
 
-fn vec0_table_exists(conn: &Connection) -> SidecarResult<bool> {
+fn vec0_table_exists(conn: &Connection) -> DbResult<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(
              SELECT 1 FROM sqlite_master
@@ -1628,12 +1598,12 @@ fn vec0_table_exists(conn: &Connection) -> SidecarResult<bool> {
     Ok(exists != 0)
 }
 
-fn incompatible_vec0_schema(reason: impl Into<String>) -> SidecarError {
-    SidecarError::InvalidData(format!(
+fn incompatible_vec0_schema(reason: impl Into<String>) -> DbError {
+    DbError::InvalidData(format!(
         "incompatible ai_semantics_vec schema: {}; expected a vec0 virtual table with \
          entity_id TEXT and embedding float[{}]",
         reason.into(),
-        DETERMINISTIC_EMBEDDING_DIM
+        VEC0_DIMENSION
     ))
 }
 
@@ -1721,9 +1691,7 @@ fn virtual_table_module(lower_sql: &str) -> Option<&str> {
     let mut position = 0usize;
     while position < bytes.len() {
         let byte = bytes[position];
-        if byte.is_ascii_whitespace()
-            || matches!(byte, b'(' | b')' | b',' | b';')
-        {
+        if byte.is_ascii_whitespace() || matches!(byte, b'(' | b')' | b',' | b';') {
             position += 1;
             continue;
         }
@@ -1797,7 +1765,7 @@ fn virtual_table_module(lower_sql: &str) -> Option<&str> {
     None
 }
 
-fn validate_vec0_definition(sql: &str, columns: &[(String, String)]) -> SidecarResult<()> {
+fn validate_vec0_definition(sql: &str, columns: &[(String, String)]) -> DbResult<()> {
     validate_vec0_definition_impl(sql, columns, true)
 }
 
@@ -1805,15 +1773,13 @@ fn validate_vec0_definition_impl(
     sql: &str,
     columns: &[(String, String)],
     require_virtual_table: bool,
-) -> SidecarResult<()> {
+) -> DbResult<()> {
     let sql_lower = sql.to_ascii_lowercase();
     let trimmed = sql_lower.trim_start();
     if require_virtual_table {
         let is_virtual_table = trimmed
             .strip_prefix("create virtual table")
-            .is_some_and(|rest| {
-                rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace()
-            });
+            .is_some_and(|rest| rest.is_empty() || rest.as_bytes()[0].is_ascii_whitespace());
         if !is_virtual_table {
             return Err(incompatible_vec0_schema(format!(
                 "table definition is not a CREATE VIRTUAL TABLE USING vec0 definition: {trimmed:?}"
@@ -1901,21 +1867,19 @@ fn validate_vec0_definition_impl(
     let dimension = declared_dimension.or(sql_dimension).ok_or_else(|| {
         incompatible_vec0_schema(format!(
             "embedding column must be declared as float[{}], found {:?}",
-            DETERMINISTIC_EMBEDDING_DIM, embedding.1
+            VEC0_DIMENSION, embedding.1
         ))
     })?;
-    if dimension != DETERMINISTIC_EMBEDDING_DIM {
+    if dimension != VEC0_DIMENSION {
         return Err(incompatible_vec0_schema(format!(
             "embedding dimension {dimension} does not match required {}",
-            DETERMINISTIC_EMBEDDING_DIM
+            VEC0_DIMENSION
         )));
     }
     Ok(())
 }
 
-fn load_vec0_table_definition(
-    conn: &Connection,
-) -> SidecarResult<(String, Vec<(String, String)>)> {
+fn load_vec0_table_definition(conn: &Connection) -> DbResult<(String, Vec<(String, String)>)> {
     let sql = conn
         .query_row(
             "SELECT sql FROM sqlite_master
@@ -1937,13 +1901,13 @@ fn load_vec0_table_definition(
     Ok((sql, columns))
 }
 
-fn validate_vec0_table_schema(conn: &Connection) -> SidecarResult<()> {
+fn validate_vec0_table_schema(conn: &Connection) -> DbResult<()> {
     let (sql, columns) = load_vec0_table_definition(conn)?;
     validate_vec0_definition(&sql, &columns)
 }
 
-#[cfg(test)]
-fn validate_vec0_standin_table_schema(conn: &Connection) -> SidecarResult<()> {
+#[cfg(any(test, feature = "test-util"))]
+fn validate_vec0_standin_table_schema(conn: &Connection) -> DbResult<()> {
     let (sql, columns) = load_vec0_table_definition(conn)?;
     validate_vec0_definition_impl(&sql, &columns, false)
 }
@@ -1951,10 +1915,10 @@ fn validate_vec0_standin_table_schema(conn: &Connection) -> SidecarResult<()> {
 /// Set up the optional `vec0` index idempotently and without dropping an
 /// existing table.
 ///
-/// Concurrent `snow serve` / `snow watch` processes share this database, so
+/// Concurrent `snow ingest` / `snow watch` processes share this database, so
 /// reopening must not run `DROP TABLE`/index rebuilds on every connection and
 /// must never trust an existing table whose schema or embedding dimension is
-/// incompatible with the 128-dimensional deterministic embeddings.
+/// incompatible with the fixed [`VEC0_DIMENSION`]-dimensional vec0 index.
 ///
 /// Existing tables are validated before any write lock is taken. A short
 /// `BEGIN IMMEDIATE` barrier waits for in-flight writers so the subsequent
@@ -1966,14 +1930,14 @@ fn validate_vec0_standin_table_schema(conn: &Connection) -> SidecarResult<()> {
 /// read the base embeddings and index rows into memory while holding the write
 /// lock; this is intentional so a concurrent writer cannot make a previously
 /// computed plan stale. An already consistent index performs zero writes.
-fn setup_vec0(conn: &Connection) -> SidecarResult<()> {
+fn setup_vec0(conn: &Connection) -> DbResult<()> {
     setup_vec0_with_validator(conn, validate_vec0_table_schema)
 }
 
 fn setup_vec0_with_validator(
     conn: &Connection,
-    validate: fn(&Connection) -> SidecarResult<()>,
-) -> SidecarResult<()> {
+    validate: fn(&Connection) -> DbResult<()>,
+) -> DbResult<()> {
     if vec0_table_exists(conn)? {
         validate(conn)?;
         // Barrier only: wait for an active writer so the read-only snapshot
@@ -1991,12 +1955,14 @@ fn setup_vec0_with_validator(
 
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if !vec0_table_exists(&tx)? {
-        tx.execute_batch(
+        let create_sql = format!(
             "CREATE VIRTUAL TABLE IF NOT EXISTS ai_semantics_vec USING vec0(
                  entity_id TEXT PRIMARY KEY,
-                 embedding float[128]
+                 embedding float[{}]
              );",
-        )?;
+            VEC0_DIMENSION
+        );
+        tx.execute_batch(&create_sql)?;
     } else {
         validate(&tx)?;
     }
@@ -2005,19 +1971,19 @@ fn setup_vec0_with_validator(
     Ok(())
 }
 
-#[cfg(test)]
-fn setup_vec0_standin(conn: &Connection) -> SidecarResult<()> {
+#[cfg(any(test, feature = "test-util"))]
+fn setup_vec0_standin(conn: &Connection) -> DbResult<()> {
     setup_vec0_with_validator(conn, validate_vec0_standin_table_schema)
 }
 
-fn try_setup_vec0_nonblocking(conn: &Connection) -> SidecarResult<()> {
+fn try_setup_vec0_nonblocking(conn: &Connection) -> DbResult<()> {
     try_setup_vec0_nonblocking_with(conn, setup_vec0)
 }
 
 fn try_setup_vec0_nonblocking_with(
     conn: &Connection,
-    setup: fn(&Connection) -> SidecarResult<()>,
-) -> SidecarResult<()> {
+    setup: fn(&Connection) -> DbResult<()>,
+) -> DbResult<()> {
     let timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
     conn.busy_timeout(std::time::Duration::from_millis(0))?;
     let result = setup(conn);
@@ -2041,7 +2007,7 @@ impl Vec0ReconcilePlan {
     }
 }
 
-fn plan_vec0_reconcile(conn: &Connection) -> SidecarResult<Vec0ReconcilePlan> {
+fn plan_vec0_reconcile(conn: &Connection) -> DbResult<Vec0ReconcilePlan> {
     // Index rows are keyed by entity_id and carry the exact little-endian f32
     // bytes stored in `ai_semantics_embeddings`. Comparing both the key set
     // and the vector bytes makes reconciliation self-healing even when an
@@ -2074,9 +2040,7 @@ fn plan_vec0_reconcile(conn: &Connection) -> SidecarResult<Vec0ReconcilePlan> {
         })?;
         for row in rows {
             let (entity_id, dim, bytes) = row?;
-            if dim == DETERMINISTIC_EMBEDDING_DIM as i64
-                && bytes.len() == DETERMINISTIC_EMBEDDING_DIM * 4
-            {
+            if dim == VEC0_DIMENSION as i64 && bytes.len() == VEC0_DIMENSION * 4 {
                 compatible.insert(entity_id, bytes);
             }
         }
@@ -2096,7 +2060,7 @@ fn plan_vec0_reconcile(conn: &Connection) -> SidecarResult<Vec0ReconcilePlan> {
     Ok(plan)
 }
 
-fn apply_vec0_reconcile(conn: &Connection, plan: &Vec0ReconcilePlan) -> SidecarResult<()> {
+fn apply_vec0_reconcile(conn: &Connection, plan: &Vec0ReconcilePlan) -> DbResult<()> {
     for entity_id in &plan.stale {
         vec0_delete_conn(conn, entity_id)?;
     }
@@ -2106,7 +2070,7 @@ fn apply_vec0_reconcile(conn: &Connection, plan: &Vec0ReconcilePlan) -> SidecarR
     Ok(())
 }
 
-fn reconcile_vec0_index(conn: &Connection) -> SidecarResult<()> {
+fn reconcile_vec0_index(conn: &Connection) -> DbResult<()> {
     let plan = plan_vec0_reconcile(conn)?;
     apply_vec0_reconcile(conn, &plan)
 }
@@ -2131,25 +2095,167 @@ fn vec0_delete_conn(conn: &Connection, entity_id: &str) -> rusqlite::Result<()> 
     Ok(())
 }
 
+/// One `sqlite-vec` KNN candidate and its reported distance.
+#[derive(Debug, Clone)]
+struct Vec0Candidate {
+    entity_id: String,
+    distance: f64,
+}
+
+/// Relative error bound for `sqlite-vec`'s f32 L2 distance computation.
+///
+/// For unit vectors, summing at most 128 squared `f32` differences keeps the
+/// relative error of the reported L2 distance below `1e-5`; this generous
+/// bound leaves margin for SIMD/FMA rounding variants.
+const VEC0_L2_RELATIVE_ERROR: f64 = 1e-3;
+
+/// Conservative upper bound on one `f32` rounding step (ULP) of a cosine
+/// score in `[-1.0, 1.0]`.
+///
+/// `f32::EPSILON` (`2^-23`) is twice the spacing just below `1.0`, so it is a
+/// safe upper bound for every cosine score.
+const VEC0_COSINE_F32_ULP: f64 = f32::EPSILON as f64;
+
+/// Upper bound on the `vec0` L2 distance of any row whose exact cosine score,
+/// rounded to `f32` like [`cosine_similarity`], could tie or beat the row at
+/// `boundary_distance`.
+///
+/// Exact cosine search ranks by `f32`-rounded cosine similarity, while `vec0`
+/// returns an `f32`-accumulated L2 distance. Two rows whose rounded cosine
+/// scores are equal can therefore have exact cosines differing by up to one
+/// `f32` ULP, and the corresponding L2 distances `sqrt(2 - 2*cos)` can differ
+/// by up to `sqrt(2 * ULP)` near distance `0` (not a fixed absolute epsilon).
+/// The relative term covers the `f32` distance-accumulation error.
+fn vec0_distance_cutoff(boundary_distance: f64) -> f64 {
+    let boundary = if boundary_distance.is_finite() {
+        boundary_distance.max(0.0)
+    } else {
+        0.0
+    };
+    let relative = VEC0_L2_RELATIVE_ERROR;
+    let max_cosine_distance_sq = (boundary / (1.0 - relative)).powi(2);
+    let max_true_distance_sq = max_cosine_distance_sq + 2.0 * VEC0_COSINE_F32_ULP;
+    max_true_distance_sq.sqrt() * (1.0 + relative)
+}
+
+/// Expand a `sqlite-vec` KNN window so every row that could reach the Top-K
+/// boundary after exact cosine re-ranking is included.
+///
+/// `fetch(k)` returns up to `k` nearest rows ordered by ascending distance.
+/// When the row just past `limit` has a distance within
+/// [`vec0_distance_cutoff`] of the row at the `limit` boundary, more rows are
+/// fetched (doubling up to `total`) until a strictly larger distance or the end
+/// of the table is reached. The caller hydrates and re-ranks the returned
+/// candidates with exact cosine similarity and the deterministic `entity_id`
+/// tie-break.
+fn collect_vec0_candidates(
+    total: usize,
+    limit: usize,
+    mut fetch: impl FnMut(usize) -> DbResult<Vec<Vec0Candidate>>,
+) -> DbResult<Vec<Vec0Candidate>> {
+    if total == 0 || limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut k = (limit + 1).min(total);
+    let mut rows = fetch(k)?;
+    if rows.len() < k || k == total {
+        return Ok(rows);
+    }
+    let cutoff = vec0_distance_cutoff(rows[limit - 1].distance);
+    if rows[limit].distance > cutoff {
+        rows.truncate(limit);
+        return Ok(rows);
+    }
+    loop {
+        if k >= total {
+            return Ok(rows);
+        }
+        let next_k = k.saturating_mul(2).max(k + 1).min(total);
+        rows = fetch(next_k)?;
+        k = next_k;
+        if rows.len() < k {
+            return Ok(rows);
+        }
+        if let Some(offset) = rows[limit..]
+            .iter()
+            .position(|candidate| candidate.distance > cutoff)
+        {
+            rows.truncate(limit + offset);
+            return Ok(rows);
+        }
+        if k >= total {
+            return Ok(rows);
+        }
+    }
+}
+
 fn vec0_search_conn(
     conn: &Connection,
     query_bytes: &[u8],
     limit: usize,
-) -> rusqlite::Result<Vec<String>> {
+) -> DbResult<Vec<Vec0Candidate>> {
     let mut statement = conn.prepare(
-        "SELECT entity_id
+        "SELECT entity_id, distance
          FROM ai_semantics_vec
          WHERE embedding MATCH ?1 AND k = ?2
          ORDER BY distance",
     )?;
     let rows = statement.query_map(params![query_bytes, limit as i64], |row| {
-        row.get::<_, String>(0)
+        Ok(Vec0Candidate {
+            entity_id: row.get(0)?,
+            distance: row.get(1)?,
+        })
     })?;
-    let mut ids = Vec::new();
+    let mut candidates = Vec::new();
     for row in rows {
-        ids.push(row?);
+        candidates.push(row?);
     }
-    Ok(ids)
+    Ok(candidates)
+}
+
+/// Test-only stand-in for `vec0_search_conn` over an ordinary table.
+///
+/// Equal-distance ties are deliberately ordered by descending `entity_id` to
+/// emulate `sqlite-vec`'s unspecified tie order and prove that
+/// [`MetaDb::search_vector`] re-ranks candidates deterministically.
+#[cfg(any(test, feature = "test-util"))]
+fn vec0_search_standin_conn(
+    conn: &Connection,
+    query: &[f32],
+    limit: usize,
+) -> DbResult<Vec<Vec0Candidate>> {
+    let mut statement = conn.prepare("SELECT entity_id, embedding FROM ai_semantics_vec")?;
+    let rows = statement.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
+    })?;
+    let mut candidates = Vec::new();
+    for row in rows {
+        let (entity_id, bytes) = row?;
+        let embedding = decode_embedding_f32_le(&bytes)?;
+        if embedding.len() != query.len() {
+            continue;
+        }
+        let distance = query
+            .iter()
+            .zip(embedding.iter())
+            .map(|(left, right)| {
+                let diff = f64::from(*left) - f64::from(*right);
+                diff * diff
+            })
+            .sum::<f64>()
+            .sqrt();
+        candidates.push(Vec0Candidate {
+            entity_id,
+            distance,
+        });
+    }
+    candidates.sort_by(|left, right| {
+        left.distance
+            .total_cmp(&right.distance)
+            .then_with(|| right.entity_id.cmp(&left.entity_id))
+    });
+    candidates.truncate(limit);
+    Ok(candidates)
 }
 
 fn store_embedding_conn(
@@ -2159,15 +2265,15 @@ fn store_embedding_conn(
     model: &str,
     embedding: &[f32],
     at: DateTime<Utc>,
-) -> SidecarResult<AiSemanticEmbeddingRecord> {
-    validate_embedding_vector(embedding)?;
-    let bytes = encode_embedding_f32_le(embedding)?;
+) -> DbResult<AiSemanticEmbeddingRecord> {
+    let embedding = normalize_embedding_f32(embedding)?;
+    let bytes = encode_embedding_f32_le(&embedding)?;
     // The base table row and the optional vec0 index row are updated in one
-    // transaction: either both reflect the new vector or neither changes and
-    // the error is returned to the caller.
+    // transaction: either both reflect the new normalized vector or neither
+    // changes and the error is returned to the caller.
     let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
     if !entity_exists_conn(&tx, entity_id)? {
-        return Err(SidecarError::NotFound(format!("entity {entity_id}")));
+        return Err(DbError::NotFound(format!("entity {entity_id}")));
     }
     tx.execute(
         "INSERT INTO ai_semantics_embeddings
@@ -2187,7 +2293,7 @@ fn store_embedding_conn(
         ],
     )?;
     if vec_backend == VecBackend::SqliteVec {
-        if embedding.len() == DETERMINISTIC_EMBEDDING_DIM {
+        if embedding.len() == VEC0_DIMENSION {
             vec0_upsert_conn(&tx, entity_id, &bytes)?;
         } else {
             // Incompatible dimensions are not stored in the 128-dim index.
@@ -2199,12 +2305,12 @@ fn store_embedding_conn(
         entity_id: entity_id.to_string(),
         model: model.to_string(),
         dim: embedding.len(),
-        embedding: embedding.to_vec(),
+        embedding,
         updated_at: at,
     })
 }
 
-fn table_exists(conn: &Connection, table: &str) -> SidecarResult<bool> {
+fn table_exists(conn: &Connection, table: &str) -> DbResult<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         params![table],
@@ -2213,7 +2319,7 @@ fn table_exists(conn: &Connection, table: &str) -> SidecarResult<bool> {
     Ok(exists != 0)
 }
 
-fn schema_version_conn(conn: &Connection) -> SidecarResult<u32> {
+fn schema_version_conn(conn: &Connection) -> DbResult<u32> {
     if !table_exists(conn, "schema_migrations")? {
         return Ok(0);
     }
@@ -2223,10 +2329,10 @@ fn schema_version_conn(conn: &Connection) -> SidecarResult<u32> {
         |row| row.get(0),
     )?;
     u32::try_from(version)
-        .map_err(|_| SidecarError::InvalidData(format!("invalid schema version {version}")))
+        .map_err(|_| DbError::InvalidData(format!("invalid schema version {version}")))
 }
 
-fn migrate_connection(conn: &Connection, at: DateTime<Utc>) -> SidecarResult<u32> {
+fn migrate_connection(conn: &Connection, at: DateTime<Utc>) -> DbResult<u32> {
     let current = schema_version_conn(conn)?;
     if current >= LATEST_SCHEMA_VERSION {
         return Ok(current);
@@ -2241,23 +2347,22 @@ fn migrate_connection(conn: &Connection, at: DateTime<Utc>) -> SidecarResult<u32
     schema_version_conn(conn)
 }
 
-fn size_to_i64(size: u64) -> SidecarResult<i64> {
+fn size_to_i64(size: u64) -> DbResult<i64> {
     i64::try_from(size)
-        .map_err(|_| SidecarError::InvalidData(format!("size {size} exceeds SQLite INTEGER")))
+        .map_err(|_| DbError::InvalidData(format!("size {size} exceeds SQLite INTEGER")))
 }
 
-fn size_from_i64(size: i64) -> SidecarResult<u64> {
-    u64::try_from(size)
-        .map_err(|_| SidecarError::InvalidData(format!("negative SQLite size {size}")))
+fn size_from_i64(size: i64) -> DbResult<u64> {
+    u64::try_from(size).map_err(|_| DbError::InvalidData(format!("negative SQLite size {size}")))
 }
 
-fn parse_blob_hash_str(value: &str, field: &str) -> SidecarResult<BlobHash> {
+fn parse_blob_hash_str(value: &str, field: &str) -> DbResult<BlobHash> {
     BlobHash::parse(value).map_err(|error| {
-        SidecarError::InvalidData(format!("invalid blob hash in {field}: {value:?}: {error}"))
+        DbError::InvalidData(format!("invalid blob hash in {field}: {value:?}: {error}"))
     })
 }
 
-fn validate_meta_json(meta_json: &str, kind: EntityKind) -> SidecarResult<(EntityMeta, String)> {
+fn validate_meta_json(meta_json: &str, kind: EntityKind) -> DbResult<(EntityMeta, String)> {
     let mut meta = EntityMeta::from_json_validated(meta_json, kind)?;
     meta.mtime = normalize_utc_text(&meta.mtime, "entities.meta_json.mtime")?;
     meta.validate(kind)?;
@@ -2265,20 +2370,20 @@ fn validate_meta_json(meta_json: &str, kind: EntityKind) -> SidecarResult<(Entit
     Ok((meta, canonical))
 }
 
-fn validate_meta_stored(meta_json: &str, kind: EntityKind) -> SidecarResult<EntityMeta> {
+fn validate_meta_stored(meta_json: &str, kind: EntityKind) -> DbResult<EntityMeta> {
     Ok(EntityMeta::from_json_validated(meta_json, kind)?)
 }
 
-fn validate_kind_blob_rule(kind: EntityKind, blob_hash: Option<&BlobHash>) -> SidecarResult<()> {
+fn validate_kind_blob_rule(kind: EntityKind, blob_hash: Option<&BlobHash>) -> DbResult<()> {
     if matches!(kind, EntityKind::Group | EntityKind::Symlink) && blob_hash.is_some() {
-        return Err(SidecarError::InvalidData(format!(
+        return Err(DbError::InvalidData(format!(
             "{kind} entity must not carry a blob_hash"
         )));
     }
     Ok(())
 }
 
-fn entity_exists_conn(conn: &Connection, id: &str) -> SidecarResult<bool> {
+fn entity_exists_conn(conn: &Connection, id: &str) -> DbResult<bool> {
     let exists: i64 = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM entities WHERE id = ?1)",
         params![id],
@@ -2290,7 +2395,7 @@ fn entity_exists_conn(conn: &Connection, id: &str) -> SidecarResult<bool> {
 fn get_raw_blob_conn(
     conn: &Connection,
     hash: &BlobHash,
-) -> SidecarResult<Option<(String, i64, String, String)>> {
+) -> DbResult<Option<(String, i64, String, String)>> {
     Ok(conn
         .query_row(
             "SELECT hash, size, created_at, verified_at FROM blobs WHERE hash = ?1",
@@ -2300,7 +2405,7 @@ fn get_raw_blob_conn(
         .optional()?)
 }
 
-fn get_blob_conn(conn: &Connection, hash: &BlobHash) -> SidecarResult<Option<BlobRecord>> {
+fn get_blob_conn(conn: &Connection, hash: &BlobHash) -> DbResult<Option<BlobRecord>> {
     match get_raw_blob_conn(conn, hash)? {
         Some((stored_hash, size, created_at, verified_at)) => {
             let parsed = parse_blob_hash_str(&stored_hash, "blobs.hash")?;
@@ -2320,7 +2425,7 @@ fn ensure_blob_conn(
     hash: &BlobHash,
     size: u64,
     at: DateTime<Utc>,
-) -> SidecarResult<(BlobRecord, bool)> {
+) -> DbResult<(BlobRecord, bool)> {
     let size_i64 = size_to_i64(size)?;
     let timestamp = format_utc(at);
     if let Some((stored_hash, stored_size, created_at, _verified_at)) =
@@ -2328,7 +2433,7 @@ fn ensure_blob_conn(
     {
         let stored_size = size_from_i64(stored_size)?;
         if stored_size != size {
-            return Err(SidecarError::InvalidData(format!(
+            return Err(DbError::InvalidData(format!(
                 "blob {hash} size mismatch: stored {stored_size}, supplied {size}"
             )));
         }
@@ -2362,7 +2467,7 @@ fn ensure_blob_conn(
     ))
 }
 
-fn list_blobs_conn(conn: &Connection) -> SidecarResult<Vec<BlobRecord>> {
+fn list_blobs_conn(conn: &Connection) -> DbResult<Vec<BlobRecord>> {
     let mut statement =
         conn.prepare("SELECT hash, size, created_at, verified_at FROM blobs ORDER BY hash")?;
     let rows = statement.query_map([], |row| {
@@ -2386,7 +2491,7 @@ fn list_blobs_conn(conn: &Connection) -> SidecarResult<Vec<BlobRecord>> {
     Ok(blobs)
 }
 
-fn active_blob_hashes_conn(conn: &Connection) -> SidecarResult<BTreeSet<BlobHash>> {
+fn active_blob_hashes_conn(conn: &Connection) -> DbResult<BTreeSet<BlobHash>> {
     let mut statement = conn.prepare(
         "SELECT blob_hash FROM entities WHERE blob_hash IS NOT NULL
          UNION
@@ -2404,7 +2509,7 @@ fn active_blob_hashes_conn(conn: &Connection) -> SidecarResult<BTreeSet<BlobHash
 
 fn entity_from_raw(
     raw: (String, String, Option<String>, String, String, String),
-) -> SidecarResult<EntityRecord> {
+) -> DbResult<EntityRecord> {
     let (id, kind_text, blob_hash, meta_json, created_at, updated_at) = raw;
     let kind = kind_text.parse::<EntityKind>()?;
     let meta = validate_meta_stored(&meta_json, kind)?;
@@ -2423,7 +2528,7 @@ fn entity_from_raw(
     })
 }
 
-fn get_entity_conn(conn: &Connection, id: &str) -> SidecarResult<Option<EntityRecord>> {
+fn get_entity_conn(conn: &Connection, id: &str) -> DbResult<Option<EntityRecord>> {
     let raw: Option<(String, String, Option<String>, String, String, String)> = conn
         .query_row(
             "SELECT id, kind, blob_hash, meta_json, created_at, updated_at
@@ -2444,7 +2549,7 @@ fn get_entity_conn(conn: &Connection, id: &str) -> SidecarResult<Option<EntityRe
     raw.map(entity_from_raw).transpose()
 }
 
-fn list_entities_conn(conn: &Connection) -> SidecarResult<Vec<EntityRecord>> {
+fn list_entities_conn(conn: &Connection) -> DbResult<Vec<EntityRecord>> {
     let mut statement = conn.prepare(
         "SELECT id, kind, blob_hash, meta_json, created_at, updated_at
          FROM entities ORDER BY id",
@@ -2470,11 +2575,11 @@ fn create_entity_conn(
     conn: &Connection,
     input: &NewEntityInput,
     at: DateTime<Utc>,
-) -> SidecarResult<EntityRecord> {
+) -> DbResult<EntityRecord> {
     let id = match &input.id {
         Some(id) if !id.trim().is_empty() => id.clone(),
         Some(_) => {
-            return Err(SidecarError::InvalidData(
+            return Err(DbError::InvalidData(
                 "entity id must not be empty".to_string(),
             ))
         }
@@ -2484,7 +2589,7 @@ fn create_entity_conn(
     let (meta, canonical_meta_json) = validate_meta_json(&input.meta_json, input.kind)?;
     if let Some(blob_hash) = &input.blob_hash {
         if get_raw_blob_conn(conn, blob_hash)?.is_none() {
-            return Err(SidecarError::NotFound(format!("blob {blob_hash}")));
+            return Err(DbError::NotFound(format!("blob {blob_hash}")));
         }
     }
     let timestamp = format_utc(at);
@@ -2522,7 +2627,7 @@ fn create_entity_conn(
 fn list_entity_versions_conn(
     conn: &Connection,
     entity_id: &str,
-) -> SidecarResult<Vec<EntityVersionRecord>> {
+) -> DbResult<Vec<EntityVersionRecord>> {
     let mut statement = conn.prepare(
         "SELECT entity_id, version, blob_hash, created_at
          FROM entity_versions WHERE entity_id = ?1 ORDER BY version",
@@ -2548,47 +2653,44 @@ fn list_entity_versions_conn(
     Ok(versions)
 }
 
-fn tree_from_raw(raw: (String, String, String, String)) -> SidecarResult<TreeRecord> {
-    let (id, name, mode, created_at) = raw;
+fn tree_from_raw(raw: (i64, String, String)) -> DbResult<TreeRecord> {
+    let (id, name, created_at) = raw;
     Ok(TreeRecord {
         id,
         name,
-        mode,
         created_at: parse_utc(&created_at, "trees.created_at")?,
     })
 }
 
-fn get_tree_by_name_conn(conn: &Connection, name: &str) -> SidecarResult<Option<TreeRecord>> {
-    let raw: Option<(String, String, String, String)> = conn
+fn get_tree_by_name_conn(conn: &Connection, name: &str) -> DbResult<Option<TreeRecord>> {
+    let raw: Option<(i64, String, String)> = conn
         .query_row(
-            "SELECT id, name, mode, created_at FROM trees WHERE name = ?1",
+            "SELECT id, name, created_at FROM trees WHERE name = ?1",
             params![name],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     raw.map(tree_from_raw).transpose()
 }
 
-fn get_tree_by_id_conn(conn: &Connection, id: &str) -> SidecarResult<Option<TreeRecord>> {
-    let raw: Option<(String, String, String, String)> = conn
+fn get_tree_by_id_conn(conn: &Connection, id: i64) -> DbResult<Option<TreeRecord>> {
+    let raw: Option<(i64, String, String)> = conn
         .query_row(
-            "SELECT id, name, mode, created_at FROM trees WHERE id = ?1",
+            "SELECT id, name, created_at FROM trees WHERE id = ?1",
             params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .optional()?;
     raw.map(tree_from_raw).transpose()
 }
 
-fn list_trees_conn(conn: &Connection) -> SidecarResult<Vec<TreeRecord>> {
-    let mut statement =
-        conn.prepare("SELECT id, name, mode, created_at FROM trees ORDER BY name")?;
+fn list_trees_conn(conn: &Connection) -> DbResult<Vec<TreeRecord>> {
+    let mut statement = conn.prepare("SELECT id, name, created_at FROM trees ORDER BY name")?;
     let rows = statement.query_map([], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, String>(2)?,
-            row.get::<_, String>(3)?,
         ))
     })?;
     let mut trees = Vec::new();
@@ -2598,39 +2700,34 @@ fn list_trees_conn(conn: &Connection) -> SidecarResult<Vec<TreeRecord>> {
     Ok(trees)
 }
 
-fn create_tree_conn(conn: &Connection, name: &str, at: DateTime<Utc>) -> SidecarResult<TreeRecord> {
+fn create_tree_conn(conn: &Connection, name: &str, at: DateTime<Utc>) -> DbResult<TreeRecord> {
     validate_tree_name(name)?;
     if get_tree_by_name_conn(conn, name)?.is_some() {
-        return Err(SidecarError::InvalidData(format!(
-            "tree already exists: {name}"
-        )));
+        return Err(DbError::InvalidData(format!("tree already exists: {name}")));
     }
-    let id = generate_uuid_v4();
     conn.execute(
-        "INSERT INTO trees (id, name, mode, created_at) VALUES (?1, ?2, ?3, ?4)",
-        params![id, name, TREE_MODE_RO, format_utc(at)],
+        "INSERT INTO trees (name, created_at) VALUES (?1, ?2)",
+        params![name, format_utc(at)],
     )?;
+    let id = conn.last_insert_rowid();
     Ok(TreeRecord {
         id,
         name: name.to_string(),
-        mode: TREE_MODE_RO.to_string(),
         created_at: at,
     })
 }
 
-fn resolve_tree_id_conn(conn: &Connection, name: &str) -> SidecarResult<Option<String>> {
+fn resolve_tree_id_conn(conn: &Connection, name: &str) -> DbResult<Option<i64>> {
     Ok(conn
         .query_row(
             "SELECT id FROM trees WHERE name = ?1",
             params![name],
-            |row| row.get::<_, String>(0),
+            |row| row.get::<_, i64>(0),
         )
         .optional()?)
 }
 
-fn tree_entry_from_raw(
-    raw: (String, String, Option<String>, String),
-) -> SidecarResult<TreeEntryRecord> {
+fn tree_entry_from_raw(raw: (i64, String, Option<String>, String)) -> DbResult<TreeEntryRecord> {
     let (tree_id, virtual_path, entity_id, updated_at) = raw;
     Ok(TreeEntryRecord {
         tree_id,
@@ -2642,10 +2739,10 @@ fn tree_entry_from_raw(
 
 fn get_tree_entry_by_ids_conn(
     conn: &Connection,
-    tree_id: &str,
+    tree_id: i64,
     virtual_path: &str,
-) -> SidecarResult<Option<TreeEntryRecord>> {
-    let raw: Option<(String, String, Option<String>, String)> = conn
+) -> DbResult<Option<TreeEntryRecord>> {
+    let raw: Option<(i64, String, Option<String>, String)> = conn
         .query_row(
             "SELECT tree_id, virtual_path, entity_id, updated_at
              FROM tree_entries WHERE tree_id = ?1 AND virtual_path = ?2",
@@ -2656,19 +2753,16 @@ fn get_tree_entry_by_ids_conn(
     raw.map(tree_entry_from_raw).transpose()
 }
 
-fn list_tree_entries_conn(
-    conn: &Connection,
-    tree_name: &str,
-) -> SidecarResult<Vec<TreeEntryRecord>> {
+fn list_tree_entries_conn(conn: &Connection, tree_name: &str) -> DbResult<Vec<TreeEntryRecord>> {
     let tree_id = resolve_tree_id_conn(conn, tree_name)?
-        .ok_or_else(|| SidecarError::NotFound(format!("tree {tree_name}")))?;
+        .ok_or_else(|| DbError::NotFound(format!("tree {tree_name}")))?;
     let mut statement = conn.prepare(
         "SELECT tree_id, virtual_path, entity_id, updated_at
          FROM tree_entries WHERE tree_id = ?1 ORDER BY virtual_path",
     )?;
     let rows = statement.query_map(params![tree_id], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
             row.get::<_, Option<String>>(2)?,
             row.get::<_, String>(3)?,
@@ -2683,7 +2777,7 @@ fn list_tree_entries_conn(
 
 fn ingest_clue_from_raw(
     raw: (String, String, String, String, String, String),
-) -> SidecarResult<IngestClueRecord> {
+) -> DbResult<IngestClueRecord> {
     let (id, entity_id, source_host, orig_path, mtime, ingested_at) = raw;
     Ok(IngestClueRecord {
         id,
@@ -2698,7 +2792,7 @@ fn ingest_clue_from_raw(
 fn list_ingest_clues_conn(
     conn: &Connection,
     entity_id: Option<&str>,
-) -> SidecarResult<Vec<IngestClueRecord>> {
+) -> DbResult<Vec<IngestClueRecord>> {
     let mut statement = conn.prepare(
         "SELECT id, entity_id, source_host, orig_path, mtime, ingested_at
          FROM ingest_clues
@@ -2724,7 +2818,7 @@ fn list_ingest_clues_conn(
 
 fn mirror_state_from_raw(
     raw: (String, String, i64, String, String, String),
-) -> SidecarResult<MirrorStateRecord> {
+) -> DbResult<MirrorStateRecord> {
     let (source_id, rel_path, size, mtime, blob_hash, updated_at) = raw;
     Ok(MirrorStateRecord {
         source_id,
@@ -2740,7 +2834,7 @@ fn get_mirror_state_conn(
     conn: &Connection,
     source_id: &str,
     rel_path: &str,
-) -> SidecarResult<Option<MirrorStateRecord>> {
+) -> DbResult<Option<MirrorStateRecord>> {
     let raw: Option<(String, String, i64, String, String, String)> = conn
         .query_row(
             "SELECT source_id, rel_path, size, mtime, blob_hash, updated_at
@@ -2765,9 +2859,9 @@ fn upsert_mirror_state_conn(
     conn: &Connection,
     input: &MirrorStateInput,
     at: DateTime<Utc>,
-) -> SidecarResult<MirrorStateRecord> {
+) -> DbResult<MirrorStateRecord> {
     if get_raw_blob_conn(conn, &input.blob_hash)?.is_none() {
-        return Err(SidecarError::NotFound(format!("blob {}", input.blob_hash)));
+        return Err(DbError::NotFound(format!("blob {}", input.blob_hash)));
     }
     let size_i64 = size_to_i64(input.size)?;
     let mtime = format_utc(input.mtime);
@@ -2804,14 +2898,14 @@ fn ingest_item_conn(
     conn: &Connection,
     item: &IngestBatchItem,
     at: DateTime<Utc>,
-) -> SidecarResult<IngestItemOutcome> {
+) -> DbResult<IngestItemOutcome> {
     validate_virtual_path(&item.virtual_path)?;
     let tree_id = resolve_tree_id_conn(conn, &item.tree_name)?
-        .ok_or_else(|| SidecarError::NotFound(format!("tree {}", item.tree_name)))?;
+        .ok_or_else(|| DbError::NotFound(format!("tree {}", item.tree_name)))?;
     match item.kind {
         EntityKind::File => {
             if item.blob_hash.is_none() || item.blob_size.is_none() {
-                return Err(SidecarError::InvalidData(format!(
+                return Err(DbError::InvalidData(format!(
                     "file ingest item for {} requires blob_hash and blob_size",
                     item.virtual_path
                 )));
@@ -2819,7 +2913,7 @@ fn ingest_item_conn(
         }
         EntityKind::Group | EntityKind::Symlink => {
             if item.blob_hash.is_some() || item.blob_size.is_some() {
-                return Err(SidecarError::InvalidData(format!(
+                return Err(DbError::InvalidData(format!(
                     "non-file ingest item for {} must not carry blob data",
                     item.virtual_path
                 )));
@@ -2988,7 +3082,7 @@ fn ingest_item_conn(
     })
 }
 
-fn orphan_entities_conn(conn: &Connection) -> SidecarResult<Vec<EntityRecord>> {
+fn orphan_entities_conn(conn: &Connection) -> DbResult<Vec<EntityRecord>> {
     let mut statement = conn.prepare(
         "SELECT e.id, e.kind, e.blob_hash, e.meta_json, e.created_at, e.updated_at
          FROM entities e
@@ -3027,7 +3121,7 @@ type RawAiSemantic = (
     String,
 );
 
-fn ai_semantic_from_raw(raw: RawAiSemantic) -> SidecarResult<AiSemanticRecord> {
+fn ai_semantic_from_raw(raw: RawAiSemantic) -> DbResult<AiSemanticRecord> {
     let (entity_id, description, tags_json, status, model, updated_at) = raw;
     Ok(AiSemanticRecord {
         entity_id,
@@ -3039,10 +3133,7 @@ fn ai_semantic_from_raw(raw: RawAiSemantic) -> SidecarResult<AiSemanticRecord> {
     })
 }
 
-fn get_ai_semantic_conn(
-    conn: &Connection,
-    entity_id: &str,
-) -> SidecarResult<Option<AiSemanticRecord>> {
+fn get_ai_semantic_conn(conn: &Connection, entity_id: &str) -> DbResult<Option<AiSemanticRecord>> {
     let raw: Option<RawAiSemantic> = conn
         .query_row(
             "SELECT entity_id, description, tags_json, status, model, updated_at
@@ -3066,7 +3157,7 @@ fn get_ai_semantic_conn(
 fn list_ai_semantics_conn(
     conn: &Connection,
     status: Option<AiSemanticStatus>,
-) -> SidecarResult<Vec<AiSemanticRecord>> {
+) -> DbResult<Vec<AiSemanticRecord>> {
     let mut statement = conn.prepare(
         "SELECT entity_id, description, tags_json, status, model, updated_at
          FROM ai_semantics
@@ -3092,18 +3183,18 @@ fn list_ai_semantics_conn(
 
 fn embedding_from_raw(
     raw: (String, String, i64, Vec<u8>, String),
-) -> SidecarResult<AiSemanticEmbeddingRecord> {
+) -> DbResult<AiSemanticEmbeddingRecord> {
     let (entity_id, model, dim, bytes, updated_at) = raw;
     let dim = usize::try_from(dim)
-        .map_err(|_| SidecarError::InvalidData(format!("invalid embedding dim {dim}")))?;
+        .map_err(|_| DbError::InvalidData(format!("invalid embedding dim {dim}")))?;
     if dim == 0 {
-        return Err(SidecarError::InvalidData(
+        return Err(DbError::InvalidData(
             "embedding dim must be positive".to_string(),
         ));
     }
     let embedding = decode_embedding_f32_le(&bytes)?;
     if embedding.len() != dim {
-        return Err(SidecarError::InvalidData(format!(
+        return Err(DbError::InvalidData(format!(
             "embedding for {entity_id} has dim {dim} but {} values",
             embedding.len()
         )));
@@ -3120,7 +3211,7 @@ fn embedding_from_raw(
 fn get_embedding_conn(
     conn: &Connection,
     entity_id: &str,
-) -> SidecarResult<Option<AiSemanticEmbeddingRecord>> {
+) -> DbResult<Option<AiSemanticEmbeddingRecord>> {
     let raw: Option<(String, String, i64, Vec<u8>, String)> = conn
         .query_row(
             "SELECT entity_id, model, dim, embedding_f32, updated_at
@@ -3144,7 +3235,7 @@ fn vector_hits_for_ids_conn(
     conn: &Connection,
     entity_ids: &[String],
     query: &[f32],
-) -> SidecarResult<Vec<VectorSearchHit>> {
+) -> DbResult<Vec<VectorSearchHit>> {
     let mut hits = Vec::new();
     for entity_id in entity_ids {
         let Some(embedding) = get_embedding_conn(conn, entity_id)? else {
@@ -3175,6 +3266,12 @@ fn vector_hits_for_ids_conn(
             score,
         });
     }
+    hits.sort_by(|left, right| {
+        right
+            .score
+            .total_cmp(&left.score)
+            .then_with(|| left.entity_id.cmp(&right.entity_id))
+    });
     Ok(hits)
 }
 
@@ -3182,7 +3279,7 @@ fn vector_search_fallback_conn(
     conn: &Connection,
     query: &[f32],
     limit: usize,
-) -> SidecarResult<Vec<VectorSearchHit>> {
+) -> DbResult<Vec<VectorSearchHit>> {
     let mut statement = conn.prepare(
         "SELECT e.entity_id, e.model, e.dim, e.embedding_f32,
                 s.description, s.tags_json, s.status, s.model, s.updated_at
@@ -3279,8 +3376,185 @@ mod tests {
     use super::*;
     use rusqlite::params;
 
-    fn seed_vec_test_db() -> SidecarDb {
-        let db = SidecarDb::open_in_memory().unwrap();
+    fn test_vec128(second: f32) -> Vec<f32> {
+        let mut values = vec![0.0f32; VEC0_DIMENSION];
+        values[0] = 1.0;
+        values[1] = second;
+        values
+    }
+
+    fn normalized_bytes(values: &[f32]) -> Vec<u8> {
+        encode_embedding_f32_le(&normalize_embedding_f32(values).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn collect_vec0_candidates_expands_top_k_boundary_ties() {
+        let candidate = |id: &str, distance: f64| Vec0Candidate {
+            entity_id: id.to_string(),
+            distance,
+        };
+
+        // No tie at the boundary: one lookahead row is fetched and truncated.
+        let rows_source = [
+            candidate("a", 0.1),
+            candidate("b", 0.2),
+            candidate("c", 0.3),
+        ];
+        let mut calls = Vec::new();
+        let rows = collect_vec0_candidates(5, 2, |k| {
+            calls.push(k);
+            Ok(rows_source.iter().take(k).cloned().collect())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![3]);
+        assert_eq!(
+            rows.iter()
+                .map(|candidate| candidate.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b"]
+        );
+
+        // Tie at the boundary: every tied row is fetched even past the first
+        // lookahead window.
+        let rows_source = [
+            candidate("a", 0.1),
+            candidate("b", 0.5),
+            candidate("c", 0.5),
+            candidate("d", 0.5),
+            candidate("e", 0.9),
+        ];
+        let mut calls = Vec::new();
+        let rows = collect_vec0_candidates(rows_source.len(), 2, |k| {
+            calls.push(k);
+            Ok(rows_source.iter().take(k).cloned().collect())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![3, 5]);
+        assert_eq!(
+            rows.iter()
+                .map(|candidate| candidate.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c", "d"]
+        );
+
+        // Tie expands to the last tied row and stops at the first strictly
+        // larger distance.
+        let rows_source = [
+            candidate("a", 0.1),
+            candidate("b", 0.5),
+            candidate("c", 0.5),
+            candidate("d", 0.9),
+        ];
+        let mut calls = Vec::new();
+        let rows = collect_vec0_candidates(rows_source.len(), 2, |k| {
+            calls.push(k);
+            Ok(rows_source.iter().take(k).cloned().collect())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![3, 4]);
+        assert_eq!(
+            rows.iter()
+                .map(|candidate| candidate.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+
+        // Near-ties caused by f32 distance rounding are expanded too, while a
+        // distance beyond the tie tolerance stops the expansion.
+        let rows_source = [
+            candidate("a", 0.1),
+            candidate("b", 0.5),
+            candidate("c", 0.5 + 1e-6),
+            candidate("d", 0.5 + 1e-2),
+        ];
+        let mut calls = Vec::new();
+        let rows = collect_vec0_candidates(rows_source.len(), 2, |k| {
+            calls.push(k);
+            Ok(rows_source.iter().take(k).cloned().collect())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![3, 4]);
+        assert_eq!(
+            rows.iter()
+                .map(|candidate| candidate.entity_id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["a", "b", "c"]
+        );
+
+        // limit >= total returns every row in one fetch.
+        let mut calls = Vec::new();
+        let rows = collect_vec0_candidates(rows_source.len(), 10, |k| {
+            calls.push(k);
+            Ok(rows_source.iter().take(k).cloned().collect())
+        })
+        .unwrap();
+        assert_eq!(calls, vec![4]);
+        assert_eq!(rows.len(), 4);
+
+        // Empty table and zero limit never issue a query.
+        let mut calls = 0usize;
+        let rows = collect_vec0_candidates(0, 5, |_| {
+            calls += 1;
+            Ok(Vec::new())
+        })
+        .unwrap();
+        assert!(rows.is_empty());
+        assert_eq!(calls, 0);
+    }
+
+    #[test]
+    fn vec0_distance_cutoff_covers_f32_rounded_cosine_ties() {
+        // Two rows whose f32-rounded cosine is 1.0 can have L2 distances
+        // differing by up to sqrt(2 * f32 ULP), not a fixed 1e-4 epsilon.
+        let zero_cutoff = vec0_distance_cutoff(0.0);
+        assert!(
+            zero_cutoff >= 0.0002,
+            "cutoff at distance 0 ({zero_cutoff}) must include a 0.0002 L2 near-tie"
+        );
+        assert!(zero_cutoff < 0.001);
+
+        // Relative f32 accumulation error is covered away from zero.
+        let boundary = 0.5;
+        let cutoff = vec0_distance_cutoff(boundary);
+        assert!(cutoff > boundary);
+        assert!(cutoff >= boundary * (1.0 + 2.0 * VEC0_L2_RELATIVE_ERROR) - 1e-12);
+        assert!(0.5 + 1e-6 <= cutoff);
+        assert!(0.5 + 1e-2 > cutoff);
+
+        // Non-finite input degrades to the zero-distance cutoff, never NaN.
+        assert!(vec0_distance_cutoff(f64::NAN).is_finite());
+        assert!(vec0_distance_cutoff(f64::INFINITY).is_finite());
+    }
+
+    #[test]
+    fn vec0_search_standin_reports_euclidean_l2_distance() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE ai_semantics_vec (
+                 entity_id TEXT PRIMARY KEY,
+                 embedding float[2] NOT NULL
+             );",
+        )
+        .unwrap();
+        let stored = encode_embedding_f32_le(&[0.0, 1.0]).unwrap();
+        conn.execute(
+            "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
+            params!["orthogonal", &stored],
+        )
+        .unwrap();
+
+        let candidates = vec0_search_standin_conn(&conn, &[1.0, 0.0], 1).unwrap();
+        assert_eq!(candidates.len(), 1);
+        let expected = 2.0f64.sqrt();
+        assert!(
+            (candidates[0].distance - expected).abs() < 1e-9,
+            "stand-in must return L2 distance {expected}, got {}",
+            candidates[0].distance
+        );
+    }
+
+    fn seed_vec_test_db() -> MetaDb {
+        let db = MetaDb::open_in_memory().unwrap();
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let hash = BlobHash::sha256_from_bytes(b"vec0-regression");
         db.record_blob_at(&hash, 1, at).unwrap();
@@ -3294,20 +3568,10 @@ mod tests {
             )
             .unwrap();
         }
-        db.store_embedding_at(
-            "vec-stable",
-            "deterministic",
-            &embed_text("stable vector"),
-            at,
-        )
-        .unwrap();
-        db.store_embedding_at(
-            "vec-missing",
-            "deterministic",
-            &embed_text("missing vector"),
-            at,
-        )
-        .unwrap();
+        db.store_embedding_at("vec-stable", "external", &test_vec128(0.5), at)
+            .unwrap();
+        db.store_embedding_at("vec-missing", "external", &test_vec128(2.0), at)
+            .unwrap();
         db.store_embedding_at("vec-incompatible", "custom", &[1.0, 2.0], at)
             .unwrap();
         db
@@ -3329,8 +3593,8 @@ mod tests {
              );",
         )
         .unwrap();
-        let stable_bytes = encode_embedding_f32_le(&embed_text("stable vector")).unwrap();
-        let missing_bytes = encode_embedding_f32_le(&embed_text("missing vector")).unwrap();
+        let stable_bytes = normalized_bytes(&test_vec128(0.5));
+        let missing_bytes = normalized_bytes(&test_vec128(2.0));
         conn.execute(
             "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
             params!["vec-stable", &stable_bytes],
@@ -3340,15 +3604,12 @@ mod tests {
         // an incompatible-dimension embedding.
         conn.execute(
             "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
-            params!["vec-stale", vec![0u8; DETERMINISTIC_EMBEDDING_DIM * 4]],
+            params!["vec-stale", vec![0u8; VEC0_DIMENSION * 4]],
         )
         .unwrap();
         conn.execute(
             "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
-            params![
-                "vec-incompatible",
-                vec![0u8; DETERMINISTIC_EMBEDDING_DIM * 4]
-            ],
+            params!["vec-incompatible", vec![0u8; VEC0_DIMENSION * 4]],
         )
         .unwrap();
 
@@ -3413,8 +3674,8 @@ mod tests {
              );",
         )
         .unwrap();
-        let stale_bytes = encode_embedding_f32_le(&embed_text("stale index vector")).unwrap();
-        let fresh_bytes = encode_embedding_f32_le(&embed_text("stable vector")).unwrap();
+        let stale_bytes = normalized_bytes(&test_vec128(3.0));
+        let fresh_bytes = normalized_bytes(&test_vec128(0.5));
         assert_ne!(stale_bytes, fresh_bytes);
         conn.execute(
             "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
@@ -3449,7 +3710,7 @@ mod tests {
     fn setup_vec0_waits_for_concurrent_writer_and_reads_fresh_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("race.sqlite");
-        let db = SidecarDb::open(&db_path).unwrap();
+        let db = MetaDb::open(&db_path).unwrap();
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let hash = BlobHash::sha256_from_bytes(b"vec0-race");
         db.record_blob_at(&hash, 1, at).unwrap();
@@ -3461,12 +3722,12 @@ mod tests {
             at,
         )
         .unwrap();
-        let old_vec = embed_text("old race vector");
-        let new_vec = embed_text("new race vector");
-        db.store_embedding_at("vec-race", "deterministic", &old_vec, at)
+        let old_vec = test_vec128(0.5);
+        let new_vec = test_vec128(2.0);
+        db.store_embedding_at("vec-race", "external", &old_vec, at)
             .unwrap();
-        let old_bytes = encode_embedding_f32_le(&old_vec).unwrap();
-        let new_bytes = encode_embedding_f32_le(&new_vec).unwrap();
+        let old_bytes = normalized_bytes(&old_vec);
+        let new_bytes = normalized_bytes(&new_vec);
 
         // Stand-in vec0 index still holds the OLD bytes while a concurrent
         // writer is about to update the base embedding to NEW bytes.
@@ -3532,9 +3793,9 @@ mod tests {
         let db = seed_vec_test_db();
         db.vec_state.set_backend(VecBackend::SqliteVec);
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
-        let initial = embed_text("initial atomic vector");
-        let updated = embed_text("updated atomic vector");
-        let initial_bytes = encode_embedding_f32_le(&initial).unwrap();
+        let initial = test_vec128(0.5);
+        let updated = test_vec128(2.0);
+        let initial_bytes = normalized_bytes(&initial);
 
         {
             let conn = db.conn.lock().unwrap();
@@ -3550,7 +3811,7 @@ mod tests {
                 &conn,
                 VecBackend::SqliteVec,
                 "vec-stable",
-                "deterministic",
+                "external",
                 &initial,
                 at,
             )
@@ -3583,12 +3844,12 @@ mod tests {
                 &conn,
                 VecBackend::SqliteVec,
                 "vec-stable",
-                "deterministic",
+                "external",
                 &updated,
                 at,
             )
             .unwrap_err();
-            assert!(matches!(error, SidecarError::Sqlite(_)));
+            assert!(matches!(error, DbError::Sqlite(_)));
             let base_after: Vec<u8> = conn
                 .query_row(
                     "SELECT embedding_f32 FROM ai_semantics_embeddings WHERE entity_id = 'vec-stable'",
@@ -3621,7 +3882,7 @@ mod tests {
         })
         .unwrap();
         let error = db.delete_embedding("vec-stable").unwrap_err();
-        assert!(matches!(error, SidecarError::Sqlite(_)));
+        assert!(matches!(error, DbError::Sqlite(_)));
         db.with_raw_connection(|conn| {
             let base_count: i64 = conn.query_row(
                 "SELECT COUNT(*) FROM ai_semantics_embeddings WHERE entity_id = 'vec-stable'",
@@ -3704,9 +3965,8 @@ mod tests {
                  entity_id TEXT PRIMARY KEY,
                  embedding float[64]
              )";
-        let error = validate_vec0_definition(wrong_dim, &columns("TEXT", "FLOAT[64]"))
-            .unwrap_err();
-        assert!(matches!(error, SidecarError::InvalidData(_)));
+        let error = validate_vec0_definition(wrong_dim, &columns("TEXT", "FLOAT[64]")).unwrap_err();
+        assert!(matches!(error, DbError::InvalidData(_)));
         let message = error.to_string();
         assert!(message.contains("incompatible ai_semantics_vec schema"));
         assert!(message.contains("dimension 64"));
@@ -3735,8 +3995,7 @@ mod tests {
                  entity_id TEXT PRIMARY KEY,
                  embedding BLOB NOT NULL
              )";
-        let error =
-            validate_vec0_definition(blob_column, &columns("TEXT", "BLOB")).unwrap_err();
+        let error = validate_vec0_definition(blob_column, &columns("TEXT", "BLOB")).unwrap_err();
         assert!(error.to_string().contains("float[128]"));
 
         // An ordinary table is never a valid vec0 index, even when its column
@@ -3753,8 +4012,7 @@ mod tests {
                  entity_id TEXT PRIMARY KEY,
                  embedding float[128]
              )";
-        let error =
-            validate_vec0_definition(ambiguous, &columns("TEXT", "FLOAT[64]")).unwrap_err();
+        let error = validate_vec0_definition(ambiguous, &columns("TEXT", "FLOAT[64]")).unwrap_err();
         assert!(error.to_string().contains("ambiguous"));
 
         let extra_column = vec![
@@ -3768,7 +4026,7 @@ mod tests {
 
     #[test]
     fn setup_vec0_rejects_incompatible_empty_index_without_touching_storage() {
-        let db = SidecarDb::open_in_memory().unwrap();
+        let db = MetaDb::open_in_memory().unwrap();
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let hash = BlobHash::sha256_from_bytes(b"vec0-incompatible");
         db.record_blob_at(&hash, 1, at).unwrap();
@@ -3804,40 +4062,35 @@ mod tests {
             setup_vec0(&conn).unwrap_err()
         };
         assert!(
-            error.to_string().contains("incompatible ai_semantics_vec schema"),
+            error
+                .to_string()
+                .contains("incompatible ai_semantics_vec schema"),
             "unexpected error: {error}"
         );
         db.with_raw_connection(|conn| {
             assert_eq!(conn.total_changes(), changes_before);
-            let rows: i64 =
-                conn.query_row("SELECT COUNT(*) FROM ai_semantics_vec", [], |row| {
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM ai_semantics_vec", [], |row| {
+                row.get(0)
+            })?;
+            assert_eq!(rows, 0, "incompatible index must be left untouched");
+            let base: i64 =
+                conn.query_row("SELECT COUNT(*) FROM ai_semantics_embeddings", [], |row| {
                     row.get(0)
                 })?;
-            assert_eq!(rows, 0, "incompatible index must be left untouched");
-            let base: i64 = conn.query_row(
-                "SELECT COUNT(*) FROM ai_semantics_embeddings",
-                [],
-                |row| row.get(0),
-            )?;
             assert_eq!(base, 0);
             Ok(())
         })
         .unwrap();
 
         // Cosine fallback still stores base embeddings normally.
-        db.store_embedding_at(
-            "vec-incompat",
-            DETERMINISTIC_EMBEDDING_MODEL,
-            &embed_text("compatible write"),
-            at,
-        )
-        .unwrap();
+        db.store_embedding_at("vec-incompat", "external", &test_vec128(0.5), at)
+            .unwrap();
         assert!(db.get_embedding("vec-incompat").unwrap().is_some());
     }
 
     #[test]
     fn setup_vec0_rejects_ordinary_table_even_with_compatible_columns() {
-        let db = SidecarDb::open_in_memory().unwrap();
+        let db = MetaDb::open_in_memory().unwrap();
         db.with_raw_connection(|conn| {
             conn.execute_batch(
                 "CREATE TABLE ai_semantics_vec (
@@ -3847,7 +4100,7 @@ mod tests {
             )?;
             conn.execute(
                 "INSERT INTO ai_semantics_vec (entity_id, embedding) VALUES (?1, ?2)",
-                params!["ordinary-row", vec![0u8; DETERMINISTIC_EMBEDDING_DIM * 4]],
+                params!["ordinary-row", vec![0u8; VEC0_DIMENSION * 4]],
             )?;
             Ok(())
         })
@@ -3868,22 +4121,21 @@ mod tests {
         );
         db.with_raw_connection(|conn| {
             assert_eq!(conn.total_changes(), changes_before);
-            let rows: i64 =
-                conn.query_row("SELECT COUNT(*) FROM ai_semantics_vec", [], |row| {
-                    row.get(0)
-                })?;
+            let rows: i64 = conn.query_row("SELECT COUNT(*) FROM ai_semantics_vec", [], |row| {
+                row.get(0)
+            })?;
             assert_eq!(rows, 1, "ordinary table must be left untouched");
             Ok(())
         })
         .unwrap();
-        assert_eq!(db.vec_backend(), VecBackend::DeterministicCosine);
+        assert_eq!(db.vec_backend(), VecBackend::ExactCosine);
     }
 
     #[test]
     fn write_transactions_begin_immediate_and_do_not_hit_busy_snapshot() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("concurrent-write.sqlite");
-        let db = SidecarDb::open(&db_path).unwrap();
+        let db = MetaDb::open(&db_path).unwrap();
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         db.create_tree_at("existing", at).unwrap();
 
@@ -3892,8 +4144,8 @@ mod tests {
         writer.execute_batch("BEGIN IMMEDIATE").unwrap();
         writer
             .execute(
-                "INSERT INTO trees (id, name, mode, created_at) VALUES (?1, ?2, ?3, ?4)",
-                params!["tree-race", "other", "ro", format_utc(at)],
+                "INSERT INTO trees (name, created_at) VALUES (?1, ?2)",
+                params!["other", format_utc(at)],
             )
             .unwrap();
 
@@ -3914,7 +4166,7 @@ mod tests {
     fn transient_vec0_setup_busy_recovers_without_reopen() {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("retry.sqlite");
-        let mut db = SidecarDb::open(&db_path).unwrap();
+        let mut db = MetaDb::open(&db_path).unwrap();
         db.allow_vec0_standin = true;
         let at = DateTime::<Utc>::from_timestamp(1_800_000_000, 0).unwrap();
         let hash = BlobHash::sha256_from_bytes(b"vec0-retry");
@@ -3927,12 +4179,12 @@ mod tests {
             at,
         )
         .unwrap();
-        let old_vec = embed_text("old retry vector");
-        let new_vec = embed_text("new retry vector");
-        db.store_embedding_at("vec-retry", "deterministic", &old_vec, at)
+        let old_vec = test_vec128(0.5);
+        let new_vec = test_vec128(2.0);
+        db.store_embedding_at("vec-retry", "external", &old_vec, at)
             .unwrap();
-        let old_bytes = encode_embedding_f32_le(&old_vec).unwrap();
-        let new_bytes = encode_embedding_f32_le(&new_vec).unwrap();
+        let old_bytes = normalized_bytes(&old_vec);
+        let new_bytes = normalized_bytes(&new_vec);
         db.with_raw_connection(|conn| {
             conn.execute_batch(
                 "CREATE TABLE ai_semantics_vec (
@@ -3951,7 +4203,7 @@ mod tests {
         // Simulate a loaded sqlite-vec extension whose startup reconciliation
         // timed out on a concurrent writer: handle starts on cosine fallback
         // with a retryable warning.
-        db.vec_state.set_backend(VecBackend::DeterministicCosine);
+        db.vec_state.set_backend(VecBackend::ExactCosine);
         db.vec_state.retry_setup.store(true, Ordering::Release);
         db.extension_warning = Some("simulated sqlite-vec vec0 setup busy".to_string());
 
@@ -3968,7 +4220,7 @@ mod tests {
 
         // While the writer still holds the lock, status checks must not block
         // or clear the fallback state.
-        assert_eq!(db.vec_backend(), VecBackend::DeterministicCosine);
+        assert_eq!(db.vec_backend(), VecBackend::ExactCosine);
         assert!(db.extension_warning().is_some());
         assert_eq!(db.pragma_status().unwrap().busy_timeout, 5000);
 

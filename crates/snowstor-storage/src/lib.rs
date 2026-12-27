@@ -2,14 +2,14 @@
 //!
 //! The crate exposes the minimal asynchronous [`BlobStore`] trait (four
 //! streaming primitives: `put`, `get`, `exists`, and `delete`), a local
-//! filesystem implementation ([`LocalFsBlobStore`]) with reflink/hardlink
+//! filesystem implementation ([`LocalFsBlobStore`]) with reflink/copy
 //! ingestion and export helpers, an in-memory implementation
 //! ([`MemBlobStore`]) for tests, and the pure-filesystem Mark-and-Sweep GC
 //! helper ([`run_blob_gc`]).
 //!
 //! There is intentionally no S3 implementation, no network protocol, and no
 //! SQLite dependency in this crate. Active blob sets for GC are supplied by
-//! the caller (the sidecar database).
+//! the caller (the SQLite catalog in `MetaDb`).
 
 pub mod error;
 pub mod gc;
@@ -25,9 +25,7 @@ use snowstor_core::BlobHash;
 
 pub use error::{StorageError, StorageResult};
 pub use gc::{run_blob_gc, run_blob_gc_at, GcOptions, GcReport};
-pub use local::{
-    IngestMethod, LocalFsBlobStore, LocalIngestOptions, BLOBS_DIR, STAGING_DIR,
-};
+pub use local::{IngestMethod, LocalFsBlobStore, LocalIngestOptions, BLOBS_DIR, STAGING_DIR};
 pub use memory::MemBlobStore;
 
 /// A boxed future returned by the asynchronous [`BlobStore`] primitives.

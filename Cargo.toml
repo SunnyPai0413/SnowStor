@@ -2,9 +2,8 @@
 resolver = "2"
 members = [
     "crates/snowstor-core",
-    "crates/snowstor-sidecar",
+    "crates/snowstor-db",
     "crates/snowstor-storage",
-    "crates/snowstor-api",
     "crates/snowstor-cli",
 ]
 
@@ -16,31 +15,24 @@ rust-version = "1.80"
 
 [workspace.dependencies]
 snowstor-core = { path = "crates/snowstor-core" }
-snowstor-sidecar = { path = "crates/snowstor-sidecar" }
+snowstor-db = { path = "crates/snowstor-db" }
 snowstor-storage = { path = "crates/snowstor-storage" }
-snowstor-api = { path = "crates/snowstor-api" }
 
 anyhow = "1"
-axum = { version = "0.8", features = ["http1", "http2", "json", "query", "tokio"] }
-base64 = "0.22"
 bytes = "1"
 chrono = { version = "0.4", features = ["serde"] }
 clap = { version = "4", features = ["derive", "env"] }
 futures = "0.3"
 hex = "0.4"
-http = "1"
-http-body-util = "0.1"
 libc = "0.2"
-percent-encoding = "2"
 rusqlite = "0.32"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
 tempfile = "3"
 thiserror = "2"
-tokio = { version = "1", features = ["full"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "fs", "io-util", "signal", "time"] }
 toml = "0.8"
-tower = { version = "0.5", features = ["util"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 uuid = { version = "1", features = ["v4"] }

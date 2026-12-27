@@ -267,7 +267,7 @@ mod tests {
             String::new(),
             "sha256-".to_string(),
             format!("sha256-{}", &good[..63]),
-            format!("sha256-{}", format!("{good}0")),
+            format!("sha256-{good}0"),
             format!("sha256-{}", good.to_uppercase()),
             format!("sha256-{}", "g".repeat(64)),
             format!("md5-{}", hex('a')),

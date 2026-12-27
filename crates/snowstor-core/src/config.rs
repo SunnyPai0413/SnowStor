@@ -15,8 +15,6 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::path::validate_tree_name;
 
-/// Default plain HTTP bind address (`127.0.0.1:8080`).
-pub const DEFAULT_HTTP_BIND: &str = "127.0.0.1:8080";
 /// Default data root (`./snowstor-data`).
 pub const DEFAULT_DATA_ROOT: &str = "./snowstor-data";
 /// Default SQLite file name inside the data root (`snowstor.sqlite`).
@@ -37,22 +35,6 @@ pub const DEFAULT_BATCH_MAX_BYTES: u64 = 128 * 1024 * 1024;
 pub const DEFAULT_POLL_INTERVAL_SECS: u64 = 5;
 /// Maximum length of a source identifier in bytes/characters.
 pub const MAX_SOURCE_ID_LEN: usize = 64;
-
-/// Plain HTTP listener configuration.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(default)]
-pub struct ServerConfig {
-    /// Plain HTTP bind address (default `127.0.0.1:8080`).
-    pub http_bind: String,
-}
-
-impl Default for ServerConfig {
-    fn default() -> Self {
-        Self {
-            http_bind: DEFAULT_HTTP_BIND.to_string(),
-        }
-    }
-}
 
 /// Data root and authoritative SQLite database paths.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -131,21 +113,16 @@ pub struct AiConfig {
 }
 
 /// How a local directory source is consumed by the ingester.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceMode {
     /// Syncthing `Send & Receive` dropzone: files are deleted after a
     /// successful SQLite commit.
+    #[default]
     Dropzone,
     /// Syncthing `Receive Only` mirror: source files are never modified or
     /// deleted.
     Mirror,
-}
-
-impl Default for SourceMode {
-    fn default() -> Self {
-        Self::Dropzone
-    }
 }
 
 impl SourceMode {
@@ -234,10 +211,8 @@ impl Default for IngestConfig {
 }
 
 /// Top-level SnowStor application configuration.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AppConfig {
-    /// Plain HTTP listener configuration.
-    pub server: ServerConfig,
     /// Data root and SQLite database paths.
     pub paths: PathsConfig,
     /// GC configuration.
@@ -250,19 +225,6 @@ pub struct AppConfig {
     pub ai: AiConfig,
 }
 
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            server: ServerConfig::default(),
-            paths: PathsConfig::default(),
-            gc: GcConfig::default(),
-            ingest: IngestConfig::default(),
-            sources: Vec::new(),
-            ai: AiConfig::default(),
-        }
-    }
-}
-
 /// Non-sensitive CLI flag overrides applied after TOML and environment
 /// variables.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -271,8 +233,6 @@ pub struct CliConfigOverrides {
     pub data_root: Option<PathBuf>,
     /// Override `paths.sqlite_path`.
     pub sqlite_path: Option<PathBuf>,
-    /// Override `server.http_bind`.
-    pub http_bind: Option<String>,
     /// Override `gc.orphan_grace_secs`.
     pub orphan_grace_secs: Option<u64>,
     /// Override `gc.staging_grace_secs`.
@@ -286,18 +246,11 @@ pub struct CliConfigOverrides {
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct RawAppConfig {
-    server: RawServerConfig,
     paths: RawPathsConfig,
     gc: RawGcConfig,
     ingest: RawIngestConfig,
     sources: Vec<RawSourceConfig>,
     ai: RawAiConfig,
-}
-
-#[derive(Debug, Default, Deserialize)]
-#[serde(default)]
-struct RawServerConfig {
-    http_bind: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -388,13 +341,6 @@ impl AppConfig {
     }
 
     fn merge(raw: RawAppConfig, overrides: &CliConfigOverrides) -> CoreResult<Self> {
-        let http_bind = resolve_string(
-            overrides.http_bind.as_ref(),
-            "SNOWSTOR_HTTP_BIND",
-            raw.server.http_bind,
-            || DEFAULT_HTTP_BIND.to_string(),
-        )?;
-
         let data_root = if let Some(value) = &overrides.data_root {
             value.clone()
         } else if let Some(value) = env_var("SNOWSTOR_DATA_ROOT")? {
@@ -466,7 +412,6 @@ impl AppConfig {
             .collect();
 
         Ok(Self {
-            server: ServerConfig { http_bind },
             paths: PathsConfig {
                 data_root,
                 sqlite_path,
@@ -484,9 +429,6 @@ impl AppConfig {
 
     /// Validate structural configuration invariants.
     pub fn validate(&self) -> CoreResult<()> {
-        if self.server.http_bind.trim().is_empty() {
-            return Err(CoreError::Config);
-        }
         if self.paths.data_root.as_os_str().is_empty() {
             return Err(CoreError::Config);
         }
@@ -535,21 +477,6 @@ fn validate_source_id(id: &str) -> bool {
         .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
 }
 
-fn resolve_string(
-    cli: Option<&String>,
-    env_name: &str,
-    toml: Option<String>,
-    default: impl FnOnce() -> String,
-) -> CoreResult<String> {
-    if let Some(value) = cli {
-        return Ok(value.clone());
-    }
-    if let Some(value) = env_var(env_name)? {
-        return Ok(value);
-    }
-    Ok(toml.unwrap_or_else(default))
-}
-
 fn resolve_parsed<T, F>(
     cli: Option<T>,
     env_name: &str,
@@ -596,11 +523,10 @@ mod tests {
 
     static ENV_LOCK: Mutex<()> = Mutex::new(());
 
-    const ENV_NAMES: [&str; 9] = [
+    const ENV_NAMES: [&str; 8] = [
         "SNOWSTOR_CONFIG",
         "SNOWSTOR_DATA_ROOT",
         "SNOWSTOR_SQLITE_PATH",
-        "SNOWSTOR_HTTP_BIND",
         "SNOWSTOR_ORPHAN_GRACE_SECS",
         "SNOWSTOR_STAGING_GRACE_SECS",
         "SNOWSTOR_GC_ENABLED",
@@ -648,7 +574,6 @@ mod tests {
         with_clean_env(|| {
             let config = AppConfig::load(None).unwrap();
             assert_eq!(config, AppConfig::default());
-            assert_eq!(config.server.http_bind, "127.0.0.1:8080");
             assert_eq!(config.paths.data_root, PathBuf::from("./snowstor-data"));
             assert_eq!(
                 config.paths.sqlite_path,
@@ -665,8 +590,14 @@ mod tests {
             assert_eq!(SourceMode::default(), SourceMode::Dropzone);
             assert_eq!(SourceMode::Dropzone.as_str(), "dropzone");
             assert_eq!(SourceMode::Mirror.as_str(), "mirror");
-            assert_eq!("dropzone".parse::<SourceMode>().unwrap(), SourceMode::Dropzone);
-            assert_eq!(" MIRROR ".parse::<SourceMode>().unwrap(), SourceMode::Mirror);
+            assert_eq!(
+                "dropzone".parse::<SourceMode>().unwrap(),
+                SourceMode::Dropzone
+            );
+            assert_eq!(
+                " MIRROR ".parse::<SourceMode>().unwrap(),
+                SourceMode::Mirror
+            );
             assert_eq!("other".parse::<SourceMode>(), Err(CoreError::Config));
             assert_eq!(
                 serde_json::to_string(&SourceMode::Dropzone).unwrap(),
@@ -687,9 +618,6 @@ mod tests {
             let path = write_config(
                 &dir,
                 r#"
-[server]
-http_bind = "0.0.0.0:18080"
-
 [paths]
 data_root = "/srv/snowstor"
 
@@ -723,7 +651,6 @@ sqlite_vec_path = "/opt/sqlite-vec/vec0.so"
             );
 
             let config = AppConfig::load(Some(&path)).unwrap();
-            assert_eq!(config.server.http_bind, "0.0.0.0:18080");
             assert_eq!(config.paths.data_root, PathBuf::from("/srv/snowstor"));
             assert_eq!(
                 config.paths.sqlite_path,
@@ -786,7 +713,6 @@ data_root = "/data/root"
                 partial_config.paths.sqlite_path,
                 PathBuf::from("/data/root/snowstor.sqlite")
             );
-            assert_eq!(partial_config.server.http_bind, "127.0.0.1:8080");
             assert_eq!(partial_config.ingest.poll_interval_secs, 5);
             assert!(partial_config.sources.is_empty());
             assert_eq!(partial_config.ai.sqlite_vec_path, None);
@@ -842,9 +768,6 @@ sqlite_path = "/nvme/meta/snowstor.sqlite"
             let path = write_config(
                 &dir,
                 r#"
-[server]
-http_bind = "127.0.0.1:9000"
-
 [paths]
 data_root = "/toml/data"
 sqlite_path = "/toml/db.sqlite"
@@ -862,7 +785,6 @@ sqlite_vec_path = "/toml/vec.so"
 "#,
             );
 
-            std::env::set_var("SNOWSTOR_HTTP_BIND", "0.0.0.0:18080");
             std::env::set_var("SNOWSTOR_DATA_ROOT", "/env/data");
             std::env::set_var("SNOWSTOR_SQLITE_PATH", "/env/db.sqlite");
             std::env::set_var("SNOWSTOR_ORPHAN_GRACE_SECS", "200");
@@ -872,7 +794,6 @@ sqlite_vec_path = "/toml/vec.so"
             std::env::set_var("SNOWSTOR_SQLITE_VEC_PATH", "/env/vec.so");
 
             let config = AppConfig::load(Some(&path)).unwrap();
-            assert_eq!(config.server.http_bind, "0.0.0.0:18080");
             assert_eq!(config.paths.data_root, PathBuf::from("/env/data"));
             assert_eq!(config.paths.sqlite_path, PathBuf::from("/env/db.sqlite"));
             assert_eq!(config.gc.orphan_grace_secs, 200);
@@ -887,14 +808,12 @@ sqlite_vec_path = "/toml/vec.so"
             let overrides = CliConfigOverrides {
                 data_root: Some(PathBuf::from("/cli/data")),
                 sqlite_path: Some(PathBuf::from("/cli/db.sqlite")),
-                http_bind: Some("127.0.0.1:28080".to_string()),
                 orphan_grace_secs: Some(222),
                 staging_grace_secs: Some(333),
                 gc_enabled: Some(true),
                 sqlite_vec_path: Some(PathBuf::from("/cli/vec.so")),
             };
             let cli = AppConfig::load_with_overrides(Some(&path), &overrides).unwrap();
-            assert_eq!(cli.server.http_bind, "127.0.0.1:28080");
             assert_eq!(cli.paths.data_root, PathBuf::from("/cli/data"));
             assert_eq!(cli.paths.sqlite_path, PathBuf::from("/cli/db.sqlite"));
             assert_eq!(cli.gc.orphan_grace_secs, 222);
@@ -936,16 +855,16 @@ sqlite_vec_path = "/toml/vec.so"
     fn snowstor_config_env_selects_toml_file() {
         with_clean_env(|| {
             let dir = tempfile::tempdir().unwrap();
-            let path = write_config(&dir, "[server]\nhttp_bind = \"127.0.0.1:9091\"\n");
+            let path = write_config(&dir, "[paths]\ndata_root = \"/srv/a\"\n");
             std::env::set_var("SNOWSTOR_CONFIG", &path);
             let config = AppConfig::load(None).unwrap();
-            assert_eq!(config.server.http_bind, "127.0.0.1:9091");
+            assert_eq!(config.paths.data_root, PathBuf::from("/srv/a"));
 
             // An explicit config path wins over SNOWSTOR_CONFIG.
             let other_path = dir.path().join("other.toml");
-            std::fs::write(&other_path, "[server]\nhttp_bind = \"127.0.0.1:9092\"\n").unwrap();
+            std::fs::write(&other_path, "[paths]\ndata_root = \"/srv/b\"\n").unwrap();
             let explicit = AppConfig::load(Some(&other_path)).unwrap();
-            assert_eq!(explicit.server.http_bind, "127.0.0.1:9092");
+            assert_eq!(explicit.paths.data_root, PathBuf::from("/srv/b"));
         });
     }
 
@@ -1100,10 +1019,6 @@ sqlite_vec_path = "/toml/vec.so"
     fn validate_rejects_zero_poll_interval_and_empty_paths() {
         let mut config = AppConfig::default();
         config.ingest.poll_interval_secs = 0;
-        assert_eq!(config.validate(), Err(CoreError::Config));
-
-        let mut config = AppConfig::default();
-        config.server.http_bind = "   ".to_string();
         assert_eq!(config.validate(), Err(CoreError::Config));
 
         let mut config = AppConfig::default();

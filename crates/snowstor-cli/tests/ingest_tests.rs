@@ -8,12 +8,12 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use snowstor_cli::ingest::ingest_source;
+use snowstor_cli::ingest::{ingest_source, ingest_source_with_before_unlink_hook};
 use snowstor_core::{
     AppConfig, BlobHash, EntityKind, SourceConfig, SourceMode, DEFAULT_BATCH_MAX_BYTES,
     DEFAULT_BATCH_MAX_FILES, DEFAULT_COOLDOWN_SECS,
 };
-use snowstor_sidecar::SidecarDb;
+use snowstor_db::MetaDb;
 use snowstor_storage::LocalFsBlobStore;
 use tempfile::TempDir;
 
@@ -23,7 +23,6 @@ fn snow_command() -> Command {
         "SNOWSTOR_CONFIG",
         "SNOWSTOR_DATA_ROOT",
         "SNOWSTOR_SQLITE_PATH",
-        "SNOWSTOR_HTTP_BIND",
         "SNOWSTOR_ORPHAN_GRACE_SECS",
         "SNOWSTOR_STAGING_GRACE_SECS",
         "SNOWSTOR_GC_ENABLED",
@@ -77,7 +76,7 @@ fn write_file(path: &Path, bytes: &[u8]) {
 struct TestEnv {
     _dir: TempDir,
     source_dir: PathBuf,
-    db: SidecarDb,
+    db: MetaDb,
     store: LocalFsBlobStore,
 }
 
@@ -87,7 +86,7 @@ impl TestEnv {
         let data_root = dir.path().join("data");
         let source_dir = dir.path().join("source");
         fs::create_dir_all(&source_dir).unwrap();
-        let db = SidecarDb::open(data_root.join("snowstor.sqlite")).unwrap();
+        let db = MetaDb::open(data_root.join("snowstor.sqlite")).unwrap();
         db.create_tree("main").unwrap();
         let store = LocalFsBlobStore::new(&data_root).unwrap();
         Self {
@@ -115,7 +114,7 @@ impl TestEnv {
     }
 }
 
-fn tree_paths(db: &SidecarDb, tree: &str) -> Vec<String> {
+fn tree_paths(db: &MetaDb, tree: &str) -> Vec<String> {
     db.list_tree_entries(tree)
         .unwrap()
         .into_iter()
@@ -247,6 +246,8 @@ async fn missing_tree_failure_preserves_sources() {
     let file = env.source_dir.join("keep.txt");
     write_file(&file, b"must-survive");
     set_mtime(&file, old_time(120));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::symlink_metadata(&file).unwrap();
 
     let mut source = env.source(SourceMode::Dropzone, 0);
     source.tree = "does-not-exist".to_string();
@@ -257,8 +258,19 @@ async fn missing_tree_failure_preserves_sources() {
         err.to_string().contains("does not exist"),
         "unexpected error: {err:#}"
     );
-    assert!(file.exists(), "failed ingest must never delete source files");
+    assert!(
+        file.exists(),
+        "failed ingest must never delete source files"
+    );
     assert_eq!(fs::read(&file).unwrap(), b"must-survive");
+    let after = fs::symlink_metadata(&file).unwrap();
+    assert_eq!(after.ino(), before.ino(), "source inode must not change");
+    assert_eq!(
+        after.permissions().mode() & 0o7777,
+        0o640,
+        "failed ingest must not chmod the source file"
+    );
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     assert!(env.db.list_blobs().unwrap().is_empty());
 }
 
@@ -268,6 +280,8 @@ async fn dropzone_commit_failure_preserves_sources() {
     let file = env.source_dir.join("precious.txt");
     write_file(&file, b"precious-content");
     set_mtime(&file, old_time(120));
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o640)).unwrap();
+    let before = fs::symlink_metadata(&file).unwrap();
 
     // Force the SQLite batch transaction to fail after the blob has already
     // been staged into blobs/ so the failure path is exercised end-to-end.
@@ -291,8 +305,19 @@ async fn dropzone_commit_failure_preserves_sources() {
         format!("{err:#}").contains("forced failure"),
         "unexpected error: {err:#}"
     );
-    assert!(file.exists(), "failed SQLite commit must preserve source files");
+    assert!(
+        file.exists(),
+        "failed SQLite commit must preserve source files"
+    );
     assert_eq!(fs::read(&file).unwrap(), b"precious-content");
+    let after = fs::symlink_metadata(&file).unwrap();
+    assert_eq!(after.ino(), before.ino(), "source inode must not change");
+    assert_eq!(
+        after.permissions().mode() & 0o7777,
+        0o640,
+        "failed dropzone ingest must not chmod the source file"
+    );
+    assert_eq!(after.modified().unwrap(), before.modified().unwrap());
     assert!(env.db.list_tree_entries("main").unwrap().is_empty());
     assert!(env.db.list_entities().unwrap().is_empty());
 }
@@ -312,6 +337,16 @@ async fn mirror_skips_unchanged_files_and_never_modifies_source() {
         .await
         .unwrap();
     assert_eq!(report.files_ingested, 1);
+
+    let view = env.store.data_root().join("views/main/photo.bin");
+    assert_eq!(fs::read(&view).unwrap(), b"mirror-content-v1");
+    let blob = env
+        .store
+        .resolve_path(&BlobHash::sha256_from_bytes(b"mirror-content-v1"));
+    assert_eq!(
+        fs::symlink_metadata(&view).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
 
     let after = fs::symlink_metadata(&file).unwrap();
     assert_eq!(after.permissions().mode() & 0o7777, 0o640);
@@ -499,7 +534,10 @@ async fn symlinks_are_recorded_without_following_targets() {
     // Only the regular file's bytes became a blob.
     let blobs = env.db.list_blobs().unwrap();
     assert_eq!(blobs.len(), 1);
-    assert_eq!(blobs[0].hash, BlobHash::sha256_from_bytes(b"secret-content"));
+    assert_eq!(
+        blobs[0].hash,
+        BlobHash::sha256_from_bytes(b"secret-content")
+    );
 
     let entries = env.db.list_tree_entries("main").unwrap();
     let find_entity = |path: &str| {
@@ -534,10 +572,60 @@ async fn symlinks_are_recorded_without_following_targets() {
     // Mirror never touches source symlinks.
     assert_eq!(fs::read_link(&link).unwrap(), PathBuf::from("real.txt"));
     assert_eq!(fs::read_link(&escape).unwrap(), outside);
-    assert_eq!(fs::read_link(&dangling).unwrap(), PathBuf::from("missing-target"));
+    assert_eq!(
+        fs::read_link(&dangling).unwrap(),
+        PathBuf::from("missing-target")
+    );
 }
 
-fn wait_for_child_exit(child: &mut std::process::Child, timeout: Duration) -> std::process::ExitStatus {
+#[tokio::test]
+async fn dropzone_scan_does_not_traverse_symlinked_directories() {
+    let env = TestEnv::new();
+    let outside_dir = env._dir.path().join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let secret = outside_dir.join("secret.txt");
+    write_file(&secret, b"outside-secret-must-not-be-read");
+    let link = env.source_dir.join("escape");
+    std::os::unix::fs::symlink(&outside_dir, &link).unwrap();
+    set_mtime(&link, old_time(120));
+
+    let source = env.source(SourceMode::Dropzone, 0);
+    let report = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap();
+    assert_eq!(report.symlinks_ingested, 1);
+    assert_eq!(report.files_ingested, 0);
+    assert!(env.db.list_blobs().unwrap().is_empty());
+
+    // The dropzone symlink itself is removed, never followed; the outside
+    // directory and its contents survive untouched.
+    assert!(!link.exists());
+    assert!(outside_dir.is_dir());
+    assert_eq!(
+        fs::read(&secret).unwrap(),
+        b"outside-secret-must-not-be-read"
+    );
+    let entries = env.db.list_tree_entries("main").unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.virtual_path == "escape")
+        .unwrap();
+    let entity = env
+        .db
+        .get_entity(entry.entity_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    assert_eq!(entity.kind, EntityKind::Symlink);
+    assert_eq!(
+        entity.meta.symlink_target.as_deref(),
+        Some(outside_dir.to_str().unwrap())
+    );
+}
+
+fn wait_for_child_exit(
+    child: &mut std::process::Child,
+    timeout: Duration,
+) -> std::process::ExitStatus {
     let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().unwrap() {
@@ -640,7 +728,7 @@ cooldown_secs = 0
         "watch should exit cleanly after Ctrl+C, got {status:?}"
     );
 
-    let db = SidecarDb::open(data_root.join("snowstor.sqlite")).unwrap();
+    let db = MetaDb::open(data_root.join("snowstor.sqlite")).unwrap();
     let paths = tree_paths(&db, "main");
     assert_eq!(paths, vec!["arrived.txt".to_string()]);
     let entries = db.list_tree_entries("main").unwrap();
@@ -649,5 +737,373 @@ cooldown_secs = 0
     assert_eq!(
         entity.blob_hash.as_ref(),
         Some(&BlobHash::sha256_from_bytes(b"watched-content"))
+    );
+
+    let view = data_root.join("views/main/arrived.txt");
+    assert_eq!(fs::read(&view).unwrap(), b"watched-content");
+    let blob = LocalFsBlobStore::new(&data_root)
+        .unwrap()
+        .resolve_path(entity.blob_hash.as_ref().unwrap());
+    assert_eq!(
+        fs::symlink_metadata(&view).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
+}
+
+#[tokio::test]
+async fn dropzone_preserves_source_permissions_and_content_and_materializes() {
+    let env = TestEnv::new();
+    let file_a = env.source_dir.join("a.bin");
+    let file_b = env.source_dir.join("sub/b.bin");
+    write_file(&file_a, b"dedup-secret-content");
+    write_file(&file_b, b"dedup-secret-content");
+    set_mtime(&file_a, old_time(120));
+    set_mtime(&file_b, old_time(120));
+    fs::set_permissions(&file_a, fs::Permissions::from_mode(0o640)).unwrap();
+    fs::set_permissions(&file_b, fs::Permissions::from_mode(0o640)).unwrap();
+    let before_a = fs::symlink_metadata(&file_a).unwrap();
+    let before_b = fs::symlink_metadata(&file_b).unwrap();
+
+    let mut observed: Vec<(PathBuf, u32, Vec<u8>, u64)> = Vec::new();
+    let source = env.source(SourceMode::Dropzone, 0);
+    let report = ingest_source_with_before_unlink_hook(&source, &env.db, &env.store, |path| {
+        let meta = fs::symlink_metadata(path).unwrap();
+        observed.push((
+            path.to_path_buf(),
+            meta.permissions().mode() & 0o7777,
+            fs::read(path).unwrap(),
+            meta.ino(),
+        ));
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.files_ingested, 2);
+    assert_eq!(report.batches, 1);
+    assert_eq!(observed.len(), 2);
+
+    for (path, mode, content, ino) in &observed {
+        assert_eq!(
+            *mode,
+            0o640,
+            "source permissions changed for {}",
+            path.display()
+        );
+        assert_eq!(content, b"dedup-secret-content");
+        if *path == file_a {
+            assert_eq!(*ino, before_a.ino());
+        } else {
+            assert_eq!(*path, file_b);
+            assert_eq!(*ino, before_b.ino());
+        }
+    }
+    assert!(!file_a.exists());
+    assert!(!file_b.exists());
+    assert!(!env.source_dir.join("sub").exists());
+
+    // Both files deduplicated into one blob, and the auto-materialized views
+    // are hardlinks to that blob.
+    let blobs = env.db.list_blobs().unwrap();
+    assert_eq!(blobs.len(), 1);
+    let blob_path = env.store.resolve_path(&blobs[0].hash);
+    assert_eq!(
+        fs::symlink_metadata(&blob_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
+    for rel in ["a.bin", "sub/b.bin"] {
+        let view = env.store.data_root().join("views/main").join(rel);
+        assert_eq!(fs::read(&view).unwrap(), b"dedup-secret-content");
+        assert_eq!(
+            fs::symlink_metadata(&view).unwrap().ino(),
+            fs::symlink_metadata(&blob_path).unwrap().ino()
+        );
+    }
+}
+
+#[tokio::test]
+async fn dropzone_replaces_file_view_with_directory_and_materializes() {
+    let env = TestEnv::new();
+    let docs_view = env.store.data_root().join("views/main/docs");
+    write_file(&docs_view, b"stale on-disk file");
+    let source_file = env.source_dir.join("docs/readme.txt");
+    write_file(&source_file, b"ingested readme");
+    set_mtime(&source_file, old_time(120));
+
+    let source = env.source(SourceMode::Dropzone, 0);
+    let report = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap();
+    assert_eq!(report.files_ingested, 1);
+    assert!(!source_file.exists());
+
+    assert!(fs::symlink_metadata(&docs_view)
+        .unwrap()
+        .file_type()
+        .is_dir());
+    let view_file = docs_view.join("readme.txt");
+    assert_eq!(fs::read(&view_file).unwrap(), b"ingested readme");
+    let entries = env.db.list_tree_entries("main").unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.virtual_path == "docs/readme.txt")
+        .unwrap();
+    let entity_id = entry.entity_id.as_deref().unwrap();
+    let entity = env.db.get_entity(entity_id).unwrap().unwrap();
+    let blob = env.store.resolve_path(entity.blob_hash.as_ref().unwrap());
+    assert_eq!(
+        fs::symlink_metadata(&view_file).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
+}
+
+#[tokio::test]
+async fn dropzone_toctou_refuses_to_unlink_changed_sources() {
+    let env = TestEnv::new();
+    let modified = env.source_dir.join("modified.txt");
+    let replaced = env.source_dir.join("replaced.txt");
+    let removed = env.source_dir.join("removed.txt");
+    write_file(&modified, b"orig-modified");
+    write_file(&replaced, b"orig-replaced");
+    write_file(&removed, b"orig-removed");
+    set_mtime(&modified, old_time(120));
+    set_mtime(&replaced, old_time(120));
+    set_mtime(&removed, old_time(120));
+
+    let mut hook_calls = 0usize;
+    let source = env.source(SourceMode::Dropzone, 0);
+    let report = ingest_source_with_before_unlink_hook(&source, &env.db, &env.store, |path| {
+        hook_calls += 1;
+        match path.file_name().and_then(|name| name.to_str()) {
+            Some("modified.txt") => {
+                // Same inode, changed size and mtime.
+                fs::write(path, b"new-modified-content-longer").unwrap();
+                set_mtime(path, old_time(5));
+            }
+            Some("replaced.txt") => {
+                // New inode via atomic rename replacement.
+                let temp = path.with_extension("replacement");
+                fs::write(&temp, b"new-replaced-content").unwrap();
+                fs::rename(&temp, path).unwrap();
+            }
+            Some("removed.txt") => {
+                fs::remove_file(path).unwrap();
+            }
+            other => panic!("unexpected hook path: {other:?}"),
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.files_ingested, 3);
+    assert_eq!(hook_calls, 3);
+
+    // Changed/replaced sources are left for the next scan; the removed one is
+    // already gone (and skipping it must not fail the batch).
+    assert_eq!(fs::read(&modified).unwrap(), b"new-modified-content-longer");
+    assert_eq!(fs::read(&replaced).unwrap(), b"new-replaced-content");
+    assert!(!removed.exists());
+
+    // Materialization happened before the hook, so views still hold the
+    // originally committed content for the two preserved files.
+    let views = env.store.data_root().join("views/main");
+    assert_eq!(
+        fs::read(views.join("modified.txt")).unwrap(),
+        b"orig-modified"
+    );
+    assert_eq!(
+        fs::read(views.join("replaced.txt")).unwrap(),
+        b"orig-replaced"
+    );
+
+    // A second scan ingests and deletes the changed/replaced files.
+    let report = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap();
+    assert_eq!(report.files_ingested, 2);
+    assert!(!modified.exists());
+    assert!(!replaced.exists());
+    assert_eq!(
+        fs::read(views.join("modified.txt")).unwrap(),
+        b"new-modified-content-longer"
+    );
+    assert_eq!(
+        fs::read(views.join("replaced.txt")).unwrap(),
+        b"new-replaced-content"
+    );
+}
+
+#[tokio::test]
+async fn ingest_materialize_failure_preserves_sources_and_retries() {
+    let env = TestEnv::new();
+    let file = env.source_dir.join("nested/keep.txt");
+    write_file(&file, b"materialize-failure-content");
+    set_mtime(&file, old_time(120));
+
+    let views = env.store.data_root().join("views");
+    fs::create_dir_all(&views).unwrap();
+    let outside = env._dir.path().join("outside-view");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    write_file(&sentinel, b"outside sentinel");
+    let broken_tree_view = views.join("main");
+    std::os::unix::fs::symlink(&outside, &broken_tree_view).unwrap();
+
+    let source = env.source(SourceMode::Dropzone, 0);
+    let err = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("materialize") || message.contains("symlink"),
+        "unexpected error: {message}"
+    );
+
+    // The SQLite transaction committed, but materialize failed before the
+    // unlink phase, so the source file must be preserved untouched.
+    assert!(file.exists(), "source must survive materialize failure");
+    assert_eq!(fs::read(&file).unwrap(), b"materialize-failure-content");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside sentinel");
+    assert_eq!(fs::read_link(&broken_tree_view).unwrap(), outside);
+    assert!(env
+        .db
+        .get_tree_entry("main", "nested/keep.txt")
+        .unwrap()
+        .is_some());
+
+    // Fix the view obstruction and retry: materialize now succeeds, the
+    // source is deleted, and the view is projected.
+    fs::remove_file(&broken_tree_view).unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap();
+    assert_eq!(report.files_ingested, 1);
+    assert!(!file.exists());
+
+    let view_file = views.join("main/nested/keep.txt");
+    assert_eq!(
+        fs::read(&view_file).unwrap(),
+        b"materialize-failure-content"
+    );
+    let entries = env.db.list_tree_entries("main").unwrap();
+    let entry = entries
+        .iter()
+        .find(|entry| entry.virtual_path == "nested/keep.txt")
+        .expect("projected tree entry");
+    let entity = env
+        .db
+        .get_entity(entry.entity_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    let blob = env.store.resolve_path(entity.blob_hash.as_ref().unwrap());
+    assert_eq!(
+        fs::symlink_metadata(&view_file).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
+}
+
+#[tokio::test]
+async fn mirror_materialize_failure_is_retried_on_next_ingest() {
+    let env = TestEnv::new();
+    let file = env.source_dir.join("nested/keep.txt");
+    write_file(&file, b"mirror-materialize-retry");
+    set_mtime(&file, old_time(120));
+
+    let views = env.store.data_root().join("views");
+    fs::create_dir_all(&views).unwrap();
+    let outside = env._dir.path().join("outside-view");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    write_file(&sentinel, b"outside sentinel");
+    let broken_tree_view = views.join("main");
+    std::os::unix::fs::symlink(&outside, &broken_tree_view).unwrap();
+
+    let source = env.source(SourceMode::Mirror, 0);
+    let err = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap_err();
+    let message = format!("{err:#}");
+    assert!(
+        message.contains("materialize") || message.contains("symlink"),
+        "unexpected error: {message}"
+    );
+    assert_eq!(fs::read(&file).unwrap(), b"mirror-materialize-retry");
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside sentinel");
+    assert_eq!(fs::read_link(&broken_tree_view).unwrap(), outside);
+    assert!(env
+        .db
+        .get_tree_entry("main", "nested/keep.txt")
+        .unwrap()
+        .is_some());
+    assert!(!views.join("main/nested/keep.txt").exists());
+
+    // The mirror entry is now committed and will be skipped as unchanged, but
+    // the next ingest pass must still retry materialization and repair the view.
+    fs::remove_file(&broken_tree_view).unwrap();
+    let report = ingest_source(&source, &env.db, &env.store, None)
+        .await
+        .unwrap();
+    assert_eq!(report.files_ingested, 0);
+    assert_eq!(report.skipped_unchanged, 1);
+    assert_eq!(fs::read(&file).unwrap(), b"mirror-materialize-retry");
+
+    let view_file = views.join("main/nested/keep.txt");
+    assert_eq!(fs::read(&view_file).unwrap(), b"mirror-materialize-retry");
+    let blob = env
+        .store
+        .resolve_path(&BlobHash::sha256_from_bytes(b"mirror-materialize-retry"));
+    assert_eq!(
+        fs::symlink_metadata(&view_file).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
+}
+
+#[tokio::test]
+async fn dropzone_toctou_refuses_to_unlink_through_replaced_parent_symlink() {
+    let env = TestEnv::new();
+    let file = env.source_dir.join("nested/keep.txt");
+    write_file(&file, b"parent-symlink-content");
+    set_mtime(&file, old_time(120));
+
+    let outside = env._dir.path().join("outside-parent");
+    fs::create_dir_all(&outside).unwrap();
+    // The outside victim is a hardlink to the source file, so a path-based
+    // pre-unlink fingerprint check through a symlinked parent would see the
+    // same (dev, ino, size, mtime) and then unlink the outside name.
+    let outside_victim = outside.join("keep.txt");
+    let sentinel = outside.join("sentinel.txt");
+    write_file(&sentinel, b"outside sentinel");
+
+    let nested = env.source_dir.join("nested");
+    let moved_nested = env.source_dir.join("nested-moved");
+    let mut hook_calls = 0usize;
+    let source = env.source(SourceMode::Dropzone, 0);
+    let report = ingest_source_with_before_unlink_hook(&source, &env.db, &env.store, |path| {
+        hook_calls += 1;
+        assert_eq!(path, file);
+        fs::hard_link(path, &outside_victim).unwrap();
+        fs::rename(&nested, &moved_nested).unwrap();
+        std::os::unix::fs::symlink(&outside, &nested).unwrap();
+    })
+    .await
+    .unwrap();
+    assert_eq!(report.files_ingested, 1);
+    assert_eq!(hook_calls, 1);
+
+    // Deletion must be refused fail-closed: the outside hardlink victim and
+    // sentinel survive and the parent symlink itself is left untouched.
+    assert_eq!(
+        fs::read(&outside_victim).unwrap(),
+        b"parent-symlink-content"
+    );
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside sentinel");
+    assert!(fs::symlink_metadata(&nested)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read(moved_nested.join("keep.txt")).unwrap(),
+        b"parent-symlink-content"
     );
 }

@@ -1,5 +1,5 @@
 {
-  description = "SnowStor - local immutable Blob + SQLite + WebDAV";
+  description = "SnowStor - local immutable Blob + SQLite + materialized read-only views";
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/1e69be93f90631933f1b6cb823bc985c152d2575";
@@ -71,12 +71,11 @@
           SQLITE3_LIB_DIR = "${pkgs.sqlite.out}/lib";
           SQLITE3_INCLUDE_DIR = "${pkgs.sqlite.dev}/include";
 
-          # Run workspace library unit tests and every local integration test
-          # target (`blobstore_tests`, `sidecar_tests`, `webdav_tests`,
-          # `ingest_tests`, `cli_tests`). Full development verification,
-          # including loopback server tests, runs via
+          # Run workspace library unit tests plus the four local integration
+          # test targets (`blobstore_tests`, `db_tests`, `ingest_tests`,
+          # `cli_tests`). Full workspace verification runs via
           # `nix develop . -c cargo test --workspace`.
-          cargoTestFlags = [ "--workspace" "--lib" "--test" "blobstore_tests" "--test" "sidecar_tests" "--test" "webdav_tests" "--test" "ingest_tests" "--test" "cli_tests" ];
+          cargoTestFlags = [ "--workspace" "--lib" "--test" "blobstore_tests" "--test" "db_tests" "--test" "ingest_tests" "--test" "cli_tests" ];
         };
       });
     };

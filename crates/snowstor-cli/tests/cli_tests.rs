@@ -2,8 +2,6 @@
 
 use std::ffi::CString;
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{SocketAddr, TcpStream};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -12,15 +10,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use chrono::{Duration as ChronoDuration, Utc};
 use snowstor_core::{BlobHash, EntityKind, EntityMeta};
-use snowstor_sidecar::{NewEntityInput, SidecarDb};
+use snowstor_db::{MetaDb, NewEntityInput};
 use snowstor_storage::LocalFsBlobStore;
 use tempfile::TempDir;
 
-const ENV_NAMES: [&str; 9] = [
+const ENV_NAMES: [&str; 8] = [
     "SNOWSTOR_CONFIG",
     "SNOWSTOR_DATA_ROOT",
     "SNOWSTOR_SQLITE_PATH",
-    "SNOWSTOR_HTTP_BIND",
     "SNOWSTOR_ORPHAN_GRACE_SECS",
     "SNOWSTOR_STAGING_GRACE_SECS",
     "SNOWSTOR_GC_ENABLED",
@@ -125,7 +122,7 @@ impl CliEnv {
             sqlite_path,
             config_path,
         };
-        env.write_config(&env.base_config("127.0.0.1:0", true, 604_800, 604_800));
+        env.write_config(&env.base_config(true, 604_800, 604_800));
         env
     }
 
@@ -135,16 +132,12 @@ impl CliEnv {
 
     fn base_config(
         &self,
-        http_bind: &str,
         gc_enabled: bool,
         orphan_grace_secs: u64,
         staging_grace_secs: u64,
     ) -> String {
         format!(
             r#"
-[server]
-http_bind = "{http_bind}"
-
 [paths]
 data_root = "{data_root}"
 sqlite_path = "{sqlite_path}"
@@ -171,9 +164,6 @@ poll_interval_secs = 1
     ) -> String {
         format!(
             r#"
-[server]
-http_bind = "127.0.0.1:0"
-
 [paths]
 data_root = "{data_root}"
 sqlite_path = "{sqlite_path}"
@@ -243,7 +233,7 @@ fn file_meta(mode: u32, mtime: &str) -> EntityMeta {
 }
 
 fn create_file_entity(
-    db: &SidecarDb,
+    db: &MetaDb,
     data_root: &Path,
     tree: &str,
     virtual_path: &str,
@@ -262,12 +252,7 @@ fn create_file_entity(
     (entity.id, hash, blob_path)
 }
 
-fn create_symlink_entity(
-    db: &SidecarDb,
-    tree: &str,
-    virtual_path: &str,
-    target: &str,
-) -> String {
+fn create_symlink_entity(db: &MetaDb, tree: &str, virtual_path: &str, target: &str) -> String {
     let meta = EntityMeta {
         mtime: "2026-01-01T00:00:00Z".to_string(),
         mode: 0o777,
@@ -283,7 +268,7 @@ fn create_symlink_entity(
     entity.id
 }
 
-fn create_group_entity(db: &SidecarDb, tree: &str, virtual_path: &str) -> String {
+fn create_group_entity(db: &MetaDb, tree: &str, virtual_path: &str) -> String {
     let meta = file_meta(0o755, "2026-01-01T00:00:00Z");
     meta.validate(EntityKind::Group).unwrap();
     let input = NewEntityInput::from_meta(EntityKind::Group, &meta, None).unwrap();
@@ -320,10 +305,16 @@ fn tree_entity_ingest_and_management_commands() {
     assert!(stdout.contains("schema_version:"), "stdout: {stdout}");
 
     let out = env.run(&["tree", "create", "main"]);
-    assert_success(&out, "tree create");
+    let stdout = assert_success(&out, "tree create");
+    assert!(
+        stdout.contains("created tree main (id=1)"),
+        "stdout: {stdout}"
+    );
+    assert!(!stdout.contains("mode"), "stdout: {stdout}");
     let out = env.run(&["tree", "list"]);
     let stdout = assert_success(&out, "tree list");
-    assert!(stdout.contains("main"), "stdout: {stdout}");
+    assert!(stdout.contains("main\t1\t"), "stdout: {stdout}");
+    assert!(!stdout.contains("mode"), "stdout: {stdout}");
     let out = env.run(&["tree", "create", "Bad/Tree"]);
     assert_failure(&out, "invalid tree create");
 
@@ -340,8 +331,12 @@ fn tree_entity_ingest_and_management_commands() {
     assert!(!alpha.exists());
     assert!(!beta.exists());
 
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    let tree = db.get_tree_by_name("main").unwrap().unwrap();
+    assert_eq!(tree.id, 1);
+    assert_eq!(db.get_tree_by_id(1).unwrap().unwrap(), tree);
     let entries = db.list_tree_entries("main").unwrap();
+    assert!(entries.iter().all(|entry| entry.tree_id == 1));
     let paths: Vec<_> = entries
         .iter()
         .map(|entry| entry.virtual_path.clone())
@@ -412,10 +407,7 @@ fn tree_entity_ingest_and_management_commands() {
     let stdout = assert_success(&out, "entity replace");
     assert!(stdout.contains("version 2"), "stdout: {stdout}");
     let replacement_after = fs::symlink_metadata(&replacement).unwrap();
-    assert_eq!(
-        replacement_after.permissions().mode() & 0o7777,
-        0o640
-    );
+    assert_eq!(replacement_after.permissions().mode() & 0o7777, 0o640);
     assert_eq!(
         replacement_after.modified().unwrap(),
         replacement_before.modified().unwrap()
@@ -430,7 +422,14 @@ fn tree_entity_ingest_and_management_commands() {
     assert_eq!(versions[1].blob_hash, expected_hash);
     let store = LocalFsBlobStore::new(&env.data_root).unwrap();
     let blob_path = store.resolve_path(&expected_hash);
-    assert_eq!(fs::symlink_metadata(&blob_path).unwrap().permissions().mode() & 0o777, 0o444);
+    assert_eq!(
+        fs::symlink_metadata(&blob_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444
+    );
 
     let out = env.run(&["entity", "versions", &alpha_id]);
     let stdout = assert_success(&out, "entity versions");
@@ -485,7 +484,7 @@ fn search_and_ai_commands_with_limit_clamping() {
     let env = CliEnv::new();
     let out = env.run(&["migrate"]);
     assert_success(&out, "migrate");
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
     db.create_tree("main").unwrap();
     let (id1, _, _) = create_file_entity(
         &db,
@@ -522,7 +521,10 @@ fn search_and_ai_commands_with_limit_clamping() {
     assert_success(&out, "ai set pending");
     let semantic = db.get_ai_semantic(&id1).unwrap().unwrap();
     assert_eq!(semantic.description.as_deref(), Some("receipt tax invoice"));
-    assert_eq!(semantic.tags_json.as_deref(), Some(r#"["archive","receipt"]"#));
+    assert_eq!(
+        semantic.tags_json.as_deref(),
+        Some(r#"["archive","receipt"]"#)
+    );
     assert_eq!(semantic.status.as_str(), "pending");
     assert_eq!(semantic.model.as_deref(), Some("test-model"));
 
@@ -561,24 +563,152 @@ fn search_and_ai_commands_with_limit_clamping() {
     assert!(stdout.contains("limit: 200"), "stdout: {stdout}");
 
     let out = env.run(&["ai", "embed"]);
-    let stdout = assert_success(&out, "ai embed pending");
-    assert!(stdout.contains("embedded_count: 1"), "stdout: {stdout}");
-    assert!(db.get_embedding(&id1).unwrap().is_some());
-    assert!(db.get_embedding(&id2).unwrap().is_none());
+    assert_failure(&out, "removed ai embed subcommand");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("embed") || stderr.contains("unrecognized subcommand"),
+        "stderr: {stderr}"
+    );
 
-    let out = env.run(&["ai", "embed", &id2]);
-    let stdout = assert_success(&out, "ai embed explicit");
-    assert!(stdout.contains(&id2), "stdout: {stdout}");
-    assert!(db.get_embedding(&id2).unwrap().is_some());
-
-    let out = env.run(&["ai", "vec-search", "receipt tax", "--limit", "0"]);
-    let stdout = assert_success(&out, "ai vec-search low clamp");
-    assert!(stdout.contains("limit: 1"), "stdout: {stdout}");
-    assert!(stdout.contains("backend: deterministic-cosine"), "stdout: {stdout}");
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        &id1,
+        "--model",
+        "m1",
+        "--vec",
+        "[3.0, 4.0]",
+    ]);
+    let stdout = assert_success(&out, "ai set-vec --vec");
     assert!(stdout.contains(&id1), "stdout: {stdout}");
-    let out = env.run(&["ai", "vec-search", "receipt tax", "--limit", "999"]);
-    let stdout = assert_success(&out, "ai vec-search high clamp");
+    assert!(stdout.contains("model=m1"), "stdout: {stdout}");
+    assert!(stdout.contains("dim=2"), "stdout: {stdout}");
+    let stored1 = db.get_embedding(&id1).unwrap().unwrap();
+    assert_eq!(stored1.model, "m1");
+    assert_eq!(stored1.dim, 2);
+    assert!((stored1.embedding[0] - 0.6).abs() < 1e-5);
+    assert!((stored1.embedding[1] - 0.8).abs() < 1e-5);
+
+    let vector_file = env.dir.join("id2-vector.json");
+    fs::write(&vector_file, "[0.0, 2.0]").unwrap();
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        &id2,
+        "--model",
+        "m2",
+        "--file",
+        vector_file.to_str().unwrap(),
+    ]);
+    let stdout = assert_success(&out, "ai set-vec --file");
+    assert!(stdout.contains(&id2), "stdout: {stdout}");
+    let stored2 = db.get_embedding(&id2).unwrap().unwrap();
+    assert_eq!(stored2.model, "m2");
+    assert!((stored2.embedding[0]).abs() < 1e-5);
+    assert!((stored2.embedding[1] - 1.0).abs() < 1e-5);
+
+    // set-vec error paths.
+    let out = env.run(&["ai", "set-vec", "--entity", &id1, "--model", "m"]);
+    assert_failure(&out, "ai set-vec missing vector");
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        &id1,
+        "--model",
+        "m",
+        "--vec",
+        "[1.0, 0.0]",
+        "--file",
+        vector_file.to_str().unwrap(),
+    ]);
+    assert_failure(&out, "ai set-vec both vector sources");
+    let out = env.run(&[
+        "ai", "set-vec", "--entity", &id1, "--model", "m", "--vec", "not-json",
+    ]);
+    assert_failure(&out, "ai set-vec invalid json");
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        &id1,
+        "--model",
+        "m",
+        "--vec",
+        "[0.0, 0.0]",
+    ]);
+    assert_failure(&out, "ai set-vec zero vector");
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        &id1,
+        "--model",
+        "m",
+        "--file",
+        env.dir.join("missing-vector.json").to_str().unwrap(),
+    ]);
+    assert_failure(&out, "ai set-vec missing file");
+    let out = env.run(&[
+        "ai",
+        "set-vec",
+        "--entity",
+        "missing-entity",
+        "--model",
+        "m",
+        "--vec",
+        "[1.0, 0.0]",
+    ]);
+    assert_failure(&out, "ai set-vec missing entity");
+
+    let out = env.run(&["ai", "vec-search", "--vec", "[6.0, 8.0]", "--limit", "0"]);
+    let stdout = assert_success(&out, "ai vec-search --vec low clamp");
+    assert!(stdout.contains("limit: 1"), "stdout: {stdout}");
+    assert!(stdout.contains("backend: exact-cosine"), "stdout: {stdout}");
+    assert!(stdout.contains(&id1), "stdout: {stdout}");
+    assert!(!stdout.contains(&id2), "stdout: {stdout}");
+
+    let query_file = env.dir.join("query-vector.json");
+    fs::write(&query_file, "[0.0, 5.0]").unwrap();
+    let out = env.run(&[
+        "ai",
+        "vec-search",
+        "--file",
+        query_file.to_str().unwrap(),
+        "--limit",
+        "999",
+    ]);
+    let stdout = assert_success(&out, "ai vec-search --file high clamp");
     assert!(stdout.contains("limit: 200"), "stdout: {stdout}");
+    let id2_pos = stdout.find(&id2).expect("id2 result line");
+    let id1_pos = stdout.find(&id1).expect("id1 result line");
+    assert!(id2_pos < id1_pos, "stdout: {stdout}");
+
+    // vec-search error paths.
+    let out = env.run(&["ai", "vec-search", "--limit", "5"]);
+    assert_failure(&out, "ai vec-search missing vector");
+    let out = env.run(&[
+        "ai",
+        "vec-search",
+        "--vec",
+        "[1.0, 0.0]",
+        "--file",
+        query_file.to_str().unwrap(),
+    ]);
+    assert_failure(&out, "ai vec-search both vector sources");
+    let out = env.run(&["ai", "vec-search", "--vec", "not-json"]);
+    assert_failure(&out, "ai vec-search invalid json");
+    let out = env.run(&["ai", "vec-search", "--vec", "[0.0, 0.0]"]);
+    assert_failure(&out, "ai vec-search zero vector");
+    let out = env.run(&[
+        "ai",
+        "vec-search",
+        "--file",
+        env.dir.join("missing-query.json").to_str().unwrap(),
+    ]);
+    assert_failure(&out, "ai vec-search missing file");
 
     let out = env.run(&["ai", "clear", &id1]);
     assert_success(&out, "ai clear");
@@ -586,9 +716,9 @@ fn search_and_ai_commands_with_limit_clamping() {
     let out = env.run(&["search", "receipt"]);
     let stdout = assert_success(&out, "search after clear");
     assert!(!stdout.contains(&id1), "stdout: {stdout}");
-    let out = env.run(&["ai", "embed"]);
-    let stdout = assert_success(&out, "ai embed none pending");
-    assert!(stdout.contains("embedded_count: 0"), "stdout: {stdout}");
+    let out = env.run(&["ai", "pending"]);
+    let stdout = assert_success(&out, "ai pending after clear");
+    assert!(!stdout.contains(&id1), "stdout: {stdout}");
 
     let out = env.run(&["ai", "set", "missing-entity", "--description", "x"]);
     assert_failure(&out, "ai set missing entity");
@@ -597,8 +727,8 @@ fn search_and_ai_commands_with_limit_clamping() {
 #[test]
 fn gc_disabled_skips_all_deletions() {
     let env = CliEnv::new();
-    env.write_config(&env.base_config("127.0.0.1:0", false, 604_800, 604_800));
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    env.write_config(&env.base_config(false, 604_800, 604_800));
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
     db.create_tree("main").unwrap();
     let (_, _, _) = create_file_entity(
         &db,
@@ -617,7 +747,8 @@ fn gc_disabled_skips_all_deletions() {
     write_file(&staging_file, b"staged");
     set_mtime(&staging_file, old_time(120));
     let (entity_hash, entity_blob_path) = write_blob_file(&env.data_root, b"orphan-entity");
-    db.record_blob(&entity_hash, b"orphan-entity".len() as u64).unwrap();
+    db.record_blob(&entity_hash, b"orphan-entity".len() as u64)
+        .unwrap();
     set_mtime(&entity_blob_path, old_time(120));
     let old_at = Utc::now() - ChronoDuration::seconds(3600);
     let meta = file_meta(0o644, "2026-01-01T00:00:00Z");
@@ -640,18 +771,25 @@ fn gc_disabled_skips_all_deletions() {
     let stdout = assert_success(&out, "gc disabled");
     assert!(stdout.contains("skipped"), "stdout: {stdout}");
     assert!(stdout.contains("disabled"), "stdout: {stdout}");
+    assert!(
+        !env.data_root.join("views").exists(),
+        "disabled gc must not materialize views"
+    );
     assert!(orphan_blob_path.exists());
     assert!(entity_blob_path.exists());
     assert!(staging_file.exists());
     assert_eq!(db.list_orphan_entities().unwrap().len(), 1);
 
     // Global CLI override also disables GC even when the TOML enables it.
-    env.write_config(&env.base_config("127.0.0.1:0", true, 604_800, 604_800));
+    env.write_config(&env.base_config(true, 604_800, 604_800));
     let mut command = base_command();
-    command
-        .arg("--config")
-        .arg(&env.config_path)
-        .args(["--gc-enabled", "false", "gc", "--grace-secs", "0"]);
+    command.arg("--config").arg(&env.config_path).args([
+        "--gc-enabled",
+        "false",
+        "gc",
+        "--grace-secs",
+        "0",
+    ]);
     let out = command.output().unwrap();
     let stdout = assert_success(&out, "gc disabled via CLI override");
     assert!(stdout.contains("skipped"), "stdout: {stdout}");
@@ -662,7 +800,7 @@ fn gc_disabled_skips_all_deletions() {
 #[test]
 fn gc_dry_run_orphan_prune_and_staging_protection() {
     let env = CliEnv::new();
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
     db.create_tree("main").unwrap();
     let (_, _, active_blob_path) = create_file_entity(
         &db,
@@ -689,7 +827,8 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
     set_mtime(&staging_old, old_time(120));
 
     let (orphan_hash, orphan_entity_blob) = write_blob_file(&env.data_root, b"orphan-entity-blob");
-    db.record_blob(&orphan_hash, b"orphan-entity-blob".len() as u64).unwrap();
+    db.record_blob(&orphan_hash, b"orphan-entity-blob".len() as u64)
+        .unwrap();
     set_mtime(&orphan_entity_blob, old_time(120));
     let old_at = Utc::now() - ChronoDuration::seconds(3600);
     let meta = file_meta(0o644, "2026-01-01T00:00:00Z");
@@ -704,18 +843,49 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
     let old_rel = format!("blobs/{}", old_hash.blob_rel_path().display());
     let young_rel = format!("blobs/{}", young_hash.blob_rel_path().display());
     let orphan_entity_rel = format!("blobs/{}", orphan_hash.blob_rel_path().display());
-    let active_rel = format!("blobs/{}", BlobHash::sha256_from_bytes(b"active-blob").blob_rel_path().display());
+    let active_rel = format!(
+        "blobs/{}",
+        BlobHash::sha256_from_bytes(b"active-blob")
+            .blob_rel_path()
+            .display()
+    );
 
     // Dry run reports candidates without deleting anything; staging files
-    // within the configured grace period are protected.
+    // within the configured grace period are protected. The pre-GC
+    // materialize step also runs in dry-run mode and must not touch the disk.
     let out = env.run(&["gc", "--grace-secs", "0", "--dry-run"]);
     let stdout = assert_success(&out, "gc dry run");
     assert!(stdout.contains("dry_run=true"), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("would_delete: {old_rel}")), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("would_delete: {young_rel}")), "stdout: {stdout}");
-    assert!(stdout.contains("protected: staging/young.tmp"), "stdout: {stdout}");
-    assert!(stdout.contains("protected: staging/old.tmp"), "stdout: {stdout}");
-    assert!(!stdout.contains(&format!("deleted: {old_rel}")), "stdout: {stdout}");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=true linked=1 unchanged=0 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !env.data_root.join("views").exists(),
+        "gc --dry-run must not create views/ or projected links"
+    );
+    assert!(
+        stdout.contains(&format!("would_delete: {old_rel}")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("would_delete: {young_rel}")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("protected: staging/young.tmp"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("protected: staging/old.tmp"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !stdout.contains(&format!("deleted: {old_rel}")),
+        "stdout: {stdout}"
+    );
     assert!(old_orphan.exists());
     assert!(young_orphan.exists());
     assert!(staging_young.exists());
@@ -725,8 +895,14 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
     // blobs (default no --prune-orphans), and protected staging files.
     let out = env.run(&["gc", "--grace-secs", "0"]);
     let stdout = assert_success(&out, "gc real");
-    assert!(stdout.contains(&format!("deleted: {old_rel}")), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("deleted: {young_rel}")), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("deleted: {old_rel}")),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains(&format!("deleted: {young_rel}")),
+        "stdout: {stdout}"
+    );
     assert!(!old_orphan.exists());
     assert!(!young_orphan.exists());
     assert!(active_blob_path.exists());
@@ -734,7 +910,10 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
     assert!(staging_young.exists());
     assert!(staging_old.exists());
     assert_eq!(db.list_orphan_entities().unwrap().len(), 1);
-    assert!(stdout.contains(&active_rel) || stdout.contains("skipped="), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&active_rel) || stdout.contains("skipped="),
+        "stdout: {stdout}"
+    );
 
     // Dry-run orphan pruning reports eligibility but deletes nothing. The
     // global --orphan-grace-secs override feeds [gc].orphan_grace_secs.
@@ -767,20 +946,32 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
     ]);
     let stdout = assert_success(&out, "gc orphan prune");
     assert!(stdout.contains("pruned=1"), "stdout: {stdout}");
-    assert!(stdout.contains(&format!("deleted: {orphan_entity_rel}")), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("deleted: {orphan_entity_rel}")),
+        "stdout: {stdout}"
+    );
     assert!(db.get_entity(&orphan_entity.id).unwrap().is_none());
     assert!(!orphan_entity_blob.exists());
 
     // Global CLI override can reduce the staging grace period to zero.
     let mut command = base_command();
-    command
-        .arg("--config")
-        .arg(&env.config_path)
-        .args(["--staging-grace-secs", "0", "gc", "--grace-secs", "0"]);
+    command.arg("--config").arg(&env.config_path).args([
+        "--staging-grace-secs",
+        "0",
+        "gc",
+        "--grace-secs",
+        "0",
+    ]);
     let out = command.output().unwrap();
     let stdout = assert_success(&out, "gc staging override");
-    assert!(stdout.contains("deleted: staging/young.tmp"), "stdout: {stdout}");
-    assert!(stdout.contains("deleted: staging/old.tmp"), "stdout: {stdout}");
+    assert!(
+        stdout.contains("deleted: staging/young.tmp"),
+        "stdout: {stdout}"
+    );
+    assert!(
+        stdout.contains("deleted: staging/old.tmp"),
+        "stdout: {stdout}"
+    );
     assert!(!staging_young.exists());
     assert!(!staging_old.exists());
     assert!(active_blob_path.exists());
@@ -789,7 +980,7 @@ fn gc_dry_run_orphan_prune_and_staging_protection() {
 #[test]
 fn export_reflink_copy_fallback_symlink_and_empty_dirs() {
     let env = CliEnv::new();
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
     db.create_tree("main").unwrap();
     let (_, hello_hash, hello_blob) = create_file_entity(
         &db,
@@ -888,8 +1079,14 @@ fn export_reflink_copy_fallback_symlink_and_empty_dirs() {
         dest_sub.to_str().unwrap(),
     ]);
     assert_success(&out, "export subtree");
-    assert_eq!(fs::read(dest_sub.join("hello.txt")).unwrap(), b"hello export");
-    assert_eq!(fs::read(dest_sub.join("sub/deep.bin")).unwrap(), b"deep bytes");
+    assert_eq!(
+        fs::read(dest_sub.join("hello.txt")).unwrap(),
+        b"hello export"
+    );
+    assert_eq!(
+        fs::read(dest_sub.join("sub/deep.bin")).unwrap(),
+        b"deep bytes"
+    );
     assert_eq!(
         fs::read_link(dest_sub.join("link.txt")).unwrap(),
         PathBuf::from("hello.txt")
@@ -973,12 +1170,20 @@ fn export_reflink_copy_fallback_symlink_and_empty_dirs() {
         .sum();
     assert_eq!(versions_after, versions_before);
     assert_eq!(
-        fs::symlink_metadata(&hello_blob).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&hello_blob)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o444
     );
     assert_eq!(fs::read(&hello_blob).unwrap(), b"hello export");
     assert_eq!(
-        fs::symlink_metadata(&deep_blob).unwrap().permissions().mode() & 0o777,
+        fs::symlink_metadata(&deep_blob)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
         0o444
     );
     assert_eq!(hello_hash, BlobHash::sha256_from_bytes(b"hello export"));
@@ -987,7 +1192,7 @@ fn export_reflink_copy_fallback_symlink_and_empty_dirs() {
 #[test]
 fn export_refuses_writes_into_blob_store() {
     let env = CliEnv::new();
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
 
     // 1) Exporting straight into `data_root` with a symlink entry whose
     // virtual path collides with an existing blob must never unlink/replace
@@ -1185,9 +1390,7 @@ sqlite_path = "{}"
     command.current_dir(&default_cwd).arg("migrate");
     let out = command.output().unwrap();
     assert_success(&out, "migrate defaults");
-    assert!(default_cwd
-        .join("snowstor-data/snowstor.sqlite")
-        .exists());
+    assert!(default_cwd.join("snowstor-data/snowstor.sqlite").exists());
 
     // SNOWSTOR_CONFIG selects the TOML file; an explicit --config wins.
     let cfg_a = env.dir.join("cfg-a.toml");
@@ -1234,78 +1437,38 @@ sqlite_path = "{}"
 }
 
 #[test]
-fn serve_start_stop_health_and_no_storage_dirs_created() {
+fn serve_subcommand_and_http_bind_flag_are_rejected() {
     let env = CliEnv::new();
-    // Port 1 would require privileges; the CLI override to port 0 must win.
-    env.write_config(&env.base_config("127.0.0.1:1", true, 604_800, 604_800));
-    let mut child = base_command()
-        .arg("--config")
-        .arg(&env.config_path)
-        .args(["--http-bind", "127.0.0.1:0", "serve"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let stdout = child.stdout.take().unwrap();
-    let mut reader = BufReader::new(stdout);
-    let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
-    assert!(
-        line.contains("listening on http://"),
-        "unexpected serve line: {line:?}"
-    );
-    let address: SocketAddr = line
-        .split("http://")
-        .nth(1)
-        .unwrap()
-        .trim()
-        .parse()
-        .unwrap();
 
-    let mut stream = TcpStream::connect_timeout(&address, Duration::from_secs(5)).unwrap();
-    stream
-        .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
-    stream
-        .write_all(
-            format!(
-                "GET /v1/health HTTP/1.1\r\nHost: {}\r\nConnection: close\r\n\r\n",
-                address
-            )
-            .as_bytes(),
-        )
-        .unwrap();
-    let mut response = String::new();
-    stream.read_to_string(&mut response).unwrap();
-    assert!(response.starts_with("HTTP/1.1 200"), "response: {response}");
+    let out = env.run(&["serve"]);
+    assert_failure(&out, "removed serve subcommand");
+    let stderr = stderr_of(&out);
     assert!(
-        response.contains(r#""status":"degraded""#),
-        "response: {response}"
-    );
-    assert!(
-        response.contains(r#""schema_version":1"#),
-        "response: {response}"
-    );
-    assert!(
-        response.contains(r#""vec_backend":"deterministic-cosine""#),
-        "response: {response}"
-    );
-    assert!(
-        !env.data_root.join("blobs").exists(),
-        "serve must not create blobs/"
-    );
-    assert!(
-        !env.data_root.join("staging").exists(),
-        "serve must not create staging/"
+        stderr.contains("serve") || stderr.contains("unrecognized subcommand"),
+        "stderr: {stderr}"
     );
 
-    unsafe {
-        libc::kill(child.id() as libc::pid_t, libc::SIGINT);
-    }
-    let status = wait_for_child_exit(&mut child, Duration::from_secs(10));
-    assert!(status.success(), "serve should shut down cleanly: {status:?}");
-    assert!(!env.data_root.join("blobs").exists());
-    assert!(!env.data_root.join("staging").exists());
+    let out = env.run(&["--http-bind", "127.0.0.1:0", "migrate"]);
+    assert_failure(&out, "removed --http-bind flag");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("http-bind") || stderr.contains("unexpected argument"),
+        "stderr: {stderr}"
+    );
+}
+
+#[test]
+fn snowstor_http_bind_env_no_longer_affects_config() {
+    let env = CliEnv::new();
+
+    // An empty legacy bind value used to fail config validation; it is now
+    // completely ignored by the local-only configuration model.
+    let out = env.run_with_env(&["migrate"], &[("SNOWSTOR_HTTP_BIND", "")]);
+    let stdout = assert_success(&out, "migrate with empty SNOWSTOR_HTTP_BIND");
+    assert!(stdout.contains("schema_version:"), "stdout: {stdout}");
+
+    let out = env.run_with_env(&["migrate"], &[("SNOWSTOR_HTTP_BIND", "0.0.0.0:18080")]);
+    assert_success(&out, "migrate with SNOWSTOR_HTTP_BIND");
 }
 
 #[test]
@@ -1332,11 +1495,8 @@ sqlite_vec_path = "/nonexistent/snowstor-missing-vec0.so"
         stderr.contains("sqlite-vec") || stderr.contains("extension"),
         "stderr: {stderr}"
     );
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
-    assert_eq!(
-        db.vec_backend(),
-        snowstor_sidecar::VecBackend::DeterministicCosine
-    );
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    assert_eq!(db.vec_backend(), snowstor_db::VecBackend::ExactCosine);
 }
 
 #[test]
@@ -1380,8 +1540,973 @@ fn watch_subcommand_polls_and_stops_gracefully() {
     let status = wait_for_child_exit(&mut child, Duration::from_secs(10));
     assert!(status.success(), "watch should exit cleanly: {status:?}");
 
-    let db = SidecarDb::open(&env.sqlite_path).unwrap();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
     let entries = db.list_tree_entries("main").unwrap();
     assert_eq!(entries.len(), 1);
     assert_eq!(entries[0].virtual_path, "arrived.txt");
+
+    let view = env.data_root.join("views/main/arrived.txt");
+    assert_eq!(fs::read(&view).unwrap(), b"watch-cli-content");
+    let entity = db
+        .get_entity(entries[0].entity_id.as_deref().unwrap())
+        .unwrap()
+        .unwrap();
+    let blob = LocalFsBlobStore::new(&env.data_root)
+        .unwrap()
+        .resolve_path(entity.blob_hash.as_ref().unwrap());
+    assert_eq!(
+        fs::symlink_metadata(&view).unwrap().ino(),
+        fs::symlink_metadata(&blob).unwrap().ino()
+    );
+}
+
+#[test]
+fn materialize_incremental_hardlink_projection_and_cleanup() {
+    let env = CliEnv::new();
+    let out = env.run(&["migrate"]);
+    assert_success(&out, "materialize migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    db.create_tree("other").unwrap();
+
+    let (_, _, hello_blob_v1) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/hello.txt",
+        b"hello materialize v1",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    let (_, _, deep_blob) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/sub/deep.bin",
+        b"deep materialize",
+        0o600,
+        "2026-01-02T00:00:00Z",
+    );
+    let (top_entity_id, _, top_blob) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "top.txt",
+        b"top materialize",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    create_group_entity(&db, "main", "docs");
+    create_symlink_entity(&db, "main", "docs/link.txt", "hello.txt");
+    create_symlink_entity(&db, "main", "docs/dangling.txt", "missing-target");
+    let outside = env.dir.join("outside-target.txt");
+    write_file(&outside, b"outside sentinel");
+    create_symlink_entity(&db, "main", "escape.txt", outside.to_str().unwrap());
+    db.set_tree_entry("main", "empty", None).unwrap();
+
+    // Another tree must not be projected by `--tree main`.
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "other",
+        "other.txt",
+        b"other tree",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+
+    let views = env.data_root.join("views");
+    let main_view = views.join("main");
+    let out = env.run(&["materialize", "--tree", "main", "--dry-run"]);
+    let stdout = assert_success(&out, "initial materialize dry-run");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=true linked=3 unchanged=0 unlinked=0 dirs_created=3 dirs_removed=0 symlinks_updated=3"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !views.exists(),
+        "dry-run must not create views/ or any projected path"
+    );
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize --tree main");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=3 unchanged=0 unlinked=0 dirs_created=3 dirs_removed=0 symlinks_updated=3"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(
+        !views.join("other").exists(),
+        "unselected tree was projected"
+    );
+
+    // Files are hardlinks to blobs (same dev/ino), empty/group dirs are real
+    // directories, and symlinks are recreated without following targets.
+    let hello_view = main_view.join("docs/hello.txt");
+    assert_eq!(fs::read(&hello_view).unwrap(), b"hello materialize v1");
+    let hello_view_meta = fs::symlink_metadata(&hello_view).unwrap();
+    let hello_blob_meta = fs::symlink_metadata(&hello_blob_v1).unwrap();
+    assert_eq!(hello_view_meta.dev(), hello_blob_meta.dev());
+    assert_eq!(hello_view_meta.ino(), hello_blob_meta.ino());
+    assert_eq!(
+        fs::read(main_view.join("docs/sub/deep.bin")).unwrap(),
+        b"deep materialize"
+    );
+    assert_eq!(
+        fs::symlink_metadata(main_view.join("docs/sub/deep.bin"))
+            .unwrap()
+            .ino(),
+        fs::symlink_metadata(&deep_blob).unwrap().ino()
+    );
+    let docs_meta = fs::symlink_metadata(main_view.join("docs")).unwrap();
+    assert!(docs_meta.file_type().is_dir());
+    let empty_meta = fs::symlink_metadata(main_view.join("empty")).unwrap();
+    assert!(empty_meta.file_type().is_dir());
+    assert_eq!(fs::read_dir(main_view.join("empty")).unwrap().count(), 0);
+    let link_path = main_view.join("docs/link.txt");
+    assert!(fs::symlink_metadata(&link_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&link_path).unwrap(),
+        PathBuf::from("hello.txt")
+    );
+    let dangling_path = main_view.join("docs/dangling.txt");
+    assert!(fs::symlink_metadata(&dangling_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(
+        fs::read_link(&dangling_path).unwrap(),
+        PathBuf::from("missing-target")
+    );
+    let escape_path = main_view.join("escape.txt");
+    assert!(fs::symlink_metadata(&escape_path)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read_link(&escape_path).unwrap(), outside);
+    assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
+
+    // A second materialize run skips unchanged entries and preserves the same
+    // hardlink inode (no unlink/relink churn).
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize unchanged");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=9 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&hello_view).unwrap().ino(),
+        hello_blob_meta.ino()
+    );
+
+    // Content change: replace the file entity at the same virtual path.
+    let (_, _, hello_blob_v2) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/hello.txt",
+        b"hello materialize v2 changed",
+        0o644,
+        "2026-01-03T00:00:00Z",
+    );
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize content change");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=1 unchanged=8 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::read(&hello_view).unwrap(),
+        b"hello materialize v2 changed"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&hello_view).unwrap().ino(),
+        fs::symlink_metadata(&hello_blob_v2).unwrap().ino()
+    );
+
+    // Symlink target change updates the projected symlink atomically.
+    create_symlink_entity(&db, "main", "docs/link.txt", "escape.txt");
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize symlink retarget");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=8 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=1"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::read_link(&link_path).unwrap(),
+        PathBuf::from("escape.txt")
+    );
+
+    // Type change symlink -> directory.
+    db.set_tree_entry("main", "escape.txt", None).unwrap();
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize symlink to dir");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=8 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(fs::symlink_metadata(&escape_path)
+        .unwrap()
+        .file_type()
+        .is_dir());
+    assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
+
+    // Type change empty directory -> file (hardlinked to the existing top blob).
+    db.set_tree_entry("main", "empty", Some(&top_entity_id))
+        .unwrap();
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize dir to file");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=1 unchanged=8 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    let empty_as_file = main_view.join("empty");
+    assert_eq!(fs::read(&empty_as_file).unwrap(), b"top materialize");
+    assert_eq!(
+        fs::symlink_metadata(&empty_as_file).unwrap().ino(),
+        fs::symlink_metadata(&top_blob).unwrap().ino()
+    );
+
+    // Add a valid empty directory that stale cleanup must preserve.
+    db.set_tree_entry("main", "keep-empty", None).unwrap();
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize add empty dir");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=9 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+
+    // Remove a file (and its implicit now-empty parent), a stale symlink, and
+    // a stale directory. The valid empty directory must survive.
+    db.remove_tree_entry("main", "docs/sub/deep.bin").unwrap();
+    db.remove_tree_entry("main", "docs/dangling.txt").unwrap();
+    db.remove_tree_entry("main", "escape.txt").unwrap();
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize stale cleanup");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=6 unlinked=2 dirs_created=0 dirs_removed=2 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!main_view.join("docs/sub").exists());
+    assert!(!main_view.join("docs/dangling.txt").exists());
+    assert!(!main_view.join("escape.txt").exists());
+    assert!(main_view.join("keep-empty").is_dir());
+    assert_eq!(
+        fs::read_dir(main_view.join("keep-empty")).unwrap().count(),
+        0
+    );
+    assert!(empty_as_file.is_file());
+
+    // Dry-run computes identical statistics without creating/removing anything.
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "dry.txt",
+        b"dry run file",
+        0o644,
+        "2026-01-04T00:00:00Z",
+    );
+    db.remove_tree_entry("main", "top.txt").unwrap();
+    let top_view = main_view.join("top.txt");
+    let top_view_ino = fs::symlink_metadata(&top_view).unwrap().ino();
+    let out = env.run(&["materialize", "--tree", "main", "--dry-run"]);
+    let stdout = assert_success(&out, "materialize dry-run");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=true linked=1 unchanged=5 unlinked=1 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!main_view.join("dry.txt").exists());
+    assert_eq!(fs::read(&top_view).unwrap(), b"top materialize");
+    assert_eq!(fs::symlink_metadata(&top_view).unwrap().ino(), top_view_ino);
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize apply dry-run diff");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=1 unchanged=5 unlinked=1 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::read(main_view.join("dry.txt")).unwrap(),
+        b"dry run file"
+    );
+    assert!(!top_view.exists());
+
+    let out = env.run(&["materialize", "--tree", "does-not-exist"]);
+    assert_failure(&out, "materialize missing tree");
+    assert!(
+        stderr_of(&out).contains("tree not found"),
+        "stderr: {}",
+        stderr_of(&out)
+    );
+}
+
+#[test]
+fn materialize_all_cleans_deleted_trees_without_following_symlinks() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "deleted-tree migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    db.create_tree("gone").unwrap();
+    db.create_tree("linkgone").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "keep.txt",
+        b"keep me",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "gone",
+        "sub/file.txt",
+        b"gone file",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    let outside_target = env.dir.join("outside-file.txt");
+    write_file(&outside_target, b"outside file");
+    create_symlink_entity(&db, "gone", "sub/escape", outside_target.to_str().unwrap());
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "linkgone",
+        "x.txt",
+        b"linkgone file",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+
+    let out = env.run(&["materialize"]);
+    assert_success(&out, "materialize all initial");
+    let views = env.data_root.join("views");
+    assert!(views.join("gone/sub/file.txt").is_file());
+    assert!(views.join("linkgone/x.txt").is_file());
+
+    // Delete the trees from SQLite (tree_entries cascade) and turn one deleted
+    // tree's view into a symlink to an outside directory.
+    db.with_raw_connection(|conn| {
+        conn.execute_batch(
+            "DELETE FROM trees WHERE name = 'gone';
+             DELETE FROM trees WHERE name = 'linkgone';",
+        )
+    })
+    .unwrap();
+    let outside_dir = env.dir.join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let outside_sentinel = outside_dir.join("sentinel.txt");
+    write_file(&outside_sentinel, b"outside sentinel");
+    let linkgone_view = views.join("linkgone");
+    fs::remove_dir_all(&linkgone_view).unwrap();
+    symlink(&outside_dir, &linkgone_view).unwrap();
+
+    // Invalid tree names under views/ are left untouched.
+    let invalid_view = views.join("BadName");
+    fs::create_dir_all(&invalid_view).unwrap();
+    write_file(&invalid_view.join("keep.txt"), b"invalid-name sentinel");
+
+    // `--tree main` must only touch main and leave deleted-tree residues.
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_success(&out, "materialize --tree main isolation");
+    assert!(views.join("gone/sub/file.txt").exists());
+    assert!(fs::symlink_metadata(&linkgone_view)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert_eq!(fs::read(&outside_sentinel).unwrap(), b"outside sentinel");
+
+    // Full materialize removes deleted trees, unlinking symlinks instead of
+    // following them and skipping invalid names.
+    let out = env.run(&["materialize"]);
+    let stdout = assert_success(&out, "materialize all cleanup");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=1 unlinked=3 dirs_created=0 dirs_removed=2 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!views.join("gone").exists());
+    assert!(!linkgone_view.exists());
+    assert!(views.join("main/keep.txt").is_file());
+    assert_eq!(fs::read(&outside_sentinel).unwrap(), b"outside sentinel");
+    assert_eq!(fs::read(&outside_target).unwrap(), b"outside file");
+    assert!(invalid_view.join("keep.txt").is_file());
+}
+
+#[test]
+fn materialize_cleans_stale_entry_with_backslash_name() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "backslash cleanup migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "keep.txt",
+        b"keep content",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+
+    let main_view = env.data_root.join("views/main");
+    fs::create_dir_all(&main_view).unwrap();
+    // A backslash is invalid in a virtual path, but stale on-disk entries with
+    // such names must still be cleaned instead of blocking materialization.
+    let stale = main_view.join("bad\\name.txt");
+    write_file(&stale, b"stale backslash content");
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "materialize with stale backslash entry");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=1 unchanged=0 unlinked=1 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(!stale.exists(), "stale backslash entry must be removed");
+    assert_eq!(
+        fs::read(main_view.join("keep.txt")).unwrap(),
+        b"keep content"
+    );
+}
+
+#[test]
+fn materialize_rejects_path_traversal_and_symlinked_parents() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "path-safety migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    let tree = db.create_tree("main").unwrap();
+
+    // A traversal entry injected directly into SQLite must be rejected before
+    // any projection path is created.
+    db.with_raw_connection(|conn| {
+        conn.execute_batch(&format!(
+            "INSERT INTO tree_entries (tree_id, virtual_path, entity_id, updated_at)
+             VALUES ({}, '../escape', NULL, '2026-01-01T00:00:00Z');",
+            tree.id
+        ))
+    })
+    .unwrap();
+    let views = env.data_root.join("views");
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_failure(&out, "materialize traversal virtual path");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("invalid virtual path") || stderr.contains("materialize"),
+        "stderr: {stderr}"
+    );
+    assert!(!views.join("main").exists());
+    assert!(!env.dir.join("escape").exists());
+
+    db.with_raw_connection(|conn| {
+        conn.execute_batch("DELETE FROM tree_entries WHERE virtual_path = '../escape';")
+    })
+    .unwrap();
+
+    // A symlinked parent inside views/{tree} must never be followed.
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/hello.txt",
+        b"hello safety",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    let main_view = views.join("main");
+    fs::create_dir_all(&main_view).unwrap();
+    let outside_dir = env.dir.join("outside-dir");
+    fs::create_dir_all(&outside_dir).unwrap();
+    let sentinel = outside_dir.join("sentinel.txt");
+    write_file(&sentinel, b"untouched");
+    let symlinked_parent = main_view.join("docs");
+    symlink(&outside_dir, &symlinked_parent).unwrap();
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_failure(&out, "materialize symlinked parent");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("symlink") || stderr.contains("materialize"),
+        "stderr: {stderr}"
+    );
+    assert!(!outside_dir.join("hello.txt").exists());
+    assert_eq!(fs::read(&sentinel).unwrap(), b"untouched");
+    assert_eq!(fs::read_link(&symlinked_parent).unwrap(), outside_dir);
+}
+
+#[test]
+fn materialize_file_expected_fails_closed_on_non_empty_directory() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "file conflict migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "blocked",
+        b"file-content",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+
+    let blocked = env.data_root.join("views/main/blocked");
+    write_file(&blocked.join("sentinel.txt"), b"keep file sentinel");
+    write_file(
+        &blocked.join("nested/keep.txt"),
+        b"keep nested file sentinel",
+    );
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_failure(&out, "materialize file over non-empty directory");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("not empty") && stderr.contains("fail-closed"),
+        "stderr: {stderr}"
+    );
+    assert!(fs::symlink_metadata(&blocked).unwrap().file_type().is_dir());
+    assert_eq!(
+        fs::read(blocked.join("sentinel.txt")).unwrap(),
+        b"keep file sentinel"
+    );
+    assert_eq!(
+        fs::read(blocked.join("nested/keep.txt")).unwrap(),
+        b"keep nested file sentinel"
+    );
+}
+
+#[test]
+fn materialize_symlink_expected_fails_closed_on_non_empty_directory() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "symlink conflict migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    create_symlink_entity(&db, "main", "blocked", "target.txt");
+
+    let blocked = env.data_root.join("views/main/blocked");
+    write_file(&blocked.join("sentinel.txt"), b"keep file sentinel");
+    write_file(
+        &blocked.join("nested/keep.txt"),
+        b"keep nested file sentinel",
+    );
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_failure(&out, "materialize symlink over non-empty directory");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("not empty") && stderr.contains("fail-closed"),
+        "stderr: {stderr}"
+    );
+    assert!(fs::symlink_metadata(&blocked).unwrap().file_type().is_dir());
+    assert_eq!(
+        fs::read(blocked.join("sentinel.txt")).unwrap(),
+        b"keep file sentinel"
+    );
+    assert_eq!(
+        fs::read(blocked.join("nested/keep.txt")).unwrap(),
+        b"keep nested file sentinel"
+    );
+}
+
+#[test]
+fn materialize_replaces_regular_file_with_directory_containing_child() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "file-to-dir migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs",
+        b"old docs file",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    db.remove_tree_entry("main", "docs").unwrap();
+    let (_, _, readme_blob) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/readme.txt",
+        b"readme content",
+        0o644,
+        "2026-01-02T00:00:00Z",
+    );
+
+    let main_view = env.data_root.join("views/main");
+    let docs_view = main_view.join("docs");
+    write_file(&docs_view, b"on-disk file content");
+    let docs_before = fs::symlink_metadata(&docs_view).unwrap();
+    assert!(docs_before.file_type().is_file());
+
+    let expected_stats =
+        "linked=1 unchanged=0 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0";
+    let out = env.run(&["materialize", "--tree", "main", "--dry-run"]);
+    let stdout = assert_success(&out, "file-to-dir dry-run");
+    assert!(
+        stdout.contains(&format!("materialize dry_run=true {expected_stats}")),
+        "stdout: {stdout}"
+    );
+    let docs_after_dry = fs::symlink_metadata(&docs_view).unwrap();
+    assert!(docs_after_dry.file_type().is_file());
+    assert_eq!(docs_after_dry.ino(), docs_before.ino());
+    assert_eq!(fs::read(&docs_view).unwrap(), b"on-disk file content");
+    assert!(!docs_view.join("readme.txt").exists());
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "file-to-dir apply");
+    assert!(
+        stdout.contains(&format!("materialize dry_run=false {expected_stats}")),
+        "stdout: {stdout}"
+    );
+    assert!(fs::symlink_metadata(&docs_view)
+        .unwrap()
+        .file_type()
+        .is_dir());
+    let readme_view = docs_view.join("readme.txt");
+    assert_eq!(fs::read(&readme_view).unwrap(), b"readme content");
+    let readme_meta = fs::symlink_metadata(&readme_view).unwrap();
+    let blob_meta = fs::symlink_metadata(&readme_blob).unwrap();
+    assert_eq!(readme_meta.dev(), blob_meta.dev());
+    assert_eq!(readme_meta.ino(), blob_meta.ino());
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    let stdout = assert_success(&out, "file-to-dir idempotent");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=2 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert_eq!(
+        fs::symlink_metadata(&readme_view).unwrap().ino(),
+        blob_meta.ino()
+    );
+}
+
+#[test]
+fn materialize_fails_closed_on_symlinked_parent_and_preserves_outside_sentinels() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "symlink parent migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "docs/keep.txt",
+        b"projected",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+
+    let outside = env.dir.join("outside-dir");
+    write_file(&outside.join("sentinel.txt"), b"outside file sentinel");
+    write_file(
+        &outside.join("sentinel-dir/keep.txt"),
+        b"outside dir sentinel",
+    );
+    let main_view = env.data_root.join("views/main");
+    fs::create_dir_all(&main_view).unwrap();
+    let symlinked_parent = main_view.join("docs");
+    symlink(&outside, &symlinked_parent).unwrap();
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_failure(&out, "materialize with symlinked parent");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("symlink") || stderr.contains("fail-closed"),
+        "stderr: {stderr}"
+    );
+    assert!(!outside.join("keep.txt").exists());
+    assert_eq!(
+        fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"outside file sentinel"
+    );
+    assert_eq!(
+        fs::read(outside.join("sentinel-dir/keep.txt")).unwrap(),
+        b"outside dir sentinel"
+    );
+    assert_eq!(fs::read_link(&symlinked_parent).unwrap(), outside);
+}
+
+#[test]
+fn materialize_all_deleted_tree_cleanup_does_not_follow_symlinked_parent() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "deleted symlink parent migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    db.create_tree("gone").unwrap();
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "keep.txt",
+        b"keep me",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    create_file_entity(
+        &db,
+        &env.data_root,
+        "gone",
+        "sub/file.txt",
+        b"gone file",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    assert_success(&env.run(&["materialize"]), "deleted symlink parent setup");
+
+    db.with_raw_connection(|conn| conn.execute_batch("DELETE FROM trees WHERE name = 'gone';"))
+        .unwrap();
+    let views = env.data_root.join("views");
+    let gone_view = views.join("gone");
+    fs::remove_dir_all(gone_view.join("sub")).unwrap();
+    let outside = env.dir.join("outside-dir");
+    write_file(&outside.join("sentinel.txt"), b"outside file sentinel");
+    write_file(
+        &outside.join("sentinel-dir/keep.txt"),
+        b"outside dir sentinel",
+    );
+    symlink(&outside, gone_view.join("sub")).unwrap();
+
+    let out = env.run(&["materialize"]);
+    assert_success(&out, "deleted tree cleanup with symlinked parent");
+    assert!(!gone_view.exists());
+    assert_eq!(
+        fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"outside file sentinel"
+    );
+    assert_eq!(
+        fs::read(outside.join("sentinel-dir/keep.txt")).unwrap(),
+        b"outside dir sentinel"
+    );
+    assert!(outside.join("sentinel-dir").is_dir());
+    assert!(views.join("main/keep.txt").is_file());
+}
+
+#[test]
+fn materialize_all_fails_closed_when_views_root_is_symlink() {
+    let env = CliEnv::new();
+    assert_success(&env.run(&["migrate"]), "views root symlink migrate");
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    let outside = env.dir.join("outside-views");
+    write_file(&outside.join("sentinel.txt"), b"outside file sentinel");
+    write_file(
+        &outside.join("sentinel-dir/keep.txt"),
+        b"outside dir sentinel",
+    );
+    let views = env.data_root.join("views");
+    symlink(&outside, &views).unwrap();
+
+    let out = env.run(&["materialize"]);
+    assert_failure(&out, "materialize with symlinked views root");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("symlink") && stderr.contains("views root"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"outside file sentinel"
+    );
+    assert_eq!(
+        fs::read(outside.join("sentinel-dir/keep.txt")).unwrap(),
+        b"outside dir sentinel"
+    );
+    assert!(fs::symlink_metadata(&views)
+        .unwrap()
+        .file_type()
+        .is_symlink());
+}
+
+#[test]
+fn gc_materializes_views_before_deleting_blobs() {
+    let env = CliEnv::new();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    let (_, _, active_blob) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "active.txt",
+        b"gc active blob",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    let stale_entity_id = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "stale.txt",
+        b"gc stale blob",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    )
+    .0;
+    set_mtime(&active_blob, old_time(120));
+
+    let out = env.run(&["materialize", "--tree", "main"]);
+    assert_success(&out, "gc setup materialize");
+    let views = env.data_root.join("views/main");
+    let stale_view = views.join("stale.txt");
+    let active_view = views.join("active.txt");
+    let stale_blob = LocalFsBlobStore::new(&env.data_root).unwrap().resolve_path(
+        &db.get_entity(&stale_entity_id)
+            .unwrap()
+            .unwrap()
+            .blob_hash
+            .unwrap(),
+    );
+    set_mtime(&stale_blob, old_time(120));
+    assert!(stale_view.exists());
+    assert_eq!(
+        fs::symlink_metadata(&stale_view).unwrap().ino(),
+        fs::symlink_metadata(&stale_blob).unwrap().ino()
+    );
+
+    // Removing the only tree entry leaves the entity orphaned; with
+    // --prune-orphans GC also deletes its blob after cleaning the stale view.
+    db.remove_tree_entry("main", "stale.txt").unwrap();
+    db.with_raw_connection(|conn| {
+        conn.execute_batch(&format!(
+            "UPDATE entities SET created_at = '1970-01-01T00:00:00Z' WHERE id = '{}';",
+            stale_entity_id
+        ))
+    })
+    .unwrap();
+    let stale_rel = format!(
+        "blobs/{}",
+        db.get_entity(&stale_entity_id)
+            .unwrap()
+            .unwrap()
+            .blob_hash
+            .unwrap()
+            .blob_rel_path()
+            .display()
+    );
+
+    let out = env.run(&[
+        "gc",
+        "--prune-orphans",
+        "--orphan-grace-secs",
+        "0",
+        "--grace-secs",
+        "0",
+    ]);
+    let stdout = assert_success(&out, "gc with pre-materialize");
+    assert!(
+        stdout.contains(
+            "materialize dry_run=false linked=0 unchanged=1 unlinked=1 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {stdout}"
+    );
+    assert!(stdout.contains("pruned=1"), "stdout: {stdout}");
+    assert!(
+        stdout.contains(&format!("deleted: {stale_rel}")),
+        "stdout: {stdout}"
+    );
+    assert!(!stale_view.exists(), "stale views hardlink must be removed");
+    assert!(!stale_blob.exists(), "orphan blob must be deleted");
+    assert!(active_view.is_file());
+    assert!(active_blob.is_file());
+    assert_eq!(
+        fs::symlink_metadata(&active_view).unwrap().ino(),
+        fs::symlink_metadata(&active_blob).unwrap().ino()
+    );
+}
+
+#[test]
+fn gc_aborts_when_pre_materialize_fails() {
+    let env = CliEnv::new();
+    let db = MetaDb::open(&env.sqlite_path).unwrap();
+    db.create_tree("main").unwrap();
+    db.create_tree("broken").unwrap();
+    let (_, _, active_blob) = create_file_entity(
+        &db,
+        &env.data_root,
+        "main",
+        "active.txt",
+        b"gc failure active",
+        0o644,
+        "2026-01-01T00:00:00Z",
+    );
+    set_mtime(&active_blob, old_time(120));
+
+    let (orphan_hash, orphan_blob) = write_blob_file(&env.data_root, b"gc failure orphan");
+    db.record_blob(&orphan_hash, b"gc failure orphan".len() as u64)
+        .unwrap();
+    set_mtime(&orphan_blob, old_time(120));
+    let old_at = Utc::now() - ChronoDuration::seconds(3600);
+    let meta = file_meta(0o644, "2026-01-01T00:00:00Z");
+    db.create_entity_at(
+        NewEntityInput::from_meta(EntityKind::File, &meta, Some(orphan_hash)).unwrap(),
+        old_at,
+    )
+    .unwrap();
+
+    let views = env.data_root.join("views");
+    fs::create_dir_all(&views).unwrap();
+    let outside = env.dir.join("outside-view");
+    fs::create_dir_all(&outside).unwrap();
+    let sentinel = outside.join("sentinel.txt");
+    write_file(&sentinel, b"outside untouched");
+    symlink(&outside, views.join("broken")).unwrap();
+
+    let out = env.run(&[
+        "gc",
+        "--prune-orphans",
+        "--orphan-grace-secs",
+        "0",
+        "--grace-secs",
+        "0",
+    ]);
+    assert_failure(&out, "gc pre-materialize failure");
+    let stderr = stderr_of(&out);
+    assert!(
+        stderr.contains("materialize") || stderr.contains("symlink"),
+        "stderr: {stderr}"
+    );
+    assert!(
+        orphan_blob.exists(),
+        "gc must not delete blobs after materialize failure"
+    );
+    assert!(active_blob.exists());
+    assert_eq!(db.list_orphan_entities().unwrap().len(), 1);
+    assert_eq!(fs::read(&sentinel).unwrap(), b"outside untouched");
+    assert!(fs::symlink_metadata(views.join("broken"))
+        .unwrap()
+        .file_type()
+        .is_symlink());
+    assert!(!views.join("main").exists());
 }

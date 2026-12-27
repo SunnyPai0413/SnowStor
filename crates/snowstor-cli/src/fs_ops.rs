@@ -1,7 +1,7 @@
 //! Read-only local export helpers for the SnowStor CLI.
 //!
 //! `export_tree` resolves a tree (or a subtree rooted at `--virtual-path`)
-//! from the authoritative SQLite sidecar, copies each file blob through
+//! from the authoritative SQLite catalog database, copies each file blob through
 //! [`LocalFsBlobStore::export_to_path`] (reflink-first with streaming-copy
 //! fallback), restores symlinks from `meta_json.symlink_target` without
 //! following them, and recreates empty directories represented by
@@ -25,7 +25,7 @@ use std::path::{Component, Path, PathBuf};
 use anyhow::{anyhow, bail, Context, Result};
 use chrono::{DateTime, Utc};
 use snowstor_core::{validate_tree_name, validate_virtual_path, BlobHash, EntityKind, EntityMeta};
-use snowstor_sidecar::{SidecarDb, TreeEntryRecord};
+use snowstor_db::{MetaDb, TreeEntryRecord};
 use snowstor_storage::LocalFsBlobStore;
 
 /// Counters produced by one `snow export` run.
@@ -143,9 +143,8 @@ impl ExportGuard {
                                     Component::ParentDir => {
                                         link_components.push(ResolveComponent::ParentDir)
                                     }
-                                    Component::Normal(link_name) => link_components.push(
-                                        ResolveComponent::Normal(link_name.to_os_string()),
-                                    ),
+                                    Component::Normal(link_name) => link_components
+                                        .push(ResolveComponent::Normal(link_name.to_os_string())),
                                 }
                             }
                             for link_component in link_components.into_iter().rev() {
@@ -160,7 +159,10 @@ impl ExportGuard {
                         }
                         Err(err) => {
                             return Err(err).with_context(|| {
-                                format!("failed to inspect destination path {}", candidate.display())
+                                format!(
+                                    "failed to inspect destination path {}",
+                                    candidate.display()
+                                )
                             })
                         }
                     }
@@ -274,13 +276,15 @@ impl ExportGuard {
                     .with_context(|| format!("failed to replace directory {}", path.display()))?;
             }
             Ok(_) => {
-                fs::remove_file(path)
-                    .with_context(|| format!("failed to replace existing path {}", path.display()))?;
+                fs::remove_file(path).with_context(|| {
+                    format!("failed to replace existing path {}", path.display())
+                })?;
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {}
             Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("failed to stat destination path {}", path.display()));
+                return Err(err).with_context(|| {
+                    format!("failed to stat destination path {}", path.display())
+                });
             }
         }
         symlink(link_target, path).with_context(|| {
@@ -293,19 +297,17 @@ impl ExportGuard {
     }
 }
 
-fn resolve_entry(db: &SidecarDb, entry: &TreeEntryRecord) -> Result<ResolvedEntry> {
+fn resolve_entry(db: &MetaDb, entry: &TreeEntryRecord) -> Result<ResolvedEntry> {
     let Some(entity_id) = entry.entity_id.as_deref() else {
         return Ok(ResolvedEntry::EmptyDir);
     };
-    let entity = db
-        .get_entity(entity_id)?
-        .ok_or_else(|| {
-            anyhow!(
-                "tree entry {} references missing entity {}",
-                entry.virtual_path,
-                entity_id
-            )
-        })?;
+    let entity = db.get_entity(entity_id)?.ok_or_else(|| {
+        anyhow!(
+            "tree entry {} references missing entity {}",
+            entry.virtual_path,
+            entity_id
+        )
+    })?;
     match entity.kind {
         EntityKind::Group => Ok(ResolvedEntry::Dir),
         EntityKind::File => {
@@ -336,7 +338,7 @@ fn resolve_entry(db: &SidecarDb, entry: &TreeEntryRecord) -> Result<ResolvedEntr
 
 /// Export a whole tree or a subtree rooted at `virtual_path` into `dest`.
 pub async fn export_tree(
-    db: &SidecarDb,
+    db: &MetaDb,
     store: &LocalFsBlobStore,
     tree: &str,
     virtual_path: Option<&str>,
@@ -389,8 +391,7 @@ pub async fn export_tree(
             Some(prefix) => {
                 if entry.virtual_path == *prefix {
                     String::new()
-                } else if let Some(rest) = entry.virtual_path.strip_prefix(&format!("{prefix}/"))
-                {
+                } else if let Some(rest) = entry.virtual_path.strip_prefix(&format!("{prefix}/")) {
                     rest.to_string()
                 } else {
                     continue;
@@ -481,7 +482,9 @@ async fn export_leaf(
             apply_file_metadata(&resolved_target, &meta)?;
             report.files_written += 1;
         }
-        ResolvedEntry::Symlink { target: link_target } => {
+        ResolvedEntry::Symlink {
+            target: link_target,
+        } => {
             let resolved_target = guard.prepare_leaf_parent(target)?;
             guard.create_symlink_replacing(&resolved_target, &link_target)?;
             report.symlinks_created += 1;

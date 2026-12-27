@@ -148,6 +148,7 @@ mod tests {
             "a",
             "0",
             "inbox",
+            "v1",
             "my-tree_1.2",
             "a.b",
             "a_b",
@@ -160,6 +161,15 @@ mod tests {
                 "expected valid tree name: {valid:?}"
             );
         }
+    }
+
+    #[test]
+    fn v1_is_a_regular_tree_name() {
+        assert_eq!(validate_tree_name("v1"), Ok(()));
+        let name = TreeName::parse("v1").unwrap();
+        assert_eq!(name.as_str(), "v1");
+        assert_eq!(name.to_string(), "v1");
+        assert_eq!("v1".parse::<TreeName>().unwrap(), name);
     }
 
     #[test]

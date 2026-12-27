@@ -1,8 +1,11 @@
 [package]
-name = "snowstor-sidecar"
+name = "snowstor-db"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+
+[features]
+test-util = []
 
 [dependencies]
 chrono.workspace = true
@@ -14,4 +17,5 @@ thiserror.workspace = true
 tracing.workspace = true
 
 [dev-dependencies]
+snowstor-db = { path = ".", features = ["test-util"] }
 tempfile.workspace = true
