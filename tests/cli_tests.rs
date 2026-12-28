@@ -1,7 +1,7 @@
 mod common;
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 use common::*;
@@ -196,10 +196,10 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
     env.file_entity("main", "docs", b"old docs file", 0o644);
+    env.ok(&["materialize", "--tree", "main"]);
     env.db.remove_tree_entry("main", "docs").unwrap();
     let (_, _, readme_blob) = env.file_entity("main", "docs/readme.txt", b"readme content", 0o644);
     let docs_view = env.view_path("main", "docs");
-    write_file(&docs_view, b"on-disk file content");
     let before = ino_of(&docs_view);
     let expected =
         "linked=1 unchanged=0 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0";
@@ -209,7 +209,7 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
         "stdout: {dry}"
     );
     assert_eq!(ino_of(&docs_view), before);
-    assert_eq!(fs::read(&docs_view).unwrap(), b"on-disk file content");
+    assert_eq!(fs::read(&docs_view).unwrap(), b"old docs file");
     let apply = env.ok(&["materialize", "--tree", "main"]);
     assert!(
         apply.contains(&format!("materialize dry_run=false {expected}")),
@@ -276,6 +276,42 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
             b"keep nested sentinel"
         );
     }
+}
+
+#[test]
+fn materialize_rejects_replacing_or_removing_unmanaged_file() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let blocked = env.view_path("main", "blocked");
+    write_file(&blocked, b"keep me");
+    assert_eq!(fs::symlink_metadata(&blocked).unwrap().nlink(), 1);
+    let before = ino_of(&blocked);
+    let assert_preserved = || {
+        for args in [
+            &["materialize", "--tree", "main", "--dry-run"][..],
+            &["materialize", "--tree", "main"],
+        ] {
+            let err = env.fail(args);
+            assert!(
+                err.contains("existing unmanaged entry at blocked (fail-closed)"),
+                "stderr: {err}"
+            );
+            assert_eq!(ino_of(&blocked), before);
+            assert_eq!(fs::read(&blocked).unwrap(), b"keep me");
+        }
+    };
+
+    env.db.mount_tree_entry("main", "blocked", None).unwrap();
+    assert_preserved();
+    env.file_entity("main", "blocked", b"replacement", 0o644);
+    assert_preserved();
+    env.symlink_entity("main", "blocked", "target.txt");
+    assert_preserved();
+    // 活跃树中不再期望的条目也不能直接清理。
+    env.db.remove_tree_entry("main", "blocked").unwrap();
+    assert_preserved();
+    env.file_entity("main", "blocked/child.txt", b"child", 0o644);
+    assert_preserved();
 }
 
 #[test]

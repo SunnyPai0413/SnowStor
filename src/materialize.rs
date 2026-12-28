@@ -3,7 +3,7 @@
 //! - 会改哪里：只增删改 `<data_root>/views/` 下的目录、硬链接和软链接。
 //! - 绝不会碰什么：绝不写 SQLite，绝不改删 `blobs/` 和用户源目录；
 //!   `views/` 与 `blobs/` 跨盘（EXDEV）一律报错绝不降级复制；视图根、树根或父路径是软链一律 fail-closed；
-//!   遇到塞有未托管普通文件（`nlink <= 1`）的非空目录冲突绝不硬删。
+//!   活跃树内的未托管条目（如 `nlink <= 1` 的独立文件）绝不覆盖或清理。
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
@@ -324,6 +324,12 @@ fn plan_tree(
                 bail!("parent path {} is a symlink (fail-closed)", &path[..i]);
             }
         }
+        if let Some(entry) = disk.get(path) {
+            ensure!(
+                is_managed_entry(entry, store_dev),
+                "existing unmanaged entry at {path} (fail-closed)"
+            );
+        }
         if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
             if matches!(disk.get(path), Some(DiskEntry::Dir)) {
                 report.unchanged += 1;
@@ -374,6 +380,10 @@ fn plan_tree(
         .collect();
     stale.sort_by(|(l, _), (r, _)| path_depth(r).cmp(&path_depth(l)).then_with(|| r.cmp(l)));
     for (path, entry) in stale {
+        ensure!(
+            is_managed_entry(entry, store_dev),
+            "existing unmanaged entry at {path} (fail-closed)"
+        );
         let is_dir = matches!(entry, DiskEntry::Dir);
         if is_dir {
             report.dirs_removed += 1;
