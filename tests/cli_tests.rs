@@ -279,7 +279,7 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
 }
 
 #[test]
-fn materialize_rejects_traversal_and_symlinked_parents() {
+fn materialize_rejects_traversal_and_replaces_symlinked_parents() {
     let env = Env::new();
     let tree = env.db.create_tree("main").unwrap();
     sql_exec(
@@ -308,17 +308,17 @@ fn materialize_rejects_traversal_and_symlinked_parents() {
     fs::create_dir_all(&main_view).unwrap();
     let parent_link = main_view.join("docs");
     env.make_symlink(&parent_link, &outside);
-    let err = env.fail(&["materialize", "--tree", "main"]);
-    assert!(
-        err.contains("symlink") || err.contains("fail-closed"),
-        "stderr: {err}"
+    env.ok(&["materialize", "--tree", "main"]);
+    assert!(fs::symlink_metadata(&parent_link).unwrap().is_dir());
+    assert_eq!(
+        fs::read(parent_link.join("hello.txt")).unwrap(),
+        b"hello safety"
     );
     assert!(!outside.join("hello.txt").exists());
     assert_eq!(
         fs::read(outside.join("sentinel.txt")).unwrap(),
         b"untouched"
     );
-    assert_eq!(fs::read_link(&parent_link).unwrap(), outside);
 }
 
 #[test]
@@ -345,32 +345,93 @@ fn materialize_rejects_invalid_tree_name_in_db_without_mutation() {
 }
 
 #[test]
-fn materialize_fails_closed_when_expected_directory_is_symlink() {
+fn materialize_replaces_leaf_symlink_with_directory_and_allows_gc() {
     let env = Env::new();
-    env.db.create_tree("main").unwrap();
-    env.db.mount_tree_entry("main", "dir", None).unwrap();
     let outside = env.root().join("outside-dir");
     write_file(&outside.join("sentinel.txt"), b"untouched");
-    let main_view = env.data_root().join("views/main");
-    fs::create_dir_all(&main_view).unwrap();
-    let dir_link = main_view.join("dir");
-    env.make_symlink(&dir_link, &outside);
+    env.symlink_entity("main", "dir", outside.to_str().unwrap());
+    env.ok(&["materialize", "--tree", "main"]);
+    let dir = env.view_path("main", "dir");
+    env.db.remove_tree_entry("main", "dir").unwrap();
+    env.db.mount_tree_entry("main", "dir", None).unwrap();
 
-    let dry_err = env.fail(&["materialize", "--tree", "main", "--dry-run"]);
+    let expected =
+        "linked=0 unchanged=0 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0";
+    let dry = env.ok(&["materialize", "--tree", "main", "--dry-run"]);
+    assert!(dry.contains(expected), "stdout: {dry}");
+    assert_eq!(fs::read_link(&dir).unwrap(), outside);
+    let apply = env.ok(&["materialize", "--tree", "main"]);
+    assert!(apply.contains(expected), "stdout: {apply}");
+    assert!(fs::symlink_metadata(&dir).unwrap().is_dir());
+    let before = ino_of(&dir);
+    let second = env.ok(&["materialize", "--tree", "main"]);
     assert!(
-        dry_err.contains("symlink") && dry_err.contains("fail-closed"),
-        "stderr: {dry_err}"
+        second.contains(
+            "linked=0 unchanged=1 unlinked=0 dirs_created=0 dirs_removed=0 symlinks_updated=0"
+        ),
+        "stdout: {second}"
     );
-    let err = env.fail(&["materialize", "--tree", "main"]);
-    assert!(
-        err.contains("symlink") && err.contains("fail-closed"),
-        "stderr: {err}"
-    );
-    assert_eq!(fs::read_link(&dir_link).unwrap(), outside);
+    assert_eq!(ino_of(&dir), before);
+
+    // 让 GC 的全树投影直接处理同类冲突，同时覆盖显式 Group 目录。
+    env.group_entity("main", "group");
+    let group = env.view_path("main", "group");
+    env.make_symlink(&group, &outside);
+    env.ok(&["gc"]);
+    assert!(fs::symlink_metadata(&group).unwrap().is_dir());
     assert_eq!(
         fs::read(outside.join("sentinel.txt")).unwrap(),
         b"untouched"
     );
+}
+
+#[test]
+fn materialize_and_gc_replace_projected_symlink_with_nonempty_directory() {
+    for args in [&["materialize", "--tree", "main"][..], &["gc"]] {
+        let env = Env::new();
+        let outside = env.root().join("outside-dir");
+        write_file(&outside.join("file.txt"), b"untouched");
+        env.symlink_entity("main", "sub", outside.to_str().unwrap());
+        env.ok(&["materialize", "--tree", "main"]);
+        let sub = env.view_path("main", "sub");
+        assert_eq!(fs::read_link(&sub).unwrap(), outside);
+
+        env.db.remove_tree_entry("main", "sub").unwrap();
+        let (_, _, blob) = env.file_entity("main", "sub/file.txt", b"projected", 0o644);
+        env.ok(args);
+        assert!(fs::symlink_metadata(&sub).unwrap().is_dir());
+        assert_eq!(ino_of(&sub.join("file.txt")), ino_of(&blob));
+        assert_eq!(fs::read(outside.join("file.txt")).unwrap(), b"untouched");
+    }
+}
+
+#[test]
+fn materialize_rejects_symlinked_views_and_tree_roots() {
+    for root in ["views", "views/main"] {
+        let env = Env::new();
+        env.db.create_tree("main").unwrap();
+        env.db.mount_tree_entry("main", "dir", None).unwrap();
+        let outside = env.root().join("outside-dir");
+        write_file(&outside.join("sentinel.txt"), b"untouched");
+        let link = env.data_root().join(root);
+        env.make_symlink(&link, &outside);
+        for args in [
+            &["materialize", "--tree", "main", "--dry-run"][..],
+            &["materialize", "--tree", "main"],
+        ] {
+            let err = env.fail(args);
+            assert!(
+                err.contains("symlink") && err.contains("fail-closed"),
+                "stderr: {err}"
+            );
+            assert_eq!(fs::read_link(&link).unwrap(), outside);
+            assert_eq!(fs::read_dir(&outside).unwrap().count(), 1);
+            assert_eq!(
+                fs::read(outside.join("sentinel.txt")).unwrap(),
+                b"untouched"
+            );
+        }
+    }
 }
 
 #[test]

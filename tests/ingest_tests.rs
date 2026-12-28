@@ -1,8 +1,10 @@
 mod common;
 
+use std::ffi::OsStr;
 use std::fs;
+use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::time::{Duration, Instant};
 
@@ -74,10 +76,7 @@ fn dropzone_respects_cooldown_deletes_sources_materializes_and_skips_junk() {
         assert!(src.join(name).exists(), "ignored file removed: {name}");
     }
     assert!(src.join("sub/.DS_Store").exists());
-    assert!(
-        !src.join("docs").exists(),
-        "empty dirs cleaned after unlink"
-    );
+    assert!(src.join("docs").is_dir(), "删源后目录重新进入冷却期");
 
     let hash = hash_of(b"hello dropzone");
     let blob = env.store.blob_path(&hash);
@@ -289,6 +288,7 @@ fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() {
     set_mtime(&src.join("nested/keep.txt"), old_time(120));
     write_file(&src.join("keepdir/.DS_Store"), b"ignored junk");
     fs::create_dir_all(src.join("emptydir")).unwrap();
+    age_dir(&src.join("emptydir"));
     let outside = env.root().join("outside-cleanup");
     write_file(&outside.join("sentinel.txt"), b"outside sentinel");
     env.make_symlink(&src.join("linkdir"), &outside);
@@ -298,7 +298,7 @@ fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() {
     let report = ingest_source(&env.db, &env.store, &source).unwrap();
     assert_eq!(report.files_ingested, 1);
     assert_eq!(report.sources_deleted, 1);
-    assert!(!src.join("nested").exists());
+    assert!(src.join("nested").is_dir());
     assert!(!src.join("emptydir").exists());
     assert_eq!(
         fs::read(src.join("keepdir/.DS_Store")).unwrap(),
@@ -308,6 +308,46 @@ fn dropzone_cleanup_empty_dirs_does_not_follow_symlinks_or_ignored_dirs() {
     assert_eq!(
         fs::read(outside.join("sentinel.txt")).unwrap(),
         b"outside sentinel"
+    );
+}
+
+#[test]
+fn dropzone_dedup_recovers_blob_missing_from_database() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let payload = b"recovered blob";
+    // 模拟物理 Blob 已落盘、SQLite 事务尚未提交时崩溃。
+    let hash = put_blob(&env.store, payload);
+    assert!(env.db.get_blob(&hash).unwrap().is_none());
+    let src = env.source_dir("drop");
+    let file = src.join("recover.txt");
+    write_file(&file, payload);
+    let source = dropzone("drop", "main", &src, 0);
+
+    // 在刷新校验时间时强制失败，确认同批新增记录也回滚，源文件仍可重试。
+    sql_exec(
+        env.sqlite_path(),
+        "CREATE TRIGGER fail_verify BEFORE UPDATE OF verified_at ON blobs
+         BEGIN SELECT RAISE(ABORT, 'forced verification failure'); END;",
+    );
+    assert_err_contains(
+        ingest_source(&env.db, &env.store, &source),
+        "forced verification failure",
+    );
+    assert!(env.db.get_blob(&hash).unwrap().is_none());
+    assert!(tree_entry(&env, "main", "recover.txt").is_none());
+    assert_eq!(fs::read(&file).unwrap(), payload);
+
+    sql_exec(env.sqlite_path(), "DROP TRIGGER fail_verify");
+    let report = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(report.files_deduped, 1);
+    assert_eq!(report.batches_committed, 1);
+    assert_eq!(report.sources_deleted, 1);
+    assert!(!file.exists());
+    assert!(env.db.get_blob(&hash).unwrap().is_some());
+    assert_eq!(
+        fs::read(env.view_path("main", "recover.txt")).unwrap(),
+        payload
     );
 }
 
@@ -622,4 +662,153 @@ fn ingest_all_processes_mirror_and_dropzone_sources_and_reports_each() {
         fs::read(env.view_path("d", "take.txt")).unwrap(),
         b"drop all"
     );
+}
+
+fn age_dir(path: &Path) {
+    fs::File::open(path)
+        .unwrap()
+        .set_times(fs::FileTimes::new().set_modified(old_time(3600)))
+        .unwrap();
+}
+
+#[test]
+fn dropzone_skips_unchanged_dir_with_ignored_file() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.source_dir("drop");
+    write_file(&src.join("sub/.DS_Store"), b"ignored");
+    let source = dropzone("drop", "main", &src, 0);
+    let first = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(first.empty_dirs_ingested, 1);
+    assert!(first.materialized);
+    let second = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(second.batches_committed, 0);
+    assert_eq!(second.empty_dirs_ingested, 0);
+    assert!(!second.materialized);
+    assert!(src.join("sub/.DS_Store").exists());
+}
+
+#[test]
+fn dropzone_cleanup_rechecks_dir_cooldown_after_unlink() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.source_dir("drop");
+    let dir = src.join("sub");
+    let file = dir.join("old");
+    write_file(&file, b"old");
+    set_mtime(&file, old_time(3600));
+    age_dir(&dir);
+    let source = dropzone("drop", "main", &src, 600);
+    let first = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(first.sources_deleted, 1);
+    assert!(!file.exists());
+    assert!(dir.is_dir());
+    age_dir(&dir);
+    ingest_source(&env.db, &env.store, &source).unwrap();
+    assert!(!dir.exists());
+}
+
+// 通过 CLI 调用 ingest_all，便于同时核对 stderr 告警和数据库结果。
+fn mirror_cmd(env: &Env, sources: &[(&str, &Path)]) -> std::process::Command {
+    let config = env.root().join("sources.toml");
+    let mut text = String::new();
+    for (id, path) in sources {
+        text.push_str(&format!(
+            "[[sources]]\nid = \"{id}\"\nmode = \"mirror\"\ntree = \"{id}\"\npath = \"{}\"\n",
+            path.display()
+        ));
+    }
+    write_file(&config, text.as_bytes());
+    let mut cmd = env.cmd();
+    cmd.arg("--config").arg(config);
+    cmd
+}
+
+#[test]
+fn mirror_directory_replaced_by_file_keeps_history_and_ingests_other_sources() {
+    let env = Env::new();
+    env.db.create_tree("a").unwrap();
+    env.db.create_tree("b").unwrap();
+    let a = env.source_dir("a");
+    let b = env.source_dir("b");
+    write_file(&a.join("dir/old"), b"archive");
+    ingest_source(&env.db, &env.store, &mirror("a", "a", &a, 0)).unwrap();
+    let old = entity_id_at(&env, "a", "dir/old").unwrap();
+    fs::remove_file(a.join("dir/old")).unwrap();
+    fs::remove_dir(a.join("dir")).unwrap();
+    write_file(&a.join("dir"), b"replacement");
+    write_file(&a.join("healthy"), b"healthy");
+    write_file(&b.join("next"), b"next");
+    let out = mirror_cmd(&env, &[("a", &a), ("b", &b)])
+        .arg("ingest")
+        .output()
+        .unwrap();
+    assert_success(&out, "ingest");
+    let warnings = stderr_of(&out);
+    assert!(
+        warnings.contains("[WARN] source a: invalid tree topology: non-directory \"dir\""),
+        "{warnings}"
+    );
+    assert_eq!(entity_id_at(&env, "a", "dir/old"), Some(old));
+    assert_eq!(fs::read(env.view_path("a", "dir/old")).unwrap(), b"archive");
+    assert_eq!(fs::read(env.view_path("a", "healthy")).unwrap(), b"healthy");
+    assert_eq!(fs::read(env.view_path("b", "next")).unwrap(), b"next");
+}
+
+#[test]
+fn ingest_skips_non_utf8_names_and_symlink_targets() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.source_dir("src");
+    let bad = OsStr::from_bytes(b"bad\xff");
+    write_file(&src.join(bad), b"bad");
+    env.make_symlink(&src.join("link"), Path::new(bad));
+    write_file(&src.join("good"), b"good");
+    let out = mirror_cmd(&env, &[("main", &src)])
+        .arg("ingest")
+        .output()
+        .unwrap();
+    let report = assert_success(&out, "ingest");
+    assert!(report.contains("skipped=2"), "{report}");
+    let warnings = stderr_of(&out);
+    assert!(warnings.contains("[WARN] non-UTF-8 path"), "{warnings}");
+    assert!(
+        warnings.contains("[WARN] non-UTF-8 symlink target for link"),
+        "{warnings}"
+    );
+    assert_eq!(fs::read(env.view_path("main", "good")).unwrap(), b"good");
+    assert!(tree_entry(&env, "main", "link").is_none());
+}
+
+#[test]
+fn watch_recovers_from_missing_source_and_exits_on_sigint() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.root().join("missing");
+    let log = env.root().join("watch.log");
+    let mut child = mirror_cmd(&env, &[("main", &src)])
+        .arg("watch")
+        .env("SNOWSTOR_POLL_INTERVAL_SECS", "1")
+        .stderr(fs::File::create(&log).unwrap())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let warned = wait_until(Duration::from_secs(5), || {
+        fs::read_to_string(&log)
+            .unwrap()
+            .contains("[WARN] watch round failed")
+    });
+    write_file(&src.join("recovered"), b"ok");
+    let recovered = wait_until(Duration::from_secs(5), || {
+        env.view_path("main", "recovered").is_file()
+    });
+    let signal = std::process::Command::new("kill")
+        .arg("-INT")
+        .arg(child.id().to_string())
+        .status()
+        .unwrap();
+    let status = wait_child_timeout(&mut child, Duration::from_secs(5));
+    let log = fs::read_to_string(log).unwrap();
+    assert!(warned && recovered, "{log}");
+    assert!(signal.success() && status.success(), "{status}: {log}");
 }

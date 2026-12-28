@@ -296,7 +296,7 @@ fn store_identity_binding_rejects_mismatch_and_missing_halves() {
 
     // sqlite store_id missing while data_root has the id file.
     sql_exec(&sqlite, "DELETE FROM store_meta WHERE key = 'store_id';");
-    for mode in [OpenMode::Init, OpenMode::Existing, OpenMode::ReadOnly] {
+    for mode in [OpenMode::Existing, OpenMode::ReadOnly] {
         assert_err_contains(
             Store::open_paths(&data_root, &sqlite, None, mode),
             "store identity mismatch",
@@ -321,6 +321,45 @@ fn store_identity_binding_rejects_mismatch_and_missing_halves() {
     assert_eq!(
         reinit.db.get_store_id().unwrap(),
         Some(reinit.store_id.clone())
+    );
+}
+
+#[test]
+fn store_init_recovers_disk_id_for_empty_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let sqlite = root.join("snowstor.sqlite");
+    let disk_id = "a".repeat(32);
+    fs::write(root.join(STORE_ID_FILE), format!("{disk_id}\n")).unwrap();
+
+    let recovered = Store::open_paths(root, &sqlite, Some(3), OpenMode::Init).unwrap();
+    assert_eq!(recovered.store_id, disk_id);
+    assert_eq!(recovered.db.get_store_id().unwrap(), Some(disk_id.clone()));
+    drop(recovered);
+    let existing = Store::open_paths(root, &sqlite, Some(3), OpenMode::Existing).unwrap();
+    assert_eq!(existing.store_id, disk_id);
+}
+
+#[test]
+fn store_init_rejects_disk_id_for_nonempty_database() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let sqlite = root.join("snowstor.sqlite");
+    let db = MetaDb::initialize(&sqlite, None).unwrap();
+    db.create_tree("photos").unwrap();
+    drop(db);
+    let disk_id = "b".repeat(32);
+    fs::write(root.join(STORE_ID_FILE), format!("{disk_id}\n")).unwrap();
+
+    assert_err_contains(
+        Store::open_paths(root, &sqlite, None, OpenMode::Init),
+        "store identity mismatch",
+    );
+    let db = MetaDb::open_readonly(&sqlite, None).unwrap();
+    assert_eq!(db.get_store_id().unwrap(), None);
+    assert_eq!(
+        fs::read_to_string(root.join(STORE_ID_FILE)).unwrap().trim(),
+        disk_id
     );
 }
 

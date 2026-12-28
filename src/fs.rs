@@ -263,6 +263,10 @@ pub(crate) fn futimens_fd(fd: RawFd, secs: i64, nsec: i64) -> io::Result<()> {
     // 调用 Linux `futimens` 同时设置 atime 和 mtime。
     sys_retry(|| unsafe { libc::futimens(fd, [ts, ts].as_ptr()) }).map(|_| ())
 }
+/// 刷新已打开的文件或目录句柄，让改名后的目录项也落盘。
+pub(crate) fn fsync_fd(fd: RawFd) -> io::Result<()> {
+    sys_retry(|| unsafe { libc::fsync(fd) }).map(|_| ())
+}
 /// 对已打开的仓库目录句柄上 Linux 协作锁（`LOCK_EX` 写独占 / `LOCK_SH` 读共享），防止 GC 与入库互撞。
 pub(crate) fn flock_fd(fd: RawFd, exclusive: bool) -> io::Result<()> {
     let op = if exclusive { LOCK_EX } else { LOCK_SH };
@@ -301,9 +305,9 @@ pub(crate) fn ensure_same_dev(a: RawFd, b: RawFd, label: &str) -> Result<()> {
     }
     Ok(())
 }
-/// 记录源文件的 5 项内核身份指纹（设备号、inode、字节大小、mtime 秒与纳秒），用于 Dropzone 删源前确认文件没被动过。
+/// 记录源文件的 7 项内核身份指纹（设备号、inode、字节大小、mtime 和 ctime 各自的秒与纳秒），用于 Dropzone 删源前确认文件没被动过。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct SourceFingerprint(u64, u64, u64, i64, i64);
+pub(crate) struct SourceFingerprint(u64, u64, u64, i64, i64, i64, i64);
 impl SourceFingerprint {
     pub(crate) fn from_stat(st: &libc::stat) -> Self {
         Self(
@@ -312,6 +316,8 @@ impl SourceFingerprint {
             st.st_size as u64,
             st.st_mtime,
             st.st_mtime_nsec,
+            st.st_ctime,
+            st.st_ctime_nsec,
         )
     }
 }
@@ -608,4 +614,48 @@ fn ensure_sha256(hash: &BlobHash) -> Result<()> {
         bail!("unsupported hash algorithm");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn source_fingerprint_includes_ctime_seconds_and_nanoseconds() {
+        let file = tempfile::tempfile().unwrap();
+        let mut st = fstat(file.as_raw_fd()).unwrap();
+        let original = SourceFingerprint::from_stat(&st);
+        st.st_ctime += 1;
+        assert_ne!(original, SourceFingerprint::from_stat(&st));
+        st.st_ctime -= 1;
+        st.st_ctime_nsec ^= 1;
+        assert_ne!(original, SourceFingerprint::from_stat(&st));
+    }
+
+    #[test]
+    fn source_fingerprint_detects_same_size_rewrite_with_restored_mtime() {
+        let file = tempfile::tempfile().unwrap();
+        let fd = file.as_raw_fd();
+        file.write_all_at(b"old", 0).unwrap();
+        let before = fstat(fd).unwrap();
+        let original = SourceFingerprint::from_stat(&before);
+
+        // 文件系统的时间戳精度各异，若仍在同一刻度就稍等再改写。
+        let start = std::time::Instant::now();
+        let mut after = loop {
+            file.write_all_at(b"new", 0).unwrap();
+            futimens_fd(fd, before.st_mtime, before.st_mtime_nsec).unwrap();
+            let st = fstat(fd).unwrap();
+            if (st.st_ctime, st.st_ctime_nsec) != (before.st_ctime, before.st_ctime_nsec) {
+                break st;
+            }
+            assert!(start.elapsed() < std::time::Duration::from_secs(2));
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        };
+        assert_ne!(original, SourceFingerprint::from_stat(&after));
+        // 抹去 ctime 差异后，原来的五项应完全相同。
+        after.st_ctime = before.st_ctime;
+        after.st_ctime_nsec = before.st_ctime_nsec;
+        assert_eq!(original, SourceFingerprint::from_stat(&after));
+    }
 }

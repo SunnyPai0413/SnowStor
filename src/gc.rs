@@ -1,5 +1,5 @@
 //! 仓库垃圾回收（GC）：清理长期没人引用的孤儿实体、孤儿 Blob 和过期暂存文件。
-//! - 管什么：先算出精确的“该删清单”（`plan_gc`），再按清单动刀（`apply_plan`），保证 `--dry-run` 和真删完全一致。
+//! - 管什么：先只读规划（`plan_gc`），执行时再复核引用并清理缺失文件的残留记录。
 //! - 会改哪里：先触发全树投影刷新 `views/`，再删 SQLite 里的孤儿实体记录、删 `<data_root>/blobs/` 的过期孤儿文件、
 //!   同步删 SQLite 里的 `blobs` 与 `mirror_state` 记录，最后清掉 `<data_root>/staging/` 里的超期临时文件。
 //! - 绝不会碰什么：绝不删任何仍被当前实体或历史版本引用的 Blob；绝不修改用户源目录；
@@ -66,7 +66,7 @@ pub struct GcReport {
 }
 
 /// 带数据库协同的 GC 总入口：
-/// 1. 调 `plan_gc` 先刷新投影并算出完整删除清单（包含模拟摘除孤儿实体后的精确待删 Blob）。
+/// 1. 调 `plan_gc` 先预检投影并算出完整删除清单（包含模拟摘除孤儿实体后的精确待删 Blob）。
 /// 2. 若是 `dry_run` 直接交出统计，硬盘与数据库零写入。
 /// 3. 否则把同一份清单交给 `apply_gc` 执行物理删除和数据库对账。
 ///
@@ -83,12 +83,12 @@ pub fn run_gc_with_db(db: &MetaDb, store: &BlobStore, opts: &GcOptions) -> Resul
 
 /// 生成完整的 GC 行动计划（只读扫描，不删任何 Blob 或实体）：
 /// 1. 若配置 `[gc].enabled = false`，直接返回跳过。
-/// 2. 先执行全树投影 `materialize_all`，确保 `views/` 已对齐最新数据库；投影一出错立刻中止 GC。
+/// 2. 只读预检全树投影 `materialize_all`；投影一出错立刻中止 GC。
 /// 3. 冻结同一基准时间 `now`：若开了 `--prune-orphans`，先筛出超过宽限期的孤儿实体，
-///    再把它们（含历史版本）的引用从活跃集合里扣除，确保 dry-run 看到的待删量跟真删完全一致。
+///    再把它们（含历史版本）的引用从活跃集合里扣除，估算摘除后的待删量。
 /// 4. 只读扫一遍 `blobs/` 和 `staging/`，挑出不在活跃集合且 mtime 超宽限期的文件打成清单。
 ///
-/// 中途报错或断电状态：除了非 dry-run 时第 2 步更新 `views/`，本函数不删任何业务数据，出错无损。
+/// 中途报错或断电状态：本函数不写盘、不写库。
 pub fn plan_gc(db: &MetaDb, store: &BlobStore, opts: &GcOptions) -> Result<(GcPlan, GcReport)> {
     if !opts.enabled {
         return Ok((
@@ -99,8 +99,7 @@ pub fn plan_gc(db: &MetaDb, store: &BlobStore, opts: &GcOptions) -> Result<(GcPl
             skipped(opts.dry_run),
         ));
     }
-    // 必须先把所有视图投影成功才能动垃圾回收；视图都没对齐时删 Blob 风险太大，报错直接中止。
-    let materialize_report = materialize_all(db, store, opts.dry_run)?;
+    let materialize_report = materialize_all(db, store, true)?;
     let now = Utc::now();
     let (orphan_total, eligible, active) = if opts.prune_orphans {
         let (total, eligible) = db.list_eligible_orphan_entities(opts.orphan_grace, now)?;
@@ -120,6 +119,10 @@ pub fn plan_gc(db: &MetaDb, store: &BlobStore, opts: &GcOptions) -> Result<(GcPl
 }
 
 pub fn apply_gc(db: &MetaDb, store: &BlobStore, plan: &GcPlan) -> Result<GcReport> {
+    // 真删前先刷新所有视图，投影失败就中止，禁用 GC 时也不写盘。
+    if plan.enabled {
+        materialize_all(db, store, false)?;
+    }
     apply_plan(Some(db), store, plan)
 }
 
@@ -191,8 +194,8 @@ fn report_from_plan(plan: &GcPlan, dry_run: bool) -> GcReport {
 
 /// 按 `GcPlan` 真正执行删除与对账的主流程：
 /// 1. 若有待删孤儿实体，先从 SQLite 删除它们（数据库外键会级联清掉对应的历史版本和 AI 记录）。
-/// 2. 通过固定目录句柄逐个物理删除硬盘上的孤儿 Blob（中途出错会先对已删部分和 SQLite 对账再抛错）。
-/// 3. 把已确认删盘的 Blob 从 SQLite `blobs` 表清掉（级联删掉 `mirror_state`，防止 Mirror 误以为文件还在而跳过重入库）。
+/// 2. 复核当前和历史引用，通过固定目录句柄逐个删除仍无引用的孤儿 Blob（中途出错会先对已删部分和 SQLite 对账再抛错）。
+/// 3. 把已确认删盘的 Blob 和此前已失去文件的无引用记录从 SQLite `blobs` 表清掉（级联删掉 `mirror_state`，防止 Mirror 误以为文件还在而跳过重入库）。
 /// 4. 删除 `staging/` 里超期的残余临时文件。
 ///
 /// 中途报错或断电状态：第 2 步若半路报 I/O 错，会立刻先把已删盘的 Blob 在库里销账；
@@ -205,15 +208,36 @@ fn apply_plan(db: Option<&MetaDb>, store: &BlobStore, plan: &GcPlan) -> Result<G
         Some(db) => db.delete_entities_by_ids(&plan.eligible_orphan_entities)?,
         None => 0,
     };
-    let (confirmed, blob_bytes) = delete_blob_files(store, &plan.orphan_blobs, db)?;
-    let db_blobs_removed = match db.filter(|_| !confirmed.is_empty()) {
-        Some(db) => db.delete_unreferenced_blobs(&confirmed)?,
-        None => 0,
+    // 规划后可能有新实体或历史版本引用了待删 Blob，摘除孤儿实体后再查一次。
+    let live_active = db
+        .map(MetaDb::active_blob_hashes)
+        .transpose()?
+        .unwrap_or_default();
+    let candidates = plan
+        .orphan_blobs
+        .iter()
+        .filter(|hash| !live_active.contains(*hash));
+    let (confirmed, blob_bytes) = delete_blob_files(store, candidates, db)?;
+    let blobs_deleted = confirmed.len();
+    let db_blobs_removed = if let Some(db) = db {
+        let mut missing: HashSet<_> = confirmed.into_iter().collect();
+        for hash in db.list_unreferenced_blobs()? {
+            // 不跟随软链；只有明确不存在才补销账，非普通文件和其他 I/O 错误都保留现场。
+            if !missing.contains(&hash)
+                && !live_active.contains(&hash)
+                && matches!(store.stat_blob(&hash), Err(e) if e.kind() == ErrorKind::NotFound)
+            {
+                missing.insert(hash);
+            }
+        }
+        db.delete_unreferenced_blobs(&missing.into_iter().collect::<Vec<_>>())?
+    } else {
+        0
     };
     let (staging_deleted, staging_bytes) = delete_stale_staging(store, &plan.stale_staging)?;
     Ok(GcReport {
         orphan_entities_pruned: pruned,
-        blobs_deleted: confirmed.len(),
+        blobs_deleted,
         bytes_reclaimed: blob_bytes + staging_bytes,
         staging_deleted,
         db_blobs_removed,
@@ -222,9 +246,9 @@ fn apply_plan(db: Option<&MetaDb>, store: &BlobStore, plan: &GcPlan) -> Result<G
 }
 
 /// 逐个删除孤儿 Blob；只有“文件本来就没了（NotFound）”算正常跳过，任何其他 I/O 错误都会先触发数据库对账再中止。
-fn delete_blob_files(
+fn delete_blob_files<'a>(
     store: &BlobStore,
-    hashes: &[BlobHash],
+    hashes: impl Iterator<Item = &'a BlobHash>,
     db: Option<&MetaDb>,
 ) -> Result<(Vec<BlobHash>, u64)> {
     let (mut confirmed, mut reclaimed) = (Vec::new(), 0u64);

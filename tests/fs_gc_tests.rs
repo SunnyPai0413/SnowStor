@@ -10,9 +10,9 @@ use std::time::{Duration, Instant};
 
 use common::*;
 use snowstor::{
-    ensure_same_fs, ingest_source, plan_gc, run_blob_gc, run_gc_with_db, validate_tree_name,
-    validate_virtual_path, BlobHash, BlobStore, GcOptions, IngestMethod, LocalIngestOptions,
-    OpenMode, Store,
+    apply_gc, ensure_same_fs, ingest_source, plan_gc, run_blob_gc, run_gc_with_db,
+    validate_tree_name, validate_virtual_path, BlobHash, BlobStore, EntityKind, GcOptions,
+    IngestBatchItem, IngestMethod, LocalIngestOptions, OpenMode, Store,
 };
 
 fn fresh_store() -> (tempfile::TempDir, BlobStore) {
@@ -381,6 +381,114 @@ fn gc_protects_current_and_historical_version_blobs() {
     assert!(p1.is_file() && p2.is_file());
     assert!(env.db.get_blob(&h1).unwrap().is_some());
     assert!(env.db.get_blob(&h2).unwrap().is_some());
+}
+
+#[test]
+fn gc_reconciles_missing_blobs_and_preserves_young_and_non_regular_paths() {
+    let env = Env::new();
+    let missing = hash_of(b"gone");
+    let young = put_blob(&env.store, b"kept");
+    let link = hash_of(b"link");
+    let dir = hash_of(b"dirs");
+    for hash in [&missing, &young, &link, &dir] {
+        env.db.ensure_blob(hash, 4).unwrap();
+    }
+    let link_path = env.store.blob_path(&link);
+    env.make_symlink(&link_path, &env.root().join("missing-target"));
+    fs::create_dir_all(env.store.blob_path(&dir)).unwrap();
+    sql_exec(
+        env.sqlite_path(),
+        &format!(
+            "INSERT INTO mirror_state (source_id, rel_path, size, mtime, blob_hash, updated_at)
+         SELECT 'src', 'gone', size, created_at, hash, created_at FROM blobs WHERE hash = '{}'",
+            missing.as_str()
+        ),
+    );
+    let mut opts = GcOptions {
+        dry_run: true,
+        orphan_grace: chrono::Duration::hours(1),
+        ..GcOptions::default()
+    };
+    let preview = run_gc_with_db(&env.db, &env.store, &opts).unwrap();
+    assert_eq!(preview.db_blobs_removed, 0);
+    assert!(env.db.get_blob(&missing).unwrap().is_some());
+    assert!(env.db.get_mirror_state("src", "gone").unwrap().is_some());
+
+    opts.dry_run = false;
+    let report = run_gc_with_db(&env.db, &env.store, &opts).unwrap();
+    assert_eq!(report.db_blobs_removed, 1);
+    assert_eq!(report.blobs_deleted, 0);
+    assert!(env.db.get_blob(&missing).unwrap().is_none());
+    assert!(env.db.get_mirror_state("src", "gone").unwrap().is_none());
+    for hash in [&young, &link, &dir] {
+        assert!(env.db.get_blob(hash).unwrap().is_some());
+    }
+    assert!(env.store.blob_path(&young).is_file());
+    assert!(is_symlink(&link_path));
+    assert!(env.store.blob_path(&dir).is_dir());
+}
+
+#[test]
+fn apply_gc_rechecks_blob_referenced_after_planning() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let hash = put_blob(&env.store, b"back");
+    env.db.ensure_blob(&hash, 4).unwrap();
+    let path = env.store.blob_path(&hash);
+    set_mtime(&path, old_time(120));
+    let opts = GcOptions {
+        orphan_grace: chrono::Duration::seconds(60),
+        ..GcOptions::default()
+    };
+    let (plan, _) = plan_gc(&env.db, &env.store, &opts).unwrap();
+    assert_eq!(plan.orphan_blobs.as_slice(), std::slice::from_ref(&hash));
+    assert!(!env.data_root().join("views").exists());
+    env.file_entity("main", "back.txt", b"back", 0o644);
+
+    let report = apply_gc(&env.db, &env.store, &plan).unwrap();
+    assert_eq!(report.blobs_deleted, 0);
+    assert_eq!(report.bytes_reclaimed, 0);
+    assert_eq!(report.db_blobs_removed, 0);
+    assert_eq!(fs::read(path).unwrap(), b"back");
+    assert!(env.db.get_blob(&hash).unwrap().is_some());
+}
+
+#[test]
+fn ingest_batch_with_verified_refreshes_existing_and_skips_missing_blobs() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let existing = hash_of(b"old");
+    let new = hash_of(b"new");
+    let missing = hash_of(b"missing");
+    env.db.ensure_blob(&existing, 3).unwrap();
+    sql_exec(
+        env.sqlite_path(),
+        "UPDATE blobs SET verified_at = '2020-01-01T00:00:00Z'",
+    );
+    let before = env.db.get_blob(&existing).unwrap().unwrap();
+    let item = IngestBatchItem {
+        tree_name: "main".into(),
+        virtual_path: "new.txt".into(),
+        kind: EntityKind::File,
+        blob_hash: Some(new.clone()),
+        blob_size: Some(3),
+        meta_json: file_meta(0o644),
+        source_id: None,
+        rel_path: None,
+        clue: None,
+    };
+    let result = env
+        .db
+        .ingest_batch_with_verified(&[item], &[existing.clone(), new.clone(), missing.clone()])
+        .unwrap();
+    assert_eq!(result.blobs_created, 1);
+    assert_eq!(result.entities_created, 1);
+    let inserted = env.db.get_blob(&new).unwrap().unwrap();
+    let refreshed = env.db.get_blob(&existing).unwrap().unwrap();
+    assert!(refreshed.verified_at > before.verified_at);
+    assert_eq!(refreshed.verified_at, inserted.created_at);
+    assert_eq!(inserted.verified_at, inserted.created_at);
+    assert!(env.db.get_blob(&missing).unwrap().is_none());
 }
 
 #[test]

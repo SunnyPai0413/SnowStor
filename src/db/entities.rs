@@ -348,13 +348,21 @@ impl MetaDb {
         })
     }
 
+    pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> Result<IngestBatchResult> {
+        self.ingest_batch_with_verified(items, &[])
+    }
+
     /// 单事务批量提交入库数据的核心入口：
     /// 1. 同一棵树只查一次 `tree_id` 并缓存，逐条校验类型、Blob 规则和元数据白名单。
     /// 2. 目标路径已有同类型实体则原地更新（文件追加新版本），并查出挂了该实体的**全部树名**记入 `affected_trees`；类型变了或新路径则建新实体。
     /// 3. 统一调用 `set_tree_entry_tx` 挂载树条目（强校验树拓扑并刷新被顶替旧实体的 `updated_at`），再更新 `mirror_state` 与 `ingest_clues`。
     ///
     /// 中途报错或断电状态：整批在同一个 SQLite 事务内，任意一条失败都会整批回滚，不会留下半套记录。
-    pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> Result<IngestBatchResult> {
+    pub fn ingest_batch_with_verified(
+        &self,
+        items: &[IngestBatchItem],
+        verified_blobs: &[BlobHash],
+    ) -> Result<IngestBatchResult> {
         let now = Utc::now();
         let ts = format_ts(now);
         self.with_tx(|tx| {
@@ -438,6 +446,13 @@ impl MetaDb {
                     result.clues_recorded += 1;
                 }
             }
+            // 等本批 Blob 全部入库后再统一刷新校验时间；仍未入库的哈希只会更新零行。
+            if !verified_blobs.is_empty() {
+                let mut update = tx.prepare("UPDATE blobs SET verified_at = ?1 WHERE hash = ?2")?;
+                for hash in verified_blobs {
+                    update.execute(params![ts, hash.as_str()])?;
+                }
+            }
             Ok(result)
         })
     }
@@ -511,6 +526,24 @@ impl MetaDb {
             total_orphans,
             eligible_orphans: eligible.len(),
             pruned_entities,
+        })
+    }
+
+    /// 找出当前实体和历史版本都不再引用的 Blob，供 GC 核对磁盘上的文件。
+    pub(crate) fn list_unreferenced_blobs(&self) -> Result<Vec<BlobHash>> {
+        self.with_conn(|conn| {
+            let hashes: Vec<String> = query_all(
+                conn,
+                "SELECT b.hash FROM blobs b
+                 WHERE NOT EXISTS (SELECT 1 FROM entities WHERE blob_hash = b.hash)
+                   AND NOT EXISTS (SELECT 1 FROM entity_versions WHERE blob_hash = b.hash)",
+                [],
+                |r| r.get(0),
+            )?;
+            hashes
+                .iter()
+                .map(|h| parse_blob_hash_str(h, "blobs.hash"))
+                .collect()
         })
     }
 

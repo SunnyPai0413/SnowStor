@@ -12,7 +12,7 @@ use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{bail, Context, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 
 use crate::config::{AppConfig, SourceConfig, SourceMode};
 use crate::db::MetaDb;
@@ -60,6 +60,7 @@ use UnlinkOutcome::{Changed, Missing, Removed};
 
 struct IngestRun<'a> {
     source: &'a SourceConfig,
+    tree_id: i64,
     db: &'a MetaDb,
     store: &'a BlobStore,
     root_fd: RawFd,
@@ -70,14 +71,17 @@ struct IngestRun<'a> {
     bytes: u64,
     deduped_files: usize,
     affected_trees: BTreeSet<String>,
+    // 整轮去重核验缓存与本批待回写的校验时间分开维护。
     verified_blobs: HashSet<BlobHash>,
+    batch_verified: Vec<BlobHash>,
 }
 
 impl IngestRun<'_> {
-    /// Mirror 模式快速跳过判断：不只看 `(size, mtime)` 没变，还要确认硬盘上的 Blob 真的还在、
+    /// 两种模式都跳过元数据未变的目录，Dropzone 文件和软链仍须核验并补删残留源。
+    /// Mirror 文件不只看 `(size, mtime)` 没变，还要确认硬盘上的 Blob 真的还在、
     /// 且目标树上挂着的还是同类型实体和同一个哈希，防止 Blob 被外力删掉或文件被换成软链时误跳过。
-    fn should_skip_mirror(&self, entry: &ScannedEntry) -> Result<bool> {
-        if self.source.mode != SourceMode::Mirror {
+    fn should_skip_unchanged(&self, entry: &ScannedEntry) -> Result<bool> {
+        if self.source.mode == SourceMode::Dropzone && entry.kind != EntityKind::Group {
             return Ok(false);
         }
         let (tree, rel) = (&self.source.tree, &entry.rel_path);
@@ -115,7 +119,7 @@ impl IngestRun<'_> {
     }
 
     /// 处理扫描到的单条文件/软链/空目录的主流程：
-    /// 1. Mirror 模式下若状态完全没变，直接跳过。
+    /// 1. 跳过未变化的目录和 Mirror 条目；若 Mirror 文件或软链会覆盖历史子树，告警并保留归档。
     /// 2. 普通文件通过固定源目录句柄单次 `O_NOFOLLOW` 打开，读前读后各核对一次内核指纹（防读到一半被外部改写）。
     /// 3. 算 SHA-256 并调 `ingest_open_file` 把内容落进 `blobs/`（Dropzone 若命中已有去重 Blob 且本轮还没验过，
     ///    会强制重读核验旧 Blob 没坏，避免坏 Blob 导致唯一健康源被删）。
@@ -124,13 +128,29 @@ impl IngestRun<'_> {
     ///
     /// 中途报错或断电状态：未进入 `flush_batch` 前 SQLite 未提交、源文件全部完好；最多只在 `blobs/` 留下已校验好的只读 Blob，下轮可去重或由 GC 清理。
     fn process_entry(&mut self, entry: ScannedEntry) -> Result<()> {
-        if self.should_skip_mirror(&entry)? {
+        if self.should_skip_unchanged(&entry)? {
             return self.skip(None);
         }
         let rel_path = entry.rel_path;
         let kind = entry.kind;
         let dropzone = self.source.mode == SourceMode::Dropzone;
         let mirror_file = self.source.mode == SourceMode::Mirror && kind == EntityKind::File;
+        if !dropzone && matches!(kind, EntityKind::File | EntityKind::Symlink) {
+            // 与 set_tree_entry_tx 使用相同的索引范围，提前跳过冲突，避免整批回滚。
+            let has_children: bool = self.db.with_conn(|conn| {
+                Ok(conn.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tree_entries WHERE tree_id = ?1 AND virtual_path >= ?2 AND virtual_path < ?3)",
+                    rusqlite::params![self.tree_id, format!("{rel_path}/"), format!("{rel_path}0")],
+                    |row| row.get(0),
+                )?)
+            })?;
+            if has_children {
+                return self.skip(Some(format!(
+                    "source {}: invalid tree topology: non-directory {rel_path:?} has child entries; skipping",
+                    self.source.id
+                )));
+            }
+        }
         let mut item = IngestBatchItem {
             tree_name: self.source.tree.clone(),
             virtual_path: rel_path.clone(),
@@ -166,7 +186,8 @@ impl IngestRun<'_> {
             if outcome.method == IngestMethod::Deduplicated {
                 self.deduped_files += 1;
                 if verify {
-                    self.db.mark_blob_verified(&hash)?;
+                    // 崩溃后可能只有物理 Blob，等本批补齐数据库记录后再刷新校验时间。
+                    self.batch_verified.push(hash.clone());
                 }
             }
             if dropzone {
@@ -196,7 +217,7 @@ impl IngestRun<'_> {
 
     /// 提交当前攒满的一批入库数据（决定“什么时候才能安全删源文件”的关键边界）：
     /// 1. 先对 `blobs/` 所在文件系统执行一次 `syncfs`，确保整批 Blob 真正落到物理磁盘。
-    /// 2. 在单个 SQLite 事务内原子写入整批实体、版本、树挂载、线索和 Mirror 状态，并收集所有受影响的树名（含多树共享实体）。
+    /// 2. 在单个 SQLite 事务内写入整批实体、版本、树挂载、线索和 Mirror 状态，再刷新去重 Blob 的校验时间。
     /// 3. 只有第 1、2 步全部成功后，Dropzone 才逐个复核并删除本批源文件（提交完立刻删，避免后续批次失败导致这批下轮重复入库）。
     ///
     /// 中途报错或断电状态：第 1 或第 2 步失败，数据库整批回滚且源文件一个不删；
@@ -207,7 +228,16 @@ impl IngestRun<'_> {
         }
         self.store.syncfs()?;
         let items = std::mem::take(&mut self.items);
-        let batch_res = self.db.ingest_batch(&items)?;
+        let verified = std::mem::take(&mut self.batch_verified);
+        let batch_res = match self.db.ingest_batch_with_verified(&items, &verified) {
+            Ok(result) => result,
+            Err(err) => {
+                // 恢复整批待提交状态，与本轮核验缓存和待删清单保持一致，绝不删源。
+                self.items = items;
+                self.batch_verified = verified;
+                return Err(err);
+            }
+        };
         self.affected_trees.extend(batch_res.affected_trees);
         self.report.batches_committed += 1;
         self.report.files_deduped += self.deduped_files;
@@ -297,20 +327,32 @@ fn unlink_source_if_unchanged(root_fd: RawFd, pending: &PendingDelete) -> Result
 }
 
 /// 仅按深度从深到浅清理“本轮扫描登记过”的非忽略子目录，绝不重新扫盘去误删扫描期间新创建的空目录。
-fn cleanup_scanned_dirs(root_fd: RawFd, root: &Path, dirs: &mut [ScannedDir]) {
+fn cleanup_scanned_dirs(
+    root_fd: RawFd,
+    root: &Path,
+    dirs: &mut [ScannedDir],
+    now: DateTime<Utc>,
+    cooldown_secs: u64,
+) {
     dirs.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
     for dir in dirs
         .iter()
         .filter(|d| !is_ignored_path(Path::new(&d.rel_path)))
     {
-        if let Err(err) = remove_scanned_dir(root_fd, root, dir) {
+        if let Err(err) = remove_scanned_dir(root_fd, root, dir, now, cooldown_secs) {
             let path = root.join(&dir.rel_path);
             crate::warn_log(&format!("cleanup failed {}: {err}", path.display()));
         }
     }
 }
 
-fn remove_scanned_dir(root_fd: RawFd, root: &Path, dir: &ScannedDir) -> Result<()> {
+fn remove_scanned_dir(
+    root_fd: RawFd,
+    root: &Path,
+    dir: &ScannedDir,
+    now: DateTime<Utc>,
+    cooldown_secs: u64,
+) -> Result<()> {
     let path = root.join(&dir.rel_path);
     let Some((parent_fd, leaf)) = open_parent_at(root_fd, &dir.rel_path)? else {
         return Ok(());
@@ -328,6 +370,15 @@ fn remove_scanned_dir(root_fd: RawFd, root: &Path, dir: &ScannedDir) -> Result<(
     let child_stat = sfs::fstat(child_fd.as_raw_fd())?;
     drop(child_fd);
     if child_stat.st_dev as u64 != dir.dev || child_stat.st_ino as u64 != dir.ino {
+        return Ok(());
+    }
+    // 删源或清理子目录会刷新父目录 mtime，清理前按最新时间重新判断冷却期。
+    let Some(mtime) =
+        DateTime::from_timestamp(child_stat.st_mtime, child_stat.st_mtime_nsec as u32)
+    else {
+        return Ok(());
+    };
+    if !scan::is_stable(mtime, now, cooldown_secs) {
         return Ok(());
     }
     match sfs::unlinkat(parent, &leaf, true) {
@@ -358,13 +409,14 @@ fn ingest_source_inner(
     stop: &AtomicBool,
     before_unlink: &mut dyn FnMut(&Path),
 ) -> Result<SourceIngestReport> {
-    if db.get_tree_by_name(&source.tree)?.is_none() {
+    let Some(tree) = db.get_tree_by_name(&source.tree)? else {
         bail!("{} does not exist (source {})", source.tree, source.id);
-    }
+    };
     let root_fd = open_source_root(&source.path)?;
     let now = Utc::now();
     let mut run = IngestRun {
         source,
+        tree_id: tree.id,
         db,
         store,
         root_fd: root_fd.as_raw_fd(),
@@ -381,13 +433,20 @@ fn ingest_source_inner(
         deduped_files: 0,
         affected_trees: BTreeSet::new(),
         verified_blobs: HashSet::new(),
+        batch_verified: Vec::new(),
     };
     let mut on_entry = |entry| run.process_entry(entry);
     let mut summary = scan_source(source, root_fd.as_raw_fd(), now, stop, &mut on_entry)?;
     run.report.files_skipped += summary.skipped;
     run.flush_batch()?;
     if source.mode == SourceMode::Dropzone {
-        cleanup_scanned_dirs(root_fd.as_raw_fd(), &source.path, &mut summary.dirs);
+        cleanup_scanned_dirs(
+            root_fd.as_raw_fd(),
+            &source.path,
+            &mut summary.dirs,
+            now,
+            source.cooldown_secs,
+        );
     }
     for tree in &run.affected_trees {
         materialize_tree(db, store, tree, false)
@@ -416,8 +475,19 @@ pub fn ingest_all_with_stop(
         if stop.load(Ordering::Relaxed) {
             break;
         }
-        let item = ingest_source_inner(db, store, source, stop, &mut |_| {})?;
-        report.sources.push(item);
+        match ingest_source_inner(db, store, source, stop, &mut |_| {}) {
+            Ok(item) => report.sources.push(item),
+            // 预检后仍可能在提交时撞上历史子树；只隔离这一类冲突，其他错误继续上抛。
+            Err(err)
+                if err
+                    .root_cause()
+                    .to_string()
+                    .starts_with("invalid tree topology: non-directory") =>
+            {
+                crate::warn_log(&format!("source {}: {err:#}", source.id));
+            }
+            Err(err) => return Err(err),
+        }
     }
     Ok(report)
 }

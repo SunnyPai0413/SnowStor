@@ -80,7 +80,7 @@ fn entry_at(rel: &str, kind: EntityKind, st: &libc::stat, target: Option<&str>) 
     })
 }
 
-fn is_stable(mtime: DateTime<Utc>, now: DateTime<Utc>, cooldown_secs: u64) -> bool {
+pub(super) fn is_stable(mtime: DateTime<Utc>, now: DateTime<Utc>, cooldown_secs: u64) -> bool {
     let cooldown = i64::try_from(cooldown_secs)
         .ok()
         .and_then(ChronoDuration::try_seconds);
@@ -123,7 +123,8 @@ pub(super) fn scan_source(
 }
 
 /// 递归只读遍历源目录：随时检查 `stop` 停机标志；登记本轮见过的真实子目录 `(dev, ino)` 供 Dropzone 末尾安全清理空目录；
-/// 软链读目标前后各查一次内核指纹防调包；Dropzone 未满冷却期（`cooldown_secs`）的条目自动跳过留待下轮。
+/// 软链读目标前后各查一次内核指纹防调包；非 UTF-8 路径和软链目标告警跳过。
+/// Dropzone 文件和软链未满冷却期时留待下轮，目录仍递归扫描，清理时再检查冷却期。
 fn walk_at(
     source: &SourceConfig,
     dir_fd: RawFd,
@@ -145,7 +146,11 @@ fn walk_at(
             continue;
         }
         let child = Path::new(rel_dir).join(&name);
-        let rel_path = child.to_str().ok_or_else(|| anyhow!("non-UTF-8 path"))?;
+        let Some(rel_path) = child.to_str() else {
+            crate::warn_log(&format!("non-UTF-8 path; skipping: {child:?}"));
+            summary.skipped += 1;
+            continue;
+        };
         let Some(stat) = fstatat_opt(dir_fd, &name)? else {
             continue;
         };
@@ -187,7 +192,11 @@ fn walk_at(
                 continue;
             }
             let Ok(target) = target.into_string() else {
-                bail!("non-UTF-8 symlink target for {rel_path}");
+                crate::warn_log(&format!(
+                    "non-UTF-8 symlink target for {rel_path}; skipping"
+                ));
+                summary.skipped += 1;
+                continue;
             };
             entry_at(rel_path, EntityKind::Symlink, &stat2, Some(&target))?
         } else {

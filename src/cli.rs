@@ -451,8 +451,8 @@ impl Drop for SignalPipe {
 
 /// 纯同步轮询入库主循环（不依赖 `tokio`）：
 /// 1. 先安装 `SignalPipe` 接管 Ctrl+C / SIGTERM。
-/// 2. 每轮在独立代码块内以写模式打开 `Store`（拿排他锁）→ 执行 `ingest_all_with_stop` → 打印本轮报告。
-/// 3. 离开代码块立刻 `drop(store)` 释放仓库锁，这样休眠期间其他 `snow` 命令（查询/导出/GC）不会被卡住。
+/// 2. 每轮以写模式打开 `Store`（拿排他锁）→ 执行 `ingest_all_with_stop` → 打印本轮报告。
+/// 3. 单轮打开或入库失败时告警，休眠前释放仓库锁，这样休眠期间其他 `snow` 命令（查询/导出/GC）不会被卡住。
 /// 4. 用 `pipe.wait` 睡满轮询间隔，中途收到 Ctrl+C 立刻醒来跳出循环并由 `Drop` 恢复默认信号。
 ///
 /// 中途报错或断电状态：收到 Ctrl+C 时会先把当前已开始的批次完整刷盘并提交再退出，绝不留半截批次。
@@ -461,10 +461,11 @@ fn run_watch(config: &AppConfig) -> Result<()> {
     let timeout_ms =
         i32::try_from(config.ingest.poll_interval_secs.saturating_mul(1000)).unwrap_or(i32::MAX);
     while !STOP.load(Ordering::SeqCst) {
+        match open_store(config, false)
+            .and_then(|store| ingest_all_with_stop(&store.db, &store.blobs, config, &STOP))
         {
-            let store = open_store(config, false)?;
-            let report = ingest_all_with_stop(&store.db, &store.blobs, config, &STOP)?;
-            print_ingest_report(&report);
+            Ok(report) => print_ingest_report(&report),
+            Err(err) => crate::warn_log(&format!("watch round failed: {err:#}")),
         }
         if STOP.load(Ordering::SeqCst) {
             break;

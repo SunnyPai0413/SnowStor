@@ -2,7 +2,7 @@
 //! - 管什么：用同盘硬链接把只读 Blob 摆成普通目录，方便外部 Caddy/dufs/rclone 直接浏览，且可随时全量重建。
 //! - 会改哪里：只增删改 `<data_root>/views/` 下的目录、硬链接和软链接。
 //! - 绝不会碰什么：绝不写 SQLite，绝不改删 `blobs/` 和用户源目录；
-//!   `views/` 与 `blobs/` 跨盘（EXDEV）一律报错绝不降级复制；父路径或期望目录是软链一律 fail-closed；
+//!   `views/` 与 `blobs/` 跨盘（EXDEV）一律报错绝不降级复制；视图根、树根或父路径是软链一律 fail-closed；
 //!   遇到塞有未托管普通文件（`nlink <= 1`）的非空目录冲突绝不硬删。
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
@@ -41,7 +41,7 @@ enum DiskEntry {
 #[derive(Default)]
 struct Actions {
     stale: Vec<(String, bool)>,               // (path, is_dir), bottom-up
-    dirs: Vec<String>,                        // missing/replaced dirs, top-down
+    dirs: Vec<(String, bool)>,                // (路径, 预检时是否为软链)，自顶向下
     files: Vec<(String, BlobHash, u64, u64)>, // (path, hash, blob_dev, blob_ino)
     symlinks: Vec<(String, String)>,          // (path, target)
 }
@@ -279,7 +279,7 @@ fn walk_disk(dir_fd: RawFd, prefix: &str, disk: &mut BTreeMap<String, DiskEntry>
 
 /// 纯只读规划单棵树的投影动作清单（在动任何文件之前把所有能预见的坑全部排完）：
 /// 1. 预先 `stat_blob` 核验树里每一个期望文件对应的 Blob 都存在、是普通文件且同盘（避免先删旧视图再半路缺 Blob）。
-/// 2. 逐条对照磁盘现状：祖先或期望目录是软链立刻 fail-closed；期望文件/软链但原地是目录时，用 `BTreeMap::range`
+/// 2. 逐条对照磁盘现状：祖先软链仅在期望为目录时放行；期望文件/软链但原地是目录时，用 `BTreeMap::range`
 ///    检查所有后代，只要混有未托管文件立刻报错保护；`(dev, ino)` 相同的硬链接或目标一致的软链直接记 `unchanged`。
 /// 3. 把磁盘上多余的旧条目按路径深度**从深到浅**排好（供阶段 1 自底向上清理）。
 /// 4. 把需新建/替换的目录按深度**从浅到深**排好（供阶段 2 自顶向下创建）。
@@ -315,19 +315,23 @@ fn plan_tree(
     let mut actions = Actions::default();
     for (path, item) in &expected {
         for (i, _) in path.rmatch_indices('/') {
-            if matches!(disk.get(&path[..i]), Some(DiskEntry::Symlink(_))) {
+            if matches!(disk.get(&path[..i]), Some(DiskEntry::Symlink(_)))
+                && !matches!(
+                    expected.get(&path[..i]),
+                    Some(TreeItem::Dir | TreeItem::EmptyDir)
+                )
+            {
                 bail!("parent path {} is a symlink (fail-closed)", &path[..i]);
             }
         }
         if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
-            if matches!(disk.get(path), Some(DiskEntry::Symlink(_))) {
-                bail!("expected directory {path} is a symlink on disk (fail-closed)");
-            }
             if matches!(disk.get(path), Some(DiskEntry::Dir)) {
                 report.unchanged += 1;
             } else {
                 report.dirs_created += 1;
-                actions.dirs.push(path.clone());
+                // 阶段 2 先移除软链并建目录，再处理其子项。
+                let replace_symlink = matches!(disk.get(path), Some(DiskEntry::Symlink(_)));
+                actions.dirs.push((path.clone(), replace_symlink));
             }
             continue;
         }
@@ -380,18 +384,18 @@ fn plan_tree(
     }
     actions
         .dirs
-        .sort_by(|l, r| path_depth(l).cmp(&path_depth(r)).then_with(|| l.cmp(r)));
+        .sort_by(|(l, _), (r, _)| path_depth(l).cmp(&path_depth(r)).then_with(|| l.cmp(r)));
     Ok(actions)
 }
 
 /// 按三阶段严格顺序把 `Actions` 落盘到 `views/{tree}/`：
 /// 1. 阶段 1（自底向上清理）：先删掉不在期望树里的多余文件、软链和空目录，防止旧目录残留子项造成“目录变文件”死锁。
-/// 2. 阶段 2（自顶向下建目录）：逐级补建期望目录（若原地是非软链普通文件则先删再建）。
+/// 2. 阶段 2（自顶向下建目录）：逐级补建期望目录（旧文件或预检确认的叶子软链先删再建）。
 /// 3. 阶段 3（原子替换叶子）：对变更的文件硬链接和软链，先在同父目录建临时名再 `renameat` 瞬间替换，避免空窗期。
 ///
 /// 中途报错或断电状态：`views/{tree}/` 可能停在半同步状态，但 SQLite 和 `blobs/` 丝毫未动，重跑 `snow materialize` 即可完全修平。
 fn apply_tree(store: &BlobStore, views_fd: RawFd, tree: &str, actions: &Actions) -> Result<()> {
-    let tree_fd = ensure_dir_child(views_fd, OsStr::new(tree), &format!("views/{tree}"))?;
+    let tree_fd = ensure_dir_child(views_fd, OsStr::new(tree), &format!("views/{tree}"), false)?;
     let root = tree_fd.as_raw_fd();
     // 阶段 1：自底向上删除失效文件、软链和空目录（任何非 NotFound 的错误都会直接中止，不静默吞错）。
     for (path, is_dir) in &actions.stale {
@@ -399,10 +403,15 @@ fn apply_tree(store: &BlobStore, views_fd: RawFd, tree: &str, actions: &Actions)
             unlink_ignore_notfound(parent.as_raw_fd(), &leaf, *is_dir)?;
         }
     }
-    // 阶段 2：自顶向下创建缺失或由旧文件转换而来的目录。
-    for path in &actions.dirs {
+    // 阶段 2：自顶向下创建目录，只允许替换预检时已识别的叶子软链。
+    for (path, replace_symlink) in &actions.dirs {
         let (parent, leaf) = open_parent_required(root, path)?;
-        drop(ensure_dir_child(parent.as_raw_fd(), &leaf, path)?);
+        drop(ensure_dir_child(
+            parent.as_raw_fd(),
+            &leaf,
+            path,
+            *replace_symlink,
+        )?);
     }
     // 阶段 3：在同父目录用临时名 + 原子 rename 替换变更的硬链接和软链接。
     for (path, hash, dev, ino) in &actions.files {
@@ -425,12 +434,19 @@ fn apply_tree(store: &BlobStore, views_fd: RawFd, tree: &str, actions: &Actions)
     Ok(())
 }
 
-fn ensure_dir_child(parent_fd: RawFd, name: &OsStr, label: &str) -> Result<OwnedFd> {
+fn ensure_dir_child(
+    parent_fd: RawFd,
+    name: &OsStr,
+    label: &str,
+    allow_replace_leaf_symlink: bool,
+) -> Result<OwnedFd> {
     match sfs::openat_dir_nofollow(parent_fd, name) {
         Ok(fd) => return Ok(fd),
         Err(e) if e.kind() == ErrorKind::NotFound => {}
         Err(e) if sfs::is_no_follow_error(&e) => match stat_or_none(parent_fd, name)? {
-            Some(st) if sfs::mode_is_symlink(&st) => bail!("{label} is a symlink (fail-closed)"),
+            Some(st) if sfs::mode_is_symlink(&st) && !allow_replace_leaf_symlink => {
+                bail!("{label} is a symlink (fail-closed)")
+            }
             Some(_) => unlink_ignore_notfound(parent_fd, name, false)?,
             None => {}
         },
