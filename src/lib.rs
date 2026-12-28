@@ -1,4 +1,6 @@
-//! SnowStor: local immutable blob storage + SQLite catalog + materialized views.
+//! `snowstor` 核心库根模块：把 10 个子模块串起来，并只对外暴露命令行与集成测试真正需要的最小接口。
+//! - 管什么：模块装配、零依赖警告输出（`warn_log`），以及最小化公共重导出。
+//! - 绝不会碰什么：不对外暴露底层 POSIX 原语或测试后门，也不引入 `tracing` 日志框架。
 
 pub mod cli;
 pub mod config;
@@ -19,7 +21,7 @@ thread_local! {
     static WARN_CAPTURE: RefCell<Option<Vec<String>>> = const { RefCell::new(None) };
 }
 
-/// Minimal dependency-free warning logger: writes `[WARN] {msg}` to stderr.
+/// 极简无依赖告警输出：直接往 stderr 打印 `[WARN] ...`（仅在内部单元测试捕获时写入线程局部缓冲）。
 pub(crate) fn warn_log(msg: &str) {
     #[cfg(test)]
     {
@@ -36,10 +38,11 @@ pub(crate) fn warn_log(msg: &str) {
     eprintln!("[WARN] {msg}");
 }
 
-/// Capture `warn_log` calls made on this thread while `f` runs (unit tests only).
+/// 仅内部单元测试用：临时捕获当前线程的 `warn_log` 输出。
 #[cfg(test)]
 pub(crate) fn capture_warnings<F: FnOnce() -> R, R>(f: F) -> (R, Vec<String>) {
     struct ClearOnDrop;
+    /// 即使测试闭包中途 panic，`Drop` 也会清空线程局部捕获缓冲，防止污染同一线程的后续测试。
     impl Drop for ClearOnDrop {
         fn drop(&mut self) {
             WARN_CAPTURE.with(|cell| {
@@ -55,7 +58,7 @@ pub(crate) fn capture_warnings<F: FnOnce() -> R, R>(f: F) -> (R, Vec<String>) {
     (result, warnings)
 }
 
-// Minimal intentional public re-exports for main.rs and integration tests:
+// 仅保留 `main.rs` 与集成测试需要的最小公共导出，其余底层实现留在 crate 内部。
 pub use config::{
     AiConfig, AppConfig, GcConfig, IngestConfig, PathsConfig, SourceConfig, SourceMode,
     DEFAULT_ORPHAN_GRACE_SECS, DEFAULT_STAGING_GRACE_SECS,

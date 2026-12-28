@@ -1,4 +1,9 @@
-//! Store session: data_root dirfd `flock` + bidirectional `store_id` binding.
+//! 仓库总门禁：负责给数据目录上进程锁，并核对数据盘和 SQLite 的“配对暗号”。
+//! - 管什么：所有命令动仓库前都要先过这里，确保同时只有一个写者、且没连错数据库。
+//! - 会改哪里：只有在 `snow migrate`（`Init` 模式）时，才会建 `data_root`、写 `<data_root>/.snowstor-store-id`，
+//!   并在 SQLite 的 `store_meta` 表里写入同一串暗号。
+//! - 绝不会碰什么：绝不删除任何 Blob、视图文件或源文件；普通命令找不到库或暗号对不上直接停手，
+//!   绝不会偷偷新建空库（防止后续 GC 把老文件全当孤儿清光）。
 
 use std::ffi::OsStr;
 use std::io::{ErrorKind, Read, Write};
@@ -17,6 +22,10 @@ use crate::model::{generate_store_id, validate_store_id};
 
 pub const STORE_ID_FILE: &str = ".snowstor-store-id";
 
+/// 打开仓库的三种姿态：
+/// - `Init`：只给 `snow migrate` 用，允许新建目录/数据库并成对生成暗号。
+/// - `Existing`：写命令和 GC 用，拿独占排他锁，要求目录、库和暗号必须全都已就绪。
+/// - `ReadOnly`：查询、导出和 `--dry-run` 用，拿共享读锁，只读打开数据库，绝不写盘。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OpenMode {
     Init,
@@ -24,6 +33,8 @@ pub enum OpenMode {
     ReadOnly,
 }
 
+/// 已经通过身份核验并持锁的仓库会话。
+/// `_lock_fd` 只要还活着就一直占着 `data_root` 上的 `flock`，整个 `Store` 被释放时内核会自动解锁。
 pub struct Store {
     _lock_fd: OwnedFd,
     pub blobs: BlobStore,
@@ -41,6 +52,14 @@ impl Store {
         )
     }
 
+    /// 打开仓库并完成加锁与身份配对的主流程：
+    /// 1. 只有 `Init` 才建 `data_root` 目录；其他模式目录不存在直接报错。
+    /// 2. 用不跟软链的方式打开 `data_root` 拿到固定目录句柄，再给它上 `flock`（写排他/读共享）。
+    /// 3. 打开底层 `BlobStore` 和 SQLite（锁顺序固定为“先目录锁、后 SQLite”，防并发 GC 与入库互撞）。
+    /// 4. 读出硬盘上的 `.snowstor-store-id` 和 SQLite 里的 `store_id` 双向比对；全为空时仅 `Init` 才生成并成对写入。
+    ///
+    /// 中途报错或断电状态：`Existing`/`ReadOnly` 全程零写入，原样不动；`Init` 若已落盘暗号文件但写 SQLite 失败，
+    /// 会尽力撤回暗号文件，且下次启动遇到“只有一边有暗号”会直接拒绝，绝不会错配。
     pub fn open_paths(
         data_root: &Path,
         sqlite_path: &Path,
@@ -84,6 +103,7 @@ impl Store {
     }
 }
 
+/// 沿已锚定的 `data_root` 句柄读取 `.snowstor-store-id`，拒绝软链和非普通文件，防止被掉包去读别处。
 fn read_store_id_file(dir_fd: RawFd) -> Result<Option<String>> {
     let name = OsStr::new(STORE_ID_FILE);
     let mut file = match openat_regular_nofollow(dir_fd, name) {
@@ -99,6 +119,7 @@ fn read_store_id_file(dir_fd: RawFd) -> Result<Option<String>> {
     Ok(Some(id.to_owned()))
 }
 
+/// 原子写入 `.snowstor-store-id`：先写进同目录临时文件并 `sync_all` 刷盘，再瞬间改名替换，防写一半断电留半截暗号。
 fn write_store_id_file(dir_fd: RawFd, store_id: &str) -> Result<()> {
     let (mut file, tmp_name) = create_temp_file_at(dir_fd, "store-id", 0o644)
         .with_context(|| format!("failed to create temp file for {STORE_ID_FILE}"))?;
@@ -111,11 +132,13 @@ fn write_store_id_file(dir_fd: RawFd, store_id: &str) -> Result<()> {
         Ok(())
     })();
     if outcome.is_err() {
+        // 写盘或改名已经失败，这里尽力清掉残余临时文件；删失败也没关系，不能覆盖真正的主错误。
         let _ = unlinkat(dir_fd, tmp_name.as_os_str(), false);
     }
     outcome
 }
 
+/// 核对硬盘与 SQLite 两边的暗号：两边一致才放行；只有单边有暗号说明连错库或半损坏，一律直接拒止。
 fn resolve_store_id(
     lock_fd: &OwnedFd,
     db: &MetaDb,
@@ -140,6 +163,7 @@ fn resolve_store_id(
             validate_store_id(&id)?;
             write_store_id_file(dir_fd, &id)?;
             if let Err(err) = db.set_store_id(&id) {
+                // SQLite 没写进去，尽力把刚落盘的暗号文件删回原状；就算删除失败也不影响把真正的数据库错误抛给用户。
                 let _ = unlinkat(dir_fd, OsStr::new(STORE_ID_FILE), false);
                 return Err(err).context("failed to persist store_id in sqlite; rolled back");
             }

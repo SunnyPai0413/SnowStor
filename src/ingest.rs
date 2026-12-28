@@ -1,5 +1,9 @@
-//! Unified dropzone/mirror ingester: scan, single-open ingest, batched syncfs + commit,
-//! verified dropzone source deletion, empty-directory cleanup, and affected-tree projection.
+//! 本地文件入库引擎：统一处理 `dropzone`（导完删源）和 `mirror`（只读同步）两种模式。
+//! - 管什么：把配置里的源目录扫一遍，文件去重落盘、按批刷盘并写入 SQLite，再增量刷新受影响的只读视图。
+//! - 会改哪里：写 `<data_root>/staging/` → `<data_root>/blobs/`，写 SQLite（实体/版本/树挂载/线索/Mirror 状态），
+//!   更新 `<data_root>/views/`；**只有 `dropzone` 模式**会在批次落盘提交后删掉已入库的源文件和空子目录。
+//! - 绝不会碰什么：`mirror` 模式绝不修改、改权、硬链接或删除源目录任何东西；
+//!   `dropzone` 绝不在源目录生成临时/隔离文件，删源前只要发现文件被动过立刻停手保留。
 use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsStr;
 use std::io::ErrorKind;
@@ -70,6 +74,8 @@ struct IngestRun<'a> {
 }
 
 impl IngestRun<'_> {
+    /// Mirror 模式快速跳过判断：不只看 `(size, mtime)` 没变，还要确认硬盘上的 Blob 真的还在、
+    /// 且目标树上挂着的还是同类型实体和同一个哈希，防止 Blob 被外力删掉或文件被换成软链时误跳过。
     fn should_skip_mirror(&self, entry: &ScannedEntry) -> Result<bool> {
         if self.source.mode != SourceMode::Mirror {
             return Ok(false);
@@ -108,6 +114,15 @@ impl IngestRun<'_> {
         crate::warn_log(&format!("{reason}: {}", path.display()));
     }
 
+    /// 处理扫描到的单条文件/软链/空目录的主流程：
+    /// 1. Mirror 模式下若状态完全没变，直接跳过。
+    /// 2. 普通文件通过固定源目录句柄单次 `O_NOFOLLOW` 打开，读前读后各核对一次内核指纹（防读到一半被外部改写）。
+    /// 3. 算 SHA-256 并调 `ingest_open_file` 把内容落进 `blobs/`（Dropzone 若命中已有去重 Blob 且本轮还没验过，
+    ///    会强制重读核验旧 Blob 没坏，避免坏 Blob 导致唯一健康源被删）。
+    /// 4. 把记录攒进本批待提交列表（Dropzone 同时登记待删清单，此时还不写库也不删源）。
+    /// 5. 攒够批次文件数或字节上限，立刻调 `flush_batch` 落盘提交。
+    ///
+    /// 中途报错或断电状态：未进入 `flush_batch` 前 SQLite 未提交、源文件全部完好；最多只在 `blobs/` 留下已校验好的只读 Blob，下轮可去重或由 GC 清理。
     fn process_entry(&mut self, entry: ScannedEntry) -> Result<()> {
         if self.should_skip_mirror(&entry)? {
             return self.skip(None);
@@ -179,6 +194,13 @@ impl IngestRun<'_> {
         Ok(())
     }
 
+    /// 提交当前攒满的一批入库数据（决定“什么时候才能安全删源文件”的关键边界）：
+    /// 1. 先对 `blobs/` 所在文件系统执行一次 `syncfs`，确保整批 Blob 真正落到物理磁盘。
+    /// 2. 在单个 SQLite 事务内原子写入整批实体、版本、树挂载、线索和 Mirror 状态，并收集所有受影响的树名（含多树共享实体）。
+    /// 3. 只有第 1、2 步全部成功后，Dropzone 才逐个复核并删除本批源文件（提交完立刻删，避免后续批次失败导致这批下轮重复入库）。
+    ///
+    /// 中途报错或断电状态：第 1 或第 2 步失败，数据库整批回滚且源文件一个不删；
+    /// 第 2 步提交后若突然断电只删了一半源文件，数据已安全在库和 `blobs/` 里，下轮重扫会去重并补删残余源文件。
     fn flush_batch(&mut self) -> Result<()> {
         if self.items.is_empty() {
             return Ok(());
@@ -212,6 +234,13 @@ impl IngestRun<'_> {
     }
 }
 
+/// Dropzone 删源前的最后一道保险：确认源文件从扫描到现在丝毫没被动过，才允许删掉。
+/// 1. 从固定的源根目录句柄逐级无跟随打开父目录。
+/// 2. 软链核对“stat 指纹 → 读软链目标文本 → 再 stat 指纹”；普通文件核对“无跟随打开 → fd fstat → 名字再 fstatat”，
+///    只要设备号/inode/大小/mtime/目标有一处对不上就立刻返回 `Changed` 拒绝删除。
+/// 3. 全都吻合才调用 `unlinkat` 只删名字；若极短窗口内被换成目录（内核返回 `EISDIR`），同样按变化保留。
+///
+/// 中途报错或断电状态：宁可多留一份文件并发告警，也绝不误删外部刚写入的新内容。
 fn unlink_source_if_unchanged(root_fd: RawFd, pending: &PendingDelete) -> Result<UnlinkOutcome> {
     let PendingDelete(rel_path, fp, symlink) = pending;
     let Some((parent_fd, leaf)) = open_parent_at(root_fd, rel_path)? else {
@@ -261,11 +290,13 @@ fn unlink_source_if_unchanged(root_fd: RawFd, pending: &PendingDelete) -> Result
     match sfs::unlinkat(parent, &leaf, false) {
         Ok(()) => Ok(Removed),
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(Missing),
+        // 复核到 unlink 极短瞬间若原文件被换成了目录，Linux 会报 `EISDIR`，直接视为已变化不删。
         Err(err) if err.raw_os_error() == Some(libc::EISDIR) => Ok(Changed),
         Err(err) => Err(err.into()),
     }
 }
 
+/// 仅按深度从深到浅清理“本轮扫描登记过”的非忽略子目录，绝不重新扫盘去误删扫描期间新创建的空目录。
 fn cleanup_scanned_dirs(root_fd: RawFd, root: &Path, dirs: &mut [ScannedDir]) {
     dirs.sort_by_key(|d| std::cmp::Reverse(d.rel_path.matches('/').count()));
     for dir in dirs
@@ -302,6 +333,7 @@ fn remove_scanned_dir(root_fd: RawFd, root: &Path, dir: &ScannedDir) -> Result<(
     match sfs::unlinkat(parent, &leaf, true) {
         Ok(()) => {}
         Err(err) if err.kind() == ErrorKind::NotFound => {}
+        // 目录非空（例如里面还有忽略文件、没过冷却期或被保留的源文件）时内核返回 `ENOTEMPTY`/`EEXIST`，跳过即可。
         Err(err) if matches!(err.raw_os_error(), Some(libc::ENOTEMPTY | libc::EEXIST)) => {}
         Err(err) if sfs::is_no_follow_error(&err) => {
             crate::warn_log(&format!("refusing replaced dir: {}", path.display()));
@@ -311,6 +343,14 @@ fn remove_scanned_dir(root_fd: RawFd, root: &Path, dir: &ScannedDir) -> Result<(
     Ok(())
 }
 
+/// 单个数据源完整一轮入库的主流程：
+/// 1. 先检查目标树是否已在 SQLite 建好，并无跟随锚定源根目录句柄。
+/// 2. 扫描源目录，把符合冷却期的条目逐个喂给 `process_entry`（中途随时响应 `stop` 停止信号）。
+/// 3. 扫完后立刻调 `flush_batch` 提交最后一批尾数（Dropzone 同步安全删掉这批源）。
+/// 4. Dropzone 按深度逆序清理本轮确认过的空子目录（Mirror 跳过此步）。
+/// 5. 仅当本轮真的有入库变更时，按受影响树集合去重刷新 `views/`（Mirror 空轮询完全不碰 `views/`）。
+///
+/// 中途报错或断电状态：哪怕第 5 步投影失败，前面已提交的 Blob 与 SQLite 均已落盘安全，重跑 `snow materialize` 即可补建视图。
 fn ingest_source_inner(
     db: &MetaDb,
     store: &BlobStore,

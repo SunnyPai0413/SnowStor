@@ -1,4 +1,7 @@
-//! Source directory scanning, hard-coded ignore rules, metadata extraction, and nofollow opens.
+//! 源目录只读扫描器：内置忽略规则、不跟软链遍历、冷却期判断和单次无跟随打开源文件。
+//! - 管什么：把源目录里的普通文件、软链接和子目录逐个扫出来，交给 `src/ingest.rs` 攒批入库。
+//! - 会改哪里：全程只读，绝不创建、修改或删除源目录里的任何文件。
+//! - 防什么坑：跳过 Syncthing 临时文件/系统垃圾文件；遇到软链用 `fstatat → readlinkat → fstatat` 二次复核防扫描中途被调包。
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::ErrorKind as EK;
@@ -13,6 +16,7 @@ use crate::config::{SourceConfig, SourceMode};
 use crate::fs::{self as sfs, is_no_follow_error, SourceFingerprint};
 use crate::model::{EntityKind, EntityMeta};
 
+/// 硬编码忽略规则：跳过 Syncthing 临时/状态文件和 macOS/Windows 垃圾文件，入库跳过且 Dropzone 绝不删除。
 fn is_ignored_name(segment: &str) -> bool {
     segment.starts_with(".syncthing.")
         || segment.starts_with("~syncthing~")
@@ -97,6 +101,7 @@ pub(super) fn readlinkat_opt(fd: RawFd, name: &OsStr) -> Result<Option<OsString>
     }
 }
 
+/// 锚定源根目录句柄；`ELOOP`（源路径本身是软链）和 `ENOTDIR`（不是目录）直接拒绝。
 pub(super) fn open_source_root(path: &Path) -> Result<OwnedFd> {
     sfs::open_dir_nofollow(path).map_err(|e| match e.raw_os_error() {
         Some(libc::ELOOP) => anyhow!("source path {} is a symlink; refusing", path.display()),
@@ -117,6 +122,8 @@ pub(super) fn scan_source(
     Ok(summary)
 }
 
+/// 递归只读遍历源目录：随时检查 `stop` 停机标志；登记本轮见过的真实子目录 `(dev, ino)` 供 Dropzone 末尾安全清理空目录；
+/// 软链读目标前后各查一次内核指纹防调包；Dropzone 未满冷却期（`cooldown_secs`）的条目自动跳过留待下轮。
 fn walk_at(
     source: &SourceConfig,
     dir_fd: RawFd,

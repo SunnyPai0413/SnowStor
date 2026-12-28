@@ -1,4 +1,7 @@
-//! Atomic one-shot export of a tree to a brand-new destination directory.
+//! 只读原子导出：把指定目录树（或子树）完整导出到一个**尚不存在的新目录**。
+//! - 管什么：先全量预检目标边界和 Blob 完好性，再在同父目录建私有临时目录（`0700`）写完全部文件，最后一次原子改名发布。
+//! - 会改哪里：只在 `--dest` 所在父目录下建临时目录并原子改名为 `--dest`（文件优先 reflink，权限剥离 setuid/setgid/sticky 只留 `0o0777`）。
+//! - 绝不会碰什么：绝不写 SQLite，绝不改动 `blobs/`、`staging/`、`views/` 或 `data_root`，目标目录已存在立刻报错拒绝合并。
 use std::collections::VecDeque;
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
@@ -39,7 +42,7 @@ fn enqueue_segs(queue: &mut VecDeque<Option<OsString>>, path: &Path, front: bool
     }
 }
 
-/// Resolve symlinks (including dangling ones) component-by-component.
+/// 逐段展开路径里的软链（含悬空软链），用来核对目标绝不会绕进 `data_root`/`blobs/` 等受管理区域。
 fn resolve_path(path: &Path) -> Result<PathBuf> {
     let abs = if path.is_absolute() {
         path.to_path_buf()
@@ -163,6 +166,7 @@ fn preflight_blobs(store: &BlobStore, plan: &[(String, TreeItem)]) -> Result<()>
     Ok(())
 }
 
+/// 导出临时目录守卫：只要没走到最后原子改名并调用 `disarm()`，中途报错退出时 `Drop` 会自动把整个半成品目录树删干净。
 struct StagingDirGuard<'a> {
     parent_fd: RawFd,
     name: OsString,
@@ -186,9 +190,11 @@ impl<'a> StagingDirGuard<'a> {
         self.armed = false;
     }
 }
+/// 任何前序步骤失败提前退出时，自动递归无跟随清理私有临时导出目录，保证绝不给用户留半成品。
 impl Drop for StagingDirGuard<'_> {
     fn drop(&mut self) {
         if self.armed {
+            // `Drop` 中不能抛错；尽力清掉私有 staging 目录，即使失败也不能掩盖导出本身的真实错误。
             let _ = sfs::remove_dir_tree_nofollow(self.parent_fd, &self.name);
         }
     }
@@ -238,7 +244,9 @@ fn export_file(
     let blob = store.open_blob(hash)?;
     let c_leaf =
         CString::new(leaf.as_str()).map_err(|_| anyhow!("invalid export filename: {leaf:?}"))?;
+    // 用 O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC 在已锚定的 staging 父目录里排他创建导出文件，防软链劫持和覆盖同名文件。
     let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    // 调用 Linux `openat` 相对父目录句柄新建 0600 导出文件。
     let fd = unsafe { libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags, 0o600) };
     if fd < 0 {
         bail!(
@@ -246,11 +254,13 @@ fn export_file(
             std::io::Error::last_os_error()
         );
     }
+    // 立刻把内核返回的裸 fd 交给 Rust `File` 托管，离开函数自动关闭。
     let dst = unsafe { File::from_raw_fd(fd) };
     match sfs::copy_or_clone_fd(&blob, &dst)? {
         IngestMethod::Reflink => report.reflinked += 1,
         _ => report.copied += 1,
     }
+    // 只还原 `0o0777` 常规读写执行位，强制剥离 setuid/setgid/sticky 等危险特权位。
     sfs::fchmod_fd(dst.as_raw_fd(), meta.mode & 0o0777)?;
     if let Ok(parsed) = DateTime::parse_from_rfc3339(&meta.mtime) {
         sfs::futimens_fd(
@@ -276,6 +286,13 @@ fn export_symlink(
     Ok(())
 }
 
+/// 原子导出整棵树或指定子树的主流程：
+/// 1. 校验树名、路径与 `--dest` 不落入仓库托管区，读出共享 `TreePlan` 并预检所有待导出 Blob 都在盘上。
+/// 2. 锚定 `--dest` 父目录句柄，二次核对真实路径（`/proc/self/fd`）不在托管区，并确认 `--dest` 尚不存在。
+/// 3. 在同父目录建 `0700` 私有 staging 目录并挂上 `StagingDirGuard`，全程无跟随写入全部目录、文件（优先 reflink + 还原安全权限与 mtime）和软链。
+/// 4. 把 staging 权限放开为 `0755`，调用 `renameat2(RENAME_NOREPLACE)` 瞬间原子发布为 `--dest` 并撤防守卫。
+///
+/// 中途报错或断电状态：原子改名前任何错误都会由 `StagingDirGuard` 自动删除整个临时目录，`--dest` 完全不出现；若极端断电只会在父目录留一个隐藏的 `.snowstor-export-...` 目录，不影响原仓库。
 pub fn export_tree(
     db: &MetaDb,
     store: &BlobStore,

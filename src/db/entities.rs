@@ -1,4 +1,7 @@
-//! Entities, versions, ingest batches, mirror state, and orphan GC.
+//! SQLite 实体、历史版本、批量入库事务、`mirror_state` 与 GC 活跃/孤儿集合查询。
+//! - 管什么：把单批入库、版本追加、元数据原子 patch、孤儿筛选与 Blob 销账全部收口在事务原语里。
+//! - 会改哪里：只读写 SQLite 的 `blobs`/`entities`/`entity_versions`/`tree_entries`/`ingest_clues`/`mirror_state` 表。
+//! - 绝不会碰什么：绝不直接碰硬盘上的 `blobs/`、`views/` 或用户源目录。
 use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
@@ -21,6 +24,7 @@ fn require_entity_conn(conn: &Connection, id: &str) -> Result<EntityRecord> {
     get_entity_conn(conn, id)?.ok_or_else(|| anyhow!("not found: entity {id}"))
 }
 
+/// 全仓唯一的版本追加入口：在现有事务内把实体版本号单调加 1 写入 `entity_versions`（历史版本永久受 GC 保护）。
 fn append_version_tx(
     tx: &Transaction<'_>,
     entity_id: &str,
@@ -124,6 +128,7 @@ impl MetaDb {
         })
     }
 
+    /// 单事务局部修改实体元数据：把读旧值、合并字段、白名单校验和写回锁在同一写事务里，纯改元数据不追加版本。
     pub fn patch_entity_meta(
         &self,
         id: &str,
@@ -170,6 +175,7 @@ impl MetaDb {
         })
     }
 
+    /// 单事务替换文件实体的 Blob 指向：确保新 Blob 已登记、单调追加一条历史版本，再切当前指针（旧版本仍受 GC 保护）。
     pub fn replace_entity_blob(
         &self,
         id: &str,
@@ -342,6 +348,12 @@ impl MetaDb {
         })
     }
 
+    /// 单事务批量提交入库数据的核心入口：
+    /// 1. 同一棵树只查一次 `tree_id` 并缓存，逐条校验类型、Blob 规则和元数据白名单。
+    /// 2. 目标路径已有同类型实体则原地更新（文件追加新版本），并查出挂了该实体的**全部树名**记入 `affected_trees`；类型变了或新路径则建新实体。
+    /// 3. 统一调用 `set_tree_entry_tx` 挂载树条目（强校验树拓扑并刷新被顶替旧实体的 `updated_at`），再更新 `mirror_state` 与 `ingest_clues`。
+    ///
+    /// 中途报错或断电状态：整批在同一个 SQLite 事务内，任意一条失败都会整批回滚，不会留下半套记录。
     pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> Result<IngestBatchResult> {
         let now = Utc::now();
         let ts = format_ts(now);
@@ -434,6 +446,7 @@ impl MetaDb {
         self.with_conn(|conn| active_blob_hashes_conn(conn, &HashSet::new()))
     }
 
+    /// 筛出既没挂在任何树、也没连在任何关系上的孤儿实体；用摘除引用时刷新的 `updated_at` 判断是否熬过宽限期。
     pub fn list_eligible_orphan_entities(
         &self,
         grace: Duration,
@@ -457,6 +470,7 @@ impl MetaDb {
         })
     }
 
+    /// 模拟删掉一批孤儿实体后，剩余实体与所有历史版本仍引用的活跃 Blob 集合（保证 `--dry-run --prune-orphans` 算得跟真删一样准）。
     pub fn active_blob_hashes_excluding_entities(
         &self,
         excluded_entity_ids: &[String],
@@ -465,6 +479,7 @@ impl MetaDb {
         self.with_conn(|conn| active_blob_hashes_conn(conn, &excluded))
     }
 
+    /// 事务内逐个复核仍无树挂载和关系引用后再删实体，依赖外键 `ON DELETE CASCADE` 自动清掉对应版本、线索与 AI 记录。
     pub fn delete_entities_by_ids(&self, entity_ids: &[String]) -> Result<usize> {
         if entity_ids.is_empty() {
             return Ok(0);
@@ -499,6 +514,7 @@ impl MetaDb {
         })
     }
 
+    /// GC 物理删盘后在 SQLite 销账：复核确实不被当前实体或任何历史版本引用才删 `blobs`，并靠外键级联清掉 `mirror_state`。
     pub fn delete_unreferenced_blobs(&self, hashes: &[BlobHash]) -> Result<usize> {
         if hashes.is_empty() {
             return Ok(0);

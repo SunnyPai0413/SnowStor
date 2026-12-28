@@ -1,4 +1,9 @@
-//! POSIX filesystem primitives and local blob store.
+//! 底层文件系统安全原语与本地只读 Blob 仓库（`BlobStore`）。
+//! - 管什么：把所有“碰硬盘”的危险操作统一收口到这里，全程用 Linux 目录句柄（dirfd）+ `O_NOFOLLOW` 防路径穿越和软链劫持。
+//! - 会改哪里：只在 `<data_root>/staging/` 创建临时文件、再原子改名落盘到 `<data_root>/blobs/aa/bb/sha256-...`，
+//!   并对外提供目录/硬链接/软链接/改权/改时间/加锁/整盘刷盘原语。
+//! - 绝不会碰什么：绝不修改用户源文件权限、绝不对源文件建硬链接、绝不覆盖或改写已有的只读 Blob（`0444`），
+//!   也不改已有 Blob 的修改时间（mtime），避免干扰 GC 宽限期判断。
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, ErrorKind, Read, Seek, SeekFrom};
@@ -18,16 +23,20 @@ use sha2::{Digest, Sha256};
 
 use crate::model::{BlobHash, HashAlgorithm};
 
+// 打开目录专用标志：强制必须是目录（O_DIRECTORY）、不跟软链（O_NOFOLLOW）、子进程不继承句柄（O_CLOEXEC）。
 const DIR_FLAGS: libc::c_int = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC;
-// O_NONBLOCK keeps a FIFO/device leaf from blocking `open` before the fstat type check.
+// 打开只读文件专用标志：不跟软链（O_NOFOLLOW）；加 O_NONBLOCK 防止遇到 FIFO 管道或设备文件卡死在 open，等打开后立刻 fstat 验身；O_CLOEXEC 防句柄泄露。
 const FILE_FLAGS: libc::c_int = O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC;
+// 创建暂存文件专用标志：O_CREAT|O_EXCL 让内核确保原本不存在（防撞名和软链劫持），配合 O_NOFOLLOW 和 O_CLOEXEC。
 const TEMP_FLAGS: libc::c_int = O_CREAT | O_EXCL | O_RDWR | O_NOFOLLOW | O_CLOEXEC;
+// Linux FICLONE ioctl 编号：请求文件系统做写时复制（CoW）零拷贝克隆，支持 Btrfs/XFS 等。
 const FICLONE: libc::c_ulong = 0x4004_9409;
 const COPY_BUF_LEN: usize = 64 * 1024;
 
 fn io_err(kind: ErrorKind, msg: &'static str) -> io::Error {
     io::Error::new(kind, msg)
 }
+/// 系统调用被信号（如 Ctrl+C）打断时内核会返回 `EINTR`，自动重试避免误报失败。
 fn retry_eintr<T>(mut f: impl FnMut() -> io::Result<T>) -> io::Result<T> {
     loop {
         match f() {
@@ -46,7 +55,7 @@ fn cstr(name: &OsStr) -> io::Result<CString> {
     CString::new(name.as_bytes())
         .map_err(|_| io_err(ErrorKind::InvalidInput, "path contains NUL byte"))
 }
-/// Reject empty names, `.`, `..`, embedded `/`, and NUL bytes for every `*at` primitive.
+/// 所有 `*at` 原语只认单个文件名，拒绝空名、`.`、`..`、斜杠 `/` 和 NUL，彻底堵死路径穿越。
 fn component_cstr(name: &OsStr) -> io::Result<CString> {
     let b = name.as_bytes();
     let bad = b.is_empty() || b == b"." || b == b".." || b.contains(&b'/') || b.contains(&0);
@@ -55,15 +64,17 @@ fn component_cstr(name: &OsStr) -> io::Result<CString> {
     }
     cstr(name)
 }
+/// 把 Linux 系统调用返回的裸整数 fd 交给 Rust `OwnedFd` 托管，离开作用域自动 `close`，防止句柄泄漏。
 fn owned(fd: libc::c_int) -> io::Result<OwnedFd> {
     (fd >= 0)
+        // 调用方刚从内核拿到全新的有效 fd，这里立刻接管其唯一所有权。
         .then(|| unsafe { OwnedFd::from_raw_fd(fd) })
         .ok_or_else(io::Error::last_os_error)
 }
 fn read_buf<R: Read + ?Sized>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     retry_eintr(|| reader.read(buf))
 }
-/// Single-pass 64 KiB stream from offset 0, returning `(sha256 hex, size)`.
+/// 从偏移 0 开始按 64 KiB 分块单遍流式读写并顺带算 SHA-256，返回 `(hex, 字节数)`。
 fn stream(
     mut read: impl FnMut(&mut [u8], u64) -> io::Result<usize>,
     mut write: impl FnMut(&[u8], u64) -> io::Result<()>,
@@ -90,7 +101,7 @@ fn stream_fd(src: &File, dst: &File) -> io::Result<(String, u64)> {
     )
 }
 fn clone_fd(src: &File, dst: &File) -> bool {
-    // FICLONE clones the whole source into dst; any failure falls back to a streaming copy.
+    // 调用 Linux `ioctl(FICLONE)` 尝试零拷贝克隆整个文件；跨盘或 ext4 等不支持的文件系统会返回失败，自动回退普通复制。
     unsafe { libc::ioctl(dst.as_raw_fd(), FICLONE, src.as_raw_fd()) == 0 }
 }
 fn ensure_regular(file: &File) -> io::Result<()> {
@@ -98,22 +109,30 @@ fn ensure_regular(file: &File) -> io::Result<()> {
         .then_some(())
         .ok_or_else(|| io_err(ErrorKind::InvalidInput, "not a regular file"))
 }
+/// 按路径打开目录拿到固定句柄（dirfd）：带 `O_DIRECTORY|O_NOFOLLOW`，拒跟软链，供后续 `*at` 操作锚定起点。
 pub(crate) fn open_dir_nofollow(path: &Path) -> io::Result<OwnedFd> {
     let c = cstr(path.as_os_str())?;
+    // 调用 Linux `open` 锚定根目录句柄，禁止跟随末尾软链。
     owned(unsafe { libc::open(c.as_ptr(), DIR_FLAGS) })
 }
+/// 沿着已锚定的父目录句柄打开下一级子目录：带 `O_DIRECTORY|O_NOFOLLOW`，防止父目录半路被换成软链。
 pub(crate) fn openat_dir_nofollow(fd: RawFd, name: &OsStr) -> io::Result<OwnedFd> {
     let c = component_cstr(name)?;
+    // 调用 Linux `openat` 相对父目录句柄向下钻一级，绝不跟随软链。
     owned(unsafe { libc::openat(fd, c.as_ptr(), DIR_FLAGS) })
 }
+/// 在已锚定的父目录下打开普通文件：带 `O_NOFOLLOW|O_NONBLOCK` 防止卡死在 FIFO 上，打开后立刻 `fstat` 确认是普通文件。
 pub(crate) fn openat_regular_nofollow(fd: RawFd, name: &OsStr) -> io::Result<File> {
     let c = component_cstr(name)?;
+    // 调用 Linux `openat` 相对父目录句柄打开单个文件，不跟软链且不阻塞设备/管道。
     let file = File::from(owned(unsafe { libc::openat(fd, c.as_ptr(), FILE_FLAGS) })?);
     ensure_regular(&file)?;
     Ok(file)
 }
+/// 按路径直接打开普通文件（不跟末尾软链、不阻塞 FIFO，并立刻 `fstat` 验明是普通文件）。
 pub(crate) fn open_regular_nofollow(path: &Path) -> io::Result<File> {
     let c = cstr(path.as_os_str())?;
+    // 调用 Linux `open` 带 `FILE_FLAGS` 打开目标文件，防软链劫持和管道阻塞。
     let file = File::from(owned(unsafe { libc::open(c.as_ptr(), FILE_FLAGS) })?);
     ensure_regular(&file)?;
     Ok(file)
@@ -130,7 +149,7 @@ pub(crate) fn open_or_create_dir_chain(fd: RawFd, dirs: &[&str], mode: u32) -> i
     }
     Ok(cur)
 }
-/// Open the parent directory of the relative path `rel_components` (the last component is the leaf).
+/// 沿着根目录句柄逐级无跟随打开 `rel_components` 的父目录（最后一段是叶子文件名，不打开）。
 pub(crate) fn open_parent_nofollow(root: RawFd, rel_components: &[&str]) -> io::Result<OwnedFd> {
     let Some((_, parents)) = rel_components.split_last() else {
         return Err(io_err(ErrorKind::InvalidInput, "empty relative path"));
@@ -141,52 +160,70 @@ pub(crate) fn open_parent_nofollow(root: RawFd, rel_components: &[&str]) -> io::
     }
     Ok(cur)
 }
+/// 对已打开的句柄查内核元数据（设备号/inode/大小/修改时间），绝不再按路径名查，防中途调包。
 pub(crate) fn fstat(fd: RawFd) -> io::Result<libc::stat> {
+    // 为 C 结构体 `libc::stat` 零初始化栈内存，马上由内核 `fstat` 填满。
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // 调用 Linux `fstat` 查询已锚定句柄的属性。
     sys_retry(|| unsafe { libc::fstat(fd, &mut st) })?;
     Ok(st)
 }
+/// 按父目录句柄查单个子条目的元数据；`AT_SYMLINK_NOFOLLOW` 保证查的是软链自身而不是目标文件。
 pub(crate) fn fstatat_nofollow(fd: RawFd, name: &OsStr) -> io::Result<libc::stat> {
     let c = component_cstr(name)?;
+    // 为 `libc::stat` 零初始化栈内存，随后由 `fstatat` 填入结果。
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    // 调用 Linux `fstatat(..., AT_SYMLINK_NOFOLLOW)`，绝不跟随软链。
     sys_retry(|| unsafe { libc::fstatat(fd, c.as_ptr(), &mut st, libc::AT_SYMLINK_NOFOLLOW) })?;
     Ok(st)
 }
+/// 按父目录句柄删除单个文件或空目录（`is_dir` 为真时传 `AT_REMOVEDIR`，只删空目录且永不跟软链）。
 pub(crate) fn unlinkat(fd: RawFd, name: &OsStr, is_dir: bool) -> io::Result<()> {
     let c = component_cstr(name)?;
     let flags = if is_dir { libc::AT_REMOVEDIR } else { 0 };
+    // 调用 Linux `unlinkat` 只删当前目录里的这一个名字，不追踪软链指向的目标。
     sys_retry(|| unsafe { libc::unlinkat(fd, c.as_ptr(), flags) }).map(|_| ())
 }
+/// 按父目录句柄创建单个子目录。
 pub(crate) fn mkdirat(fd: RawFd, name: &OsStr, mode: u32) -> io::Result<()> {
     let c = component_cstr(name)?;
+    // 调用 Linux `mkdirat` 在已锚定的父目录下建目录。
     sys_retry(|| unsafe { libc::mkdirat(fd, c.as_ptr(), mode as libc::mode_t) }).map(|_| ())
 }
 fn renameat2(a: RawFd, an: &OsStr, b: RawFd, bn: &OsStr, flags: libc::c_uint) -> io::Result<()> {
     let (an, bn) = (component_cstr(an)?, component_cstr(bn)?);
     let (ap, bp) = (an.as_ptr(), bn.as_ptr());
+    // 调用 Linux `renameat2` 同盘原子改名；传 `RENAME_NOREPLACE` 时若目标已存在由内核直接报 EEXIST 拒绝覆盖。
     sys_retry(|| unsafe { libc::renameat2(a, ap, b, bp, flags) }).map(|_| ())
 }
 pub(crate) fn renameat(a: RawFd, an: &OsStr, b: RawFd, bn: &OsStr) -> io::Result<()> {
     renameat2(a, an, b, bn, 0)
 }
+/// 原子改名且绝不覆盖已有目标（`RENAME_NOREPLACE`），用来守住只读 Blob 不可被替换的底线。
 pub(crate) fn renameat2_noreplace(a: RawFd, an: &OsStr, b: RawFd, bn: &OsStr) -> io::Result<()> {
     renameat2(a, an, b, bn, libc::RENAME_NOREPLACE)
 }
+/// 在同盘两个目录句柄之间建硬链接（flags=0 不跟软链），仅用于把只读 Blob 投影到 `views/`。
 pub(crate) fn hardlinkat(old_fd: RawFd, old: &OsStr, new_fd: RawFd, new: &OsStr) -> io::Result<()> {
     let (old_c, new_c) = (component_cstr(old)?, component_cstr(new)?);
     let (o, n) = (old_c.as_ptr(), new_c.as_ptr());
+    // 调用 Linux `linkat` 建立同盘硬链接，跨盘会由内核返回 EXDEV。
     sys_retry(|| unsafe { libc::linkat(old_fd, o, new_fd, n, 0) }).map(|_| ())
 }
+/// 在父目录句柄下原样创建一条软链接（不要求目标存在，支持悬空链接）。
 pub(crate) fn symlinkat(target: &OsStr, dir_fd: RawFd, name: &OsStr) -> io::Result<()> {
     let target_c = cstr(target)?;
     let name_c = component_cstr(name)?;
+    // 调用 Linux `symlinkat` 原样落盘软链目标文本。
     sys_retry(|| unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd, name_c.as_ptr()) }).map(|_| ())
 }
+/// 读取软链里存的原始目标路径（不跟随目标）；缓冲区不够长时翻倍扩容，上限 64 KiB。
 pub(crate) fn readlinkat(dir_fd: RawFd, name: &OsStr) -> io::Result<OsString> {
     let c = component_cstr(name)?;
     let mut buf = vec![0u8; 4096];
     loop {
         let ptr = buf.as_mut_ptr().cast::<libc::c_char>();
+        // 调用 Linux `readlinkat` 只读软链自身指向的文本内容。
         let len = sys_retry(|| unsafe {
             libc::readlinkat(dir_fd, c.as_ptr(), ptr, buf.len()) as libc::c_int
         })? as usize;
@@ -200,7 +237,9 @@ pub(crate) fn readlinkat(dir_fd: RawFd, name: &OsStr) -> io::Result<OsString> {
         buf.resize(buf.len() * 2, 0);
     }
 }
+/// 复制一份目录句柄并设上 `CLOEXEC` 标记，方便逐级向下钻目录时拥有独立可关闭的句柄。
 pub(crate) fn dup_cloexec(fd: RawFd) -> io::Result<OwnedFd> {
+    // 调用 Linux `fcntl(F_DUPFD_CLOEXEC)` 复制句柄并防子进程继承。
     owned(unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, 0) })
 }
 pub(crate) fn read_dir_names(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
@@ -210,19 +249,27 @@ pub(crate) fn read_dir_names(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
     names.sort();
     Ok(names)
 }
+/// 直接改已打开句柄的权限位（如把暂存 Blob 锁定成 `0444`），绝不按路径名改权，防软链劫持。
 pub(crate) fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
+    // 调用 Linux `fchmod` 按 fd 修改权限。
     sys_retry(|| unsafe { libc::fchmod(fd, mode as libc::mode_t) }).map(|_| ())
 }
+/// 直接改已打开句柄的访问/修改时间（用于导出还原 mtime），同样避免按路径名被调包。
 pub(crate) fn futimens_fd(fd: RawFd, secs: i64, nsec: i64) -> io::Result<()> {
+    // 零初始化 `timespec` 结构体，再填入目标秒与纳秒。
     let mut ts: libc::timespec = unsafe { std::mem::zeroed() };
     ts.tv_sec = secs as _;
     ts.tv_nsec = nsec as _;
+    // 调用 Linux `futimens` 同时设置 atime 和 mtime。
     sys_retry(|| unsafe { libc::futimens(fd, [ts, ts].as_ptr()) }).map(|_| ())
 }
+/// 对已打开的仓库目录句柄上 Linux 协作锁（`LOCK_EX` 写独占 / `LOCK_SH` 读共享），防止 GC 与入库互撞。
 pub(crate) fn flock_fd(fd: RawFd, exclusive: bool) -> io::Result<()> {
     let op = if exclusive { LOCK_EX } else { LOCK_SH };
+    // 调用 Linux `flock` 获取阻塞式进程锁，被信号打断自动重试。
     sys_retry(|| unsafe { libc::flock(fd, op) }).map(|_| ())
 }
+// 通过 `st_mode & S_IFMT` 类型掩码判断文件是目录、软链还是普通文件，比按扩展名或路径判断更可靠。
 pub(crate) fn mode_is_dir(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFDIR
 }
@@ -232,6 +279,7 @@ pub(crate) fn mode_is_symlink(st: &libc::stat) -> bool {
 pub(crate) fn mode_is_file(st: &libc::stat) -> bool {
     (st.st_mode & libc::S_IFMT) == libc::S_IFREG
 }
+/// `ELOOP`（撞见 `O_NOFOLLOW` 软链）和 `ENOTDIR`（撞见 `O_DIRECTORY` 非目录）是内核帮我们拦下越界时的错误码。
 pub(crate) fn is_no_follow_error(err: &io::Error) -> bool {
     matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENOTDIR))
 }
@@ -253,7 +301,7 @@ pub(crate) fn ensure_same_dev(a: RawFd, b: RawFd, label: &str) -> Result<()> {
     }
     Ok(())
 }
-/// `libc::stat` fields: dev, ino, size, mtime_secs, mtime_nanos.
+/// 记录源文件的 5 项内核身份指纹（设备号、inode、字节大小、mtime 秒与纳秒），用于 Dropzone 删源前确认文件没被动过。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct SourceFingerprint(u64, u64, u64, i64, i64);
 impl SourceFingerprint {
@@ -275,11 +323,13 @@ pub(crate) fn unique_temp_name(kind: &str) -> OsString {
     let name = format!(".snowstor-{kind}-{}-{nanos}-{seq}.tmp", std::process::id());
     OsString::from(name)
 }
+/// 在已锚定的目录下排他创建临时文件（`O_CREAT|O_EXCL|O_NOFOLLOW`），撞名自动换号重试最多 16 次。
 pub(crate) fn create_temp_file_at(dir_fd: RawFd, prefix: &str, mode: u32) -> io::Result<TempFile> {
     for _ in 0..16 {
         let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
         let name = OsString::from(format!("{prefix}{}-{seq}.tmp", std::process::id()));
         let c = component_cstr(&name)?;
+        // 调用 Linux `openat` 带 `TEMP_FLAGS` 确保新文件原本不存在且不是软链，杜绝临时文件劫持。
         match owned(unsafe { libc::openat(dir_fd, c.as_ptr(), TEMP_FLAGS, mode as libc::mode_t) }) {
             Ok(fd) => return Ok((File::from(fd), name)),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
@@ -345,16 +395,19 @@ impl Default for LocalIngestOptions {
         }
     }
 }
-/// Removes the staging file (second field) on drop unless `disarm` is called after publish.
+/// 暂存文件自动清理守卫：只有原子发布成功后调用 `disarm()` 才会撤防；
+/// 中途只要校验失败、报错或并发撞名提前退出，`Drop` 会自动把 `staging/` 里留下的临时文件删干净。
 struct StagingGuard<'a>(&'a BlobStore, Option<OsString>);
 impl StagingGuard<'_> {
     fn disarm(&mut self) {
         self.1 = None;
     }
 }
+/// 退出作用域时若仍处于布防状态，自动按 `staging_fd` 删掉半成品临时文件，防止把暂存区塞满。
 impl Drop for StagingGuard<'_> {
     fn drop(&mut self) {
         if let Some(name) = self.1.take() {
+            // `Drop` 中不能抛错；就算清理失败（比如文件已被删或磁盘脱机）也无数据风险，残余文件日后由 GC 回收。
             let _ = unlinkat(self.0.staging_fd(), &name, false);
         }
     }
@@ -382,7 +435,7 @@ fn open_parts(data_root: &Path, create: bool) -> Result<(OwnedFd, OwnedFd)> {
     };
     Ok((open("blobs")?, open("staging")?))
 }
-// Generate one-line accessor methods.
+// 生成单行只读访问器，减少重复样板。
 macro_rules! getter {
     ($vis:vis fn $name:ident($s:ident) -> $ty:ty { $expr:expr }) => {
         $vis fn $name(&$s) -> $ty { $expr }
@@ -463,6 +516,14 @@ impl BlobStore {
         let method = IngestMethod::Deduplicated;
         Ok(PutOutcome { method, size })
     }
+    /// 把一份内容安全落盘到只读 Blob 仓库的核心主流程：
+    /// 1. 先查 `blobs/aa/bb/<hash>` 是否已存在普通文件：命中则直接去重（Dropzone 传 `verify_existing_hash=true` 会重算 SHA-256 确认旧 Blob 没坏，且绝不改其 mtime）。
+    /// 2. 未命中则在 `staging/` 建 `0600` 排他临时文件，并挂上 `StagingGuard` 防半成品泄露。
+    /// 3. 写入内容并核对实际 SHA-256 与预期 `hash` 完全一致，不等立刻报错。
+    /// 4. 用 `fchmod` 把临时文件锁成 `0444` 只读，再确保两级分片目录 `aa/bb/` 存在。
+    /// 5. 用 `renameat2(RENAME_NOREPLACE)` 原子发布到 `blobs/`：成功则解除 `StagingGuard`；若并发撞见已存在（EEXIST），绝不覆盖，改走去重校验（临时文件自动清理）。
+    ///
+    /// 中途报错或断电状态：原子改名前失败或断电，`blobs/` 完好不动，残余临时文件由 `StagingGuard` 或日后 GC 清理；改名一旦成功，落盘的就是完整校验过的只读文件。
     fn stage_and_publish(
         &self,
         hash: &BlobHash,
@@ -511,6 +572,13 @@ impl BlobStore {
             .map_err(|err| anyhow!("failed to open source file {}: {err}", src.display()))?;
         self.ingest_open_file(&src, hash, opts)
     }
+    /// 从已经打开的源文件句柄安全入库 Blob 的主流程：
+    /// 1. 确认算法为 SHA-256，并用 `fstat` 再次确认传入句柄是普通文件。
+    /// 2. 调用 `stage_and_publish`：允许时先试 `FICLONE` 写时复制克隆，克隆成功后必须全量重算 SHA-256 验真；
+    ///    不支持克隆则回退 64 KiB 单遍流式复制，边写边算 SHA-256。
+    /// 3. 原子发布到 `blobs/`；全程只读源文件，永不改源权限也不建硬链接。
+    ///
+    /// 中途报错或断电状态：源文件丝毫不受影响，已有 Blob 不会被覆盖，未发布的临时文件会自动清理或由 GC 回收。
     pub fn ingest_open_file(&self, src: &File, hash: &BlobHash, opts: Opts) -> Result<PutOutcome> {
         ensure_sha256(hash)?;
         if !mode_is_file(&fstat(src.as_raw_fd())?) {
@@ -526,8 +594,11 @@ impl BlobStore {
             }
         })
     }
+    /// 对 `blobs/` 所在文件系统执行一次整盘落盘刷新（绝不刷 `data_root`，避免 `blobs/` 独立挂载时刷错盘）。
+    /// 入库每批末尾只刷这一次，不做逐文件 `fsync`，兼顾吞吐和“提交 SQLite 前 Blob 已落盘”的持久化顺序。
     pub fn syncfs(&self) -> Result<()> {
         let fd = self.blobs_fd.as_raw_fd();
+        // 调用 Linux `syncfs` 把 `blobs_fd` 所属整个挂载点的脏页刷入持久存储。
         sys_retry(|| unsafe { libc::syncfs(fd) }).map_err(|err| anyhow!("syncfs failed: {err}"))?;
         Ok(())
     }

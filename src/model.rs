@@ -1,4 +1,7 @@
-//! Domain models, identifiers, hashes, path validation, and DB records.
+//! 领域核心数据类型、格式校验、安全随机 ID 生成器与数据库记录结构。
+//! - 管什么：定义 `BlobHash`、`EntityMeta`、虚拟路径/树名/源 ID/仓库暗号的统一校验规则，以及各层传递的数据记录。
+//! - 会改哪里：纯内存数据结构与校验逻辑，不碰硬盘也不碰 SQLite（仅生成 ID 时向内核申请随机字节）。
+//! - 绝不会碰什么：随机数获取失败直接 panic（fail-closed），绝不降级成弱伪随机；`EntityMeta` 拒绝未知扩展字段。
 use anyhow::{bail, ensure, Result};
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -21,6 +24,7 @@ pub fn clamp_search_limit(limit: Option<usize>) -> usize {
     let n = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     n.clamp(1, MAX_SEARCH_LIMIT)
 }
+/// 校验数据库里的虚拟路径：禁止前导/尾随 `/`、空段、`.`、`..`、`\` 和 NUL，守住所有树路径不穿越的底线。
 pub fn validate_virtual_path(path: &str) -> Result<()> {
     let ok = !path.contains(['\0', '\\'])
         && path.trim_matches('/') == path
@@ -155,6 +159,7 @@ impl fmt::Display for EntityKind {
         f.write_str(self.as_str())
     }
 }
+/// 实体元数据白名单（`deny_unknown_fields`）：只收 `mtime`/`mode`/`uid`/`gid`/`symlink_target`，拒绝 `xattr`/`acl` 等未支持字段。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMeta {
@@ -196,10 +201,12 @@ str_enum! {
     Done => "done",
     Ignored => "ignored",
 }
+/// 向内核申请真随机字节（供 ULID、实体 UUID 和仓库 `store_id` 暗号使用）：被信号打断则重试，其他失败直接 panic 绝不降级弱随机。
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let mut filled = 0usize;
     while filled < N {
+        // 调用 Linux `getrandom` 获取密码学级随机字节，flags=0 表示等待内核熵池就绪。
         match unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), N - filled, 0) } {
             n @ 1.. => filled += n as usize,
             -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}

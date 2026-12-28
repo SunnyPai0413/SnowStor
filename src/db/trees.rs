@@ -1,4 +1,7 @@
-//! Trees, tree entries, single-query `TreePlan` loading, and cycle-checked entity relations.
+//! 目录树、树挂载拓扑校验、共享投影/导出蓝图 `TreePlan` 与实体关系 DAG 判环。
+//! - 管什么：管理多棵虚拟目录树和实体父子关系，并统一用单次 `LEFT JOIN` 产出给 `materialize` 和 `export` 共用的 `TreePlan`。
+//! - 会改哪里：只读写 SQLite 的 `trees`/`tree_entries`/`entity_relations` 表（摘除引用时顺带刷新 `entities.updated_at`）。
+//! - 绝不会碰什么：不直接碰硬盘；写库和读库双向拦住非法树名、悬空外键和“文件/软链下面挂子节点”的坏拓扑。
 use std::collections::{btree_map::Entry, BTreeMap};
 
 use anyhow::{anyhow, bail, Result};
@@ -92,6 +95,12 @@ pub(crate) fn resolve_tree_id_tx(tx: &Transaction<'_>, tree_name: &str) -> Resul
     tree_id_or_err(tx, tree_name)
 }
 
+/// 事务内挂载/覆盖单个树条目的核心入口（写库拓扑门禁）：
+/// 1. 校验虚拟路径，并逐级检查所有严格祖先：只要任一祖先已是文件或软链（非目录），直接拒绝。
+/// 2. 若当前挂载的是文件或软链，用 `path/`..`path0` 索引范围查是否已有子条目，有则直接拒绝。
+/// 3. 若原地原本挂着另一个旧实体，刷新旧实体的 `updated_at`（让孤儿宽限期从此刻起算），再写入新挂载。
+///
+/// 中途报错或断电状态：运行在调用方写事务内，报错自动回滚，绝不往库里放进无法合法投影或导出的坏树结构。
 pub(crate) fn set_tree_entry_tx(
     tx: &Transaction<'_>,
     tree_id: i64,
@@ -194,6 +203,7 @@ impl MetaDb {
         })
     }
 
+    /// 删除整棵树：删除前先把树上所有挂着实体的 `updated_at` 刷成当前时间，避免刚删树就把老文件立刻送进 GC。
     pub fn delete_tree(&self, name: &str) -> Result<bool> {
         validate_tree_name(name)?;
         let now = now_rfc3339();
@@ -314,6 +324,9 @@ impl MetaDb {
         })
     }
 
+    /// 单次 `LEFT JOIN` 读出整棵树（或子树）的完整蓝图，供 `materialize` 和 `export` 共用：
+    /// 1. 校验树名和每条虚拟路径，明确区分 `entity_id IS NULL`（合法空目录）和外键损坏（直接报错）。
+    /// 2. 自动为深层路径补齐隐式父目录 `TreeItem::Dir`，并在读取阶段再次检查文件/软链不能有子项（防外部改坏 DB）。
     pub fn load_tree_plan(&self, tree_name: &str, prefix: Option<&str>) -> Result<TreePlan> {
         validate_tree_name(tree_name)?;
         let mut entries = BTreeMap::new();
@@ -376,6 +389,7 @@ impl MetaDb {
         })
     }
 
+    /// 建立实体父子关系：拒绝自环，在写事务内用 `WITH RECURSIVE` 确认 `child_id` 无法到达 `parent_id` 后才写入，防 DAG 成环。
     pub fn add_relation(
         &self,
         parent_id: &str,

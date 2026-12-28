@@ -1,4 +1,7 @@
-//! Authoritative SQLite database: connection management, schema v2, and shared helpers.
+//! 唯一权威元数据账本（SQLite）：管连接打开、持久化 PRAGMA 核验、Schema v2 建表/迁移和事务辅助。
+//! - 管什么：把所有表结构（实体/版本/关系/树/线索/Mirror/AI/暗号）收口在单个 SQLite 文件里。
+//! - 会改哪里：只读写 `sqlite_path`（及其 `-wal`/`-shm`）；只有 `initialize` 允许建库或升级 Schema。
+//! - 绝不会碰什么：`open_existing`/`open_readonly` 绝不自动建空库或回退内存库；遇到比当前程序更新的未来 Schema 一律拒绝。
 use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard};
@@ -126,6 +129,7 @@ fn configure_connection_pragmas(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 写连接配置：设完后必须逐项读回核对 `WAL`、`synchronous=FULL`、`foreign_keys=ON` 真实生效，绝不盲信语句没报错。
 fn configure_write_connection(conn: &Connection) -> Result<()> {
     configure_connection_pragmas(conn)?;
     let journal_mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
@@ -135,6 +139,7 @@ fn configure_write_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// 在单个 `Immediate` 事务内把库初始化或从 v1 增量升级到 v2；若遇到比程序更新的未来版本直接拒绝，失败整库回滚。
 fn migrate_to_latest(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = schema_version_conn(&tx)?;
@@ -204,6 +209,7 @@ impl MetaDb {
         }
     }
 
+    /// 初始化/迁移专用入口（仅 `snow migrate` 调用）：允许建父目录与新库，校验 PRAGMA 并升级到最新 Schema v2。
     pub fn initialize(path: &Path, embedding_dim: Option<usize>) -> Result<Self> {
         validate_embedding_dim(embedding_dim)?;
         if let Some(parent) = path.parent() {
@@ -222,6 +228,7 @@ impl MetaDb {
         Ok(Self::from_connection(conn, embedding_dim))
     }
 
+    /// 正常读写打开已初始化数据库：不带 `SQLITE_OPEN_CREATE`，文件缺失或版本不是 v2 直接报错。
     pub fn open_existing(path: &Path, embedding_dim: Option<usize>) -> Result<Self> {
         validate_embedding_dim(embedding_dim)?;
         let conn = open_existing_connection(
@@ -233,6 +240,7 @@ impl MetaDb {
         Ok(Self::from_connection(conn, embedding_dim))
     }
 
+    /// 严格只读打开数据库（供查询、导出与 `--dry-run` 用）：文件缺失或版本不对直接报错，绝不回退空内存库。
     pub fn open_readonly(path: &Path, embedding_dim: Option<usize>) -> Result<Self> {
         validate_embedding_dim(embedding_dim)?;
         let conn = open_existing_connection(
@@ -263,6 +271,7 @@ impl MetaDb {
         f(&conn)
     }
 
+    /// 统一写事务封装：一律用 `TransactionBehavior::Immediate` 一开始就拿写锁，避免读写中途升级锁引发死锁。
     pub(crate) fn with_tx<T>(&self, f: impl FnOnce(&Transaction<'_>) -> Result<T>) -> Result<T> {
         let mut conn = self.lock()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -396,6 +405,7 @@ pub(crate) fn parse_ts(raw: &str) -> Result<DateTime<Utc>> {
         .map_err(|err| anyhow!("invalid database data: bad timestamp {raw:?}: {err}"))
 }
 
+/// 事务内登记 Blob 元数据：已存在时只核对字节大小一致，绝不顺手刷新 `verified_at` 假装重验过磁盘内容。
 pub(crate) fn ensure_blob_tx(
     tx: &Transaction<'_>,
     hash: &BlobHash,

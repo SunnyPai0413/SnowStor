@@ -1,4 +1,7 @@
-//! Runtime configuration: CLI > env > TOML > defaults.
+//! 运行时配置加载与防呆校验（优先级：`CLI > SNOWSTOR_* 环境变量 > TOML > 默认值`）。
+//! - 管什么：解析 `snowstor.toml`，用 `deny_unknown_fields` 拦住拼错字段，并在启动前校验目录不重叠、时长不溢出。
+//! - 会改哪里：纯内存读取配置与 `canonicalize` 查路径，绝不往硬盘或 SQLite 写任何东西。
+//! - 防什么坑：漏写 `mode` 默认是安全的只读 `mirror`，绝不静默变成会删原文件的 `dropzone`。
 use crate::model::{validate_source_id, validate_tree_name, MAX_DURATION_SECS};
 use anyhow::{anyhow, ensure, Result};
 use serde::Deserialize;
@@ -42,6 +45,7 @@ impl Default for GcConfig {
 pub struct AiConfig {
     pub embedding_dim: Option<usize>,
 }
+/// 数据源模式：默认是只读不删源的 `Mirror`，必须显式写 `mode = "dropzone"` 才允许入库后删源文件。
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum SourceMode {
@@ -119,6 +123,8 @@ impl AppConfig {
         self.validate()?;
         Ok(self)
     }
+    /// 启动前全量配置校验：检查路径非空、宽限期/轮询间隔在安全范围内（防 chrono 溢出 panic），
+    /// 并禁止任意源目录互相套娃或与 `data_root`/`blobs`/`staging`/`views`/`sqlite_path`（含 `-wal`/`-shm`）重叠。
     pub fn validate(&self) -> Result<()> {
         let data_root = self.paths.data_root.as_os_str();
         let sqlite = self.paths.sqlite_path.as_os_str();
@@ -197,9 +203,7 @@ impl AppConfig {
         Ok(())
     }
 }
-/// Normalize a path for overlap checks: make it absolute, canonicalize the
-/// longest existing prefix (resolving symlinks), then lexically apply the
-/// remaining components (`.`/`..`).
+/// 规范化路径用于重叠检测：先转绝对路径，对最长已存在前缀调用 `canonicalize` 展开软链，再词法折叠尚未创建的尾部 `.`/`..`。
 fn normalize_path_for_overlap(path: &Path) -> Result<PathBuf> {
     let absolute = if path.is_absolute() {
         path.to_path_buf()

@@ -1,4 +1,8 @@
-//! Clap CLI definitions, command dispatch, and pure-sync `watch` loop.
+//! `snow` 命令行入口：参数解析、配置优先级合并、按命令加锁派发，以及纯同步的 `snow watch` 监听循环。
+//! - 管什么：把用户敲的命令翻译成 `Store::open` + 对应业务调用，并负责用 Linux 自管道处理 Ctrl+C 优雅退出。
+//! - 会改哪里：只读查询、导出和 `--dry-run` 走 `OpenMode::ReadOnly` 共享锁绝不改库；写命令走 `OpenMode::Existing` 排他锁；
+//!   仅 `snow migrate` 走 `OpenMode::Init` 初始化建库；`entity replace` 会把新文件写进 `blobs/` 并追加版本。
+//! - 绝不会碰什么：绝不自己绕开 `Store` 门禁直接动硬盘或 SQLite；`watch` 休眠期间主动释放仓库锁，不阻塞其他只读/管理命令。
 use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -252,6 +256,11 @@ pub enum AiCommand {
     },
 }
 
+/// 命令行总分发入口：
+/// 1. 按 `CLI > 环境变量 > TOML > 默认值` 加载并校验全部配置（含路径重叠和时长上界检查）。
+/// 2. 按子命令路由到对应处理函数，由每个分支按读写性质拿对应的仓库锁再干活。
+///
+/// 中途报错或断电状态：配置校验不过直接退出，硬盘和 SQLite 一点不碰。
 pub fn run(cli: Cli) -> Result<()> {
     let config = load_config(&cli.global)?;
     match cli.command {
@@ -308,6 +317,7 @@ fn load_config(global: &GlobalArgs) -> Result<AppConfig> {
         .map_err(|err| anyhow!("failed to load configuration: {err}"))
 }
 
+/// 除 `migrate` 外所有命令的统一开库门禁：`read_only = true` 拿共享读锁且只读开库，`false` 拿排他写锁。
 fn open_store(config: &AppConfig, read_only: bool) -> Result<Store> {
     Store::open(
         config,
@@ -343,20 +353,24 @@ fn run_ingest(config: &AppConfig) -> Result<()> {
     Ok(())
 }
 
+// `watch` 专用的全局信号通信槽：Linux 信号处理函数里不能加锁也不能分配内存，只能原子写标志并往自管道塞 1 字节。
 static STOP: AtomicBool = AtomicBool::new(false);
 static SIGNAL_FD: AtomicI32 = AtomicI32::new(-1);
 
+/// 收到 `SIGINT`（Ctrl+C）或 `SIGTERM` 时由内核异步回调：只置停机标志并往管道写 1 字节叫醒正在休眠的 `poll`。
 extern "C" fn on_signal(_sig: libc::c_int) {
     STOP.store(true, Ordering::SeqCst);
     let fd = SIGNAL_FD.load(Ordering::SeqCst);
     if fd >= 0 {
         let byte = 1u8;
+        // 调用 async-signal-safe 的 Linux `write` 往非阻塞自管道塞 1 字节；管道已满写失败也无妨，说明已有唤醒字节在里面。
         unsafe {
             libc::write(fd, (&byte as *const u8).cast::<libc::c_void>(), 1);
         }
     }
 }
 
+/// 纯同步 `watch` 的信号自管道守卫：把读写两端交给 `OwnedFd` 托管，退出时通过 `Drop` 自动恢复系统默认信号处理并关掉 fd。
 struct SignalPipe {
     read: OwnedFd,
     _write: OwnedFd,
@@ -365,17 +379,22 @@ struct SignalPipe {
 impl SignalPipe {
     fn install() -> Result<Self> {
         let mut fds = [0; 2];
+        // 调用 Linux `pipe2` 建自唤醒管道：`O_NONBLOCK` 防止连按 Ctrl+C 写满管道卡死信号回调，`O_CLOEXEC` 防句柄漏给子进程。
         if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_NONBLOCK | libc::O_CLOEXEC) } != 0 {
             return Err(std::io::Error::last_os_error().into());
         }
+        // 立刻把内核刚创建的读写两个裸 fd 交给 `OwnedFd` 托管，确保任何路径退出都不会泄露句柄。
         let (read, write) = unsafe { (OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1])) };
         STOP.store(false, Ordering::SeqCst);
         SIGNAL_FD.store(write.as_raw_fd(), Ordering::SeqCst);
         let handler: extern "C" fn(libc::c_int) = on_signal;
+        // 零初始化 C 结构体 `sigaction`，准备接管 SIGINT 和 SIGTERM。
         let mut sa: libc::sigaction = unsafe { std::mem::zeroed() };
         sa.sa_sigaction = handler as usize;
+        // 清空信号掩码，不额外屏蔽其他信号。
         unsafe { libc::sigemptyset(&mut sa.sa_mask) };
         for sig in [libc::SIGINT, libc::SIGTERM] {
+            // 调用 Linux `sigaction` 注册自定义停机回调，避免按 Ctrl+C 直接强杀导致当前批次写到一半中断。
             if unsafe { libc::sigaction(sig, &sa, std::ptr::null_mut()) } != 0 {
                 SIGNAL_FD.store(-1, Ordering::SeqCst);
                 return Err(std::io::Error::last_os_error().into());
@@ -394,9 +413,11 @@ impl SignalPipe {
             revents: 0,
         };
         loop {
+            // 调用 Linux `poll` 零 CPU 占用地等 `timeout_ms` 毫秒，或等管道收到信号字节瞬间唤醒。
             let rc = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
             if rc > 0 {
                 let mut buf = [0u8; 32];
+                // 把自管道里攒着的唤醒字节排空，保持管道状态干净（忽略读返回值）。
                 unsafe {
                     libc::read(self.read.as_raw_fd(), buf.as_mut_ptr().cast(), buf.len());
                 }
@@ -416,15 +437,25 @@ impl SignalPipe {
     }
 }
 
+/// `watch` 无论正常退出还是报错返回，`Drop` 都会自动把 `SIGINT`/`SIGTERM` 还原成系统默认行为、把全局写端 fd 置回 `-1`，
+/// 随后两个 `OwnedFd` 也会自动关闭管道句柄，绝不留下野信号回调。
 impl Drop for SignalPipe {
     fn drop(&mut self) {
         for sig in [libc::SIGINT, libc::SIGTERM] {
+            // 调用 Linux `signal(..., SIG_DFL)` 恢复默认信号处理，防止句柄关闭后信号回调还在往失效 fd 写数据。
             unsafe { libc::signal(sig, libc::SIG_DFL) };
         }
         SIGNAL_FD.store(-1, Ordering::SeqCst);
     }
 }
 
+/// 纯同步轮询入库主循环（不依赖 `tokio`）：
+/// 1. 先安装 `SignalPipe` 接管 Ctrl+C / SIGTERM。
+/// 2. 每轮在独立代码块内以写模式打开 `Store`（拿排他锁）→ 执行 `ingest_all_with_stop` → 打印本轮报告。
+/// 3. 离开代码块立刻 `drop(store)` 释放仓库锁，这样休眠期间其他 `snow` 命令（查询/导出/GC）不会被卡住。
+/// 4. 用 `pipe.wait` 睡满轮询间隔，中途收到 Ctrl+C 立刻醒来跳出循环并由 `Drop` 恢复默认信号。
+///
+/// 中途报错或断电状态：收到 Ctrl+C 时会先把当前已开始的批次完整刷盘并提交再退出，绝不留半截批次。
 fn run_watch(config: &AppConfig) -> Result<()> {
     let pipe = SignalPipe::install().context("failed to install signal handlers")?;
     let timeout_ms =
@@ -606,6 +637,12 @@ fn run_entity(config: &AppConfig, command: EntityCommand) -> Result<()> {
             );
         }
         EntityCommand::Replace { id, source_file } => {
+            // 替换文件实体内容的 4 步顺序：
+            // 1. 先核对实体存在且是文件类型，再单次 `O_NOFOLLOW` 打开源文件并固定 fd（防读取中途路径被调包）。
+            // 2. 在同一个 fd 上取 `fstat` 元数据并算 SHA-256。
+            // 3. 把新内容原子写进 `blobs/` 并执行一次 `syncfs` 落盘。
+            // 4. 单事务更新 SQLite 指向新 Blob 并单调追加历史版本（旧版本 Blob 仍保留在库和盘上）。
+            // 中途报错或断电状态：第 4 步前失败数据库原样未动；源文件全程只读绝不修改。
             let e = require_entity(db, &id)?;
             if e.kind != EntityKind::File {
                 bail!("entity {id} is not a file entity");
@@ -673,6 +710,12 @@ fn duration_secs(secs: u64, label: &str) -> Result<Duration> {
     Duration::try_seconds(secs).ok_or_else(|| anyhow!("{label} out of range: {secs}"))
 }
 
+/// `snow gc` 命令入口：
+/// 1. 若配置关闭 GC，直接打印跳过不碰仓库。
+/// 2. 合并 CLI 与配置里的宽限期秒数并做安全范围转换（防止超大秒数导致 chrono 崩溃）。
+/// 3. 按是否 `dry_run` 选择只读共享锁或独占写锁打开 `Store`，再交给 `run_gc_with_db` 执行“先投影、后规划/删除”。
+///
+/// 中途报错或断电状态：`dry_run` 全程零写入；真跑若在投影阶段报错会立刻停手，不删任何 Blob。
 fn run_gc(
     config: &AppConfig,
     prune_orphans: bool,

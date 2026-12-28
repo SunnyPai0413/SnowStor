@@ -1,4 +1,7 @@
-//! AI text semantics, FTS5 search, external embedding storage, and exact cosine Top-K.
+//! AI 文字语义（FTS5 全文搜索）、外部向量存储与纯 Rust 精确余弦 Top-K 检索。
+//! - 管什么：存 AI 生成的描述/标签和外部导入的归一化 f32 向量，提供全文搜索和 Top-K 相似度排序。
+//! - 会改哪里：只读写 SQLite 的 `ai_semantics`、`ai_semantics_fts`、`ai_semantics_embeddings` 表，不碰业务硬盘文件。
+//! - 绝不会碰什么：不内置假向量生成器，也不动态加载任何外部 `.so` 插件，为下一阶段对接独立外部向量库留好干净数据接口。
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
 
@@ -25,8 +28,9 @@ fn warn_skip(entity_id: &str, reason: &str) {
     crate::warn_log(&format!("skipping embedding for {entity_id}: {reason}"));
 }
 
-// --- Vector primitives (pure Rust, little-endian f32) ---
+// --- 纯 Rust 向量校验、L2 归一化与小端序 f32 编解码 ---
 
+/// 严格校验向量非空、不含 NaN/Inf、且 L2 范数大于 0，写入和读库解码都会过这道关。
 pub fn validate_embedding_vector(values: &[f32]) -> Result<()> {
     ensure!(!values.is_empty(), "embedding vector must not be empty");
     ensure!(
@@ -117,7 +121,7 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
     Ok((score as f32).clamp(-1.0, 1.0))
 }
 
-// --- AI semantics + FTS5 ---
+// --- AI 文本语义与 FTS5 全文检索 ---
 
 type RawSemantic = (
     String,
@@ -276,6 +280,7 @@ impl MetaDb {
         })
     }
 
+    /// FTS5 全文检索：把用户输入按空白切词并转义双引号，避免引号/减号等 FTS5 语法字符把查询搞报错，按 `bm25` 相关性排序。
     pub fn search_semantics(
         &self,
         query: &str,
@@ -303,8 +308,9 @@ impl MetaDb {
         })
     }
 
-    // --- External embeddings + exact cosine Top-K ---
+    // --- 外部向量存取与精确余弦 Top-K 检索 ---
 
+    /// 导入单条外部向量：核对实体存在和 `[ai].embedding_dim`（若配置），做 L2 归一化后以小端 f32 存入 `ai_semantics_embeddings`。
     pub fn set_ai_embedding(
         &self,
         entity_id: &str,
@@ -383,6 +389,10 @@ impl MetaDb {
         })
     }
 
+    /// 纯 Rust 精确余弦相似度检索（无外部插件依赖）：
+    /// 1. 校验查询向量维度并 L2 归一化，用单次 `LEFT JOIN` 流式遍历全部已存向量。
+    /// 2. 遇到维度不匹配、损坏字节或零范数记录时只打 `warn_log` 并跳过，不让单条坏数据拖垮整次检索。
+    /// 3. 用容量上限为 `limit` 的最小堆（`BinaryHeap<Reverse<RankedHit>>`）维持 `O(N log K)` Top-K，最后按分数降序、同分 `entity_id` 升序稳定输出。
     pub fn vec_search(
         &self,
         query_vec: &[f32],
@@ -483,7 +493,7 @@ impl MetaDb {
     }
 }
 
-/// Natural order = better hit is greater: higher score, then lower `entity_id`.
+/// Top-K 排序包装：更优命中更大（分数高优先，同分时 `entity_id` 字典序靠前优先），配合 `Reverse` 构成小根堆淘汰最差项。
 struct RankedHit(VectorSearchHit);
 impl PartialEq for RankedHit {
     fn eq(&self, other: &Self) -> bool {
