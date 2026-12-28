@@ -24,9 +24,9 @@ pub fn clamp_search_limit(limit: Option<usize>) -> usize {
     let n = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
     n.clamp(1, MAX_SEARCH_LIMIT)
 }
-/// 校验数据库里的虚拟路径：禁止前导/尾随 `/`、空段、`.`、`..`、`\` 和 NUL，守住所有树路径不穿越的底线。
+/// 校验数据库里的虚拟路径：仅 `/` 分段，段内 `\` 是普通字符；禁止前导/尾随 `/`、空段、`.`、`..` 和 NUL。
 pub fn validate_virtual_path(path: &str) -> Result<()> {
-    let ok = !path.contains(['\0', '\\'])
+    let ok = !path.contains('\0')
         && path.trim_matches('/') == path
         && path.split('/').all(|s| !matches!(s, "" | "." | ".."));
     ensure!(ok, "invalid virtual path: {path:?}");

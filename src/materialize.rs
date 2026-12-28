@@ -240,7 +240,7 @@ fn walk_disk(dir_fd: RawFd, prefix: &str, disk: &mut BTreeMap<String, DiskEntry>
         let Some(name) = name_os.to_str() else {
             bail!("non-UTF-8 path component in views: {name_os:?}");
         };
-        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\0']) {
             bail!("invalid path component in views: {name:?}");
         }
         let rel = if prefix.is_empty() {

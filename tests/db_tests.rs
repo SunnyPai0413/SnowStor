@@ -473,7 +473,7 @@ fn entities_meta_trees_versions_and_atomic_batch() {
         .unwrap();
     assert_eq!(entry.tree_id, tree.id);
     assert_eq!(entry.entity_id.as_deref(), Some(file.id.as_str()));
-    for bad in ["", "/abs", "a/", "a//b", "../a", "a/../b", "a\\b", "a\0b"] {
+    for bad in ["", "/abs", "a/", "a//b", "../a", "a/../b", "a\0b"] {
         assert_err_contains(
             db.mount_tree_entry("photos", bad, None),
             "invalid virtual path",

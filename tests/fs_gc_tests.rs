@@ -189,11 +189,11 @@ fn ingest_local_file_reflink_or_copy_never_modifies_or_hardlinks_source() {
 
 #[test]
 fn virtual_path_tree_name_and_exdev_guards() {
-    for good in ["a", "a/b.txt", "dir.with.dots/file-1", "x/y/z"] {
+    for good in ["a", "a/b.txt", "dir.with.dots/file-1", "x/y/z", "a\\b"] {
         validate_virtual_path(good).unwrap();
     }
     for bad in [
-        "", "/abs", "a/", "a//b", ".", "..", "../a", "a/../b", "a\\b", "a\0b",
+        "", "/abs", "a/", "a//b", ".", "..", "../a", "a/../b", "a\0b",
     ] {
         assert_err_contains(validate_virtual_path(bad), "invalid virtual path");
     }

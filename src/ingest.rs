@@ -58,6 +58,31 @@ enum UnlinkOutcome {
 
 use UnlinkOutcome::{Changed, Missing, Removed};
 
+/// 仅在读取源路径时把权限错误降为告警，仓库读写和批次提交错误仍须上抛。
+fn source_access<T>(
+    source: &SourceConfig,
+    rel: &str,
+    result: Result<T, impl Into<anyhow::Error>>,
+) -> Result<Option<T>> {
+    match result.map_err(Into::into) {
+        Ok(value) => Ok(Some(value)),
+        Err(err)
+            if err
+                .downcast_ref::<std::io::Error>()
+                .is_some_and(|e| e.kind() == ErrorKind::PermissionDenied) =>
+        {
+            let path = source.path.join(rel);
+            crate::warn_log(&format!(
+                "source {}: {err:#}; skipping: {}",
+                source.id,
+                path.display()
+            ));
+            Ok(None)
+        }
+        Err(err) => Err(err),
+    }
+}
+
 struct IngestRun<'a> {
     source: &'a SourceConfig,
     tree_id: i64,
@@ -164,14 +189,21 @@ impl IngestRun<'_> {
         };
         if kind == EntityKind::File {
             let abs = self.source.path.join(&rel_path);
-            let Some((mut file, fp)) = open_source_file_at(self.root_fd, &rel_path)? else {
+            let opened = open_source_file_at(self.root_fd, &rel_path);
+            let Some(opened) = source_access(self.source, &rel_path, opened)? else {
+                return self.skip(None);
+            };
+            let Some((mut file, fp)) = opened else {
                 return self.skip(Some(format!("source disappeared: {}", abs.display())));
             };
             if fp != entry.fingerprint {
                 return self.skip(Some(format!("changed before read: {}", abs.display())));
             }
-            let (hash, size) = sfs::hash_file_sha256(&mut file)?;
-            let st = sfs::fstat(file.as_raw_fd())?;
+            let read = sfs::hash_file_sha256(&mut file)
+                .and_then(|(hash, size)| Ok((hash, size, sfs::fstat(file.as_raw_fd())?)));
+            let Some((hash, size, st)) = source_access(self.source, &rel_path, read)? else {
+                return self.skip(None);
+            };
             let after_fp = SourceFingerprint::from_stat(&st);
             if !sfs::mode_is_file(&st) || after_fp != entry.fingerprint || size != entry.size {
                 return self.skip(Some(format!("changed during read: {}", abs.display())));
@@ -412,7 +444,16 @@ fn ingest_source_inner(
     let Some(tree) = db.get_tree_by_name(&source.tree)? else {
         bail!("{} does not exist (source {})", source.tree, source.id);
     };
-    let root_fd = open_source_root(&source.path)?;
+    let mut report = SourceIngestReport {
+        source_id: source.id.clone(),
+        mode: source.mode,
+        tree: source.tree.clone(),
+        ..Default::default()
+    };
+    let Some(root_fd) = source_access(source, "", open_source_root(&source.path))? else {
+        report.files_skipped += 1;
+        return Ok(report);
+    };
     let now = Utc::now();
     let mut run = IngestRun {
         source,
@@ -421,12 +462,7 @@ fn ingest_source_inner(
         store,
         root_fd: root_fd.as_raw_fd(),
         before_unlink,
-        report: SourceIngestReport {
-            source_id: source.id.clone(),
-            mode: source.mode,
-            tree: source.tree.clone(),
-            ..Default::default()
-        },
+        report,
         items: Vec::new(),
         deletes: Vec::new(),
         bytes: 0,

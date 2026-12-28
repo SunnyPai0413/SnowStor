@@ -123,7 +123,7 @@ pub(super) fn scan_source(
 }
 
 /// 递归只读遍历源目录：随时检查 `stop` 停机标志；登记本轮见过的真实子目录 `(dev, ino)` 供 Dropzone 末尾安全清理空目录；
-/// 软链读目标前后各查一次内核指纹防调包；非 UTF-8 路径和软链目标告警跳过。
+/// 软链读目标前后各查一次内核指纹防调包；非 UTF-8 路径、非 UTF-8 软链目标和无效元数据告警跳过。
 /// Dropzone 文件和软链未满冷却期时留待下轮，目录仍递归扫描，清理时再检查冷却期。
 fn walk_at(
     source: &SourceConfig,
@@ -137,7 +137,11 @@ fn walk_at(
     if stop.load(Ordering::Relaxed) {
         return Ok(());
     }
-    for name in sfs::read_dir_names(dir_fd)? {
+    let Some(names) = super::source_access(source, rel_dir, sfs::read_dir_names(dir_fd))? else {
+        summary.skipped += 1;
+        return Ok(());
+    };
+    for name in names {
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
@@ -151,37 +155,56 @@ fn walk_at(
             summary.skipped += 1;
             continue;
         };
-        let Some(stat) = fstatat_opt(dir_fd, &name)? else {
+        // 只跳过无权访问的当前条目，不拦截 on_entry 或递归中上抛的仓库错误。
+        macro_rules! read_source {
+            ($op:expr) => {{
+                let Some(value) = super::source_access(source, rel_path, $op)? else {
+                    summary.skipped += 1;
+                    continue;
+                };
+                value
+            }};
+        }
+        let Some(stat) = read_source!(fstatat_opt(dir_fd, &name)) else {
             continue;
+        };
+        let mut scan_entry = |kind, st: &libc::stat, target: Option<&str>| {
+            entry_at(rel_path, kind, st, target)
+                .inspect_err(|err| {
+                    crate::warn_log(&format!("{err:#}; skipping: {rel_path}"));
+                    summary.skipped += 1;
+                })
+                .ok()
         };
         if sfs::mode_is_dir(&stat) {
             let child_fd = match sfs::openat_dir_nofollow(dir_fd, &name) {
-                Ok(fd) => fd,
                 Err(e) if e.kind() == EK::NotFound => continue,
                 Err(e) if is_no_follow_error(&e) => bail!("refusing to traverse {rel_path}"),
-                Err(e) => return Err(e.into()),
+                result => read_source!(result),
             };
             let child_raw = child_fd.as_raw_fd();
-            let ds = sfs::fstat(child_raw)?;
+            let ds = read_source!(sfs::fstat(child_raw));
+            let Some(entry) = scan_entry(EntityKind::Group, &ds, None) else {
+                continue;
+            };
             let (dev, ino) = (ds.st_dev as u64, ds.st_ino as u64);
             summary.dirs.push(ScannedDir {
                 rel_path: rel_path.to_owned(),
                 dev,
                 ino,
             });
-            let entry = entry_at(rel_path, EntityKind::Group, &ds, None)?;
             on_entry(entry)?;
             walk_at(source, child_raw, rel_path, now, stop, summary, on_entry)?;
             continue;
         }
         let entry = if sfs::mode_is_file(&stat) {
-            entry_at(rel_path, EntityKind::File, &stat, None)?
+            scan_entry(EntityKind::File, &stat, None)
         } else if sfs::mode_is_symlink(&stat) {
             let fp1 = SourceFingerprint::from_stat(&stat);
-            let Some(target) = readlinkat_opt(dir_fd, &name)? else {
+            let Some(target) = read_source!(readlinkat_opt(dir_fd, &name)) else {
                 continue;
             };
-            let Some(stat2) = fstatat_opt(dir_fd, &name)? else {
+            let Some(stat2) = read_source!(fstatat_opt(dir_fd, &name)) else {
                 continue;
             };
             if !sfs::mode_is_symlink(&stat2) || SourceFingerprint::from_stat(&stat2) != fp1 {
@@ -198,10 +221,11 @@ fn walk_at(
                 summary.skipped += 1;
                 continue;
             };
-            entry_at(rel_path, EntityKind::Symlink, &stat2, Some(&target))?
+            scan_entry(EntityKind::Symlink, &stat2, Some(&target))
         } else {
             continue;
         };
+        let Some(entry) = entry else { continue };
         if source.mode == SourceMode::Dropzone && !is_stable(entry.mtime, now, source.cooldown_secs)
         {
             summary.skipped += 1;

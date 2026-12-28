@@ -756,6 +756,78 @@ fn mirror_directory_replaced_by_file_keeps_history_and_ingests_other_sources() {
 }
 
 #[test]
+fn ingest_and_materialize_preserve_literal_backslashes() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.source_dir("src");
+    let paths = [r"a\b.txt", "a/b.txt", r"dir\name/child.txt", "plain.txt"];
+    for path in paths {
+        write_file(&src.join(path), path.as_bytes());
+    }
+
+    let source = mirror("src", "main", &src, 0);
+    let report = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(report.batches_committed, 1);
+    assert_eq!(report.files_ingested, paths.len());
+    assert_eq!(report.files_skipped, 0);
+    assert!(report.materialized);
+
+    // 再次投影时要能原样识别已有的文件和目录。
+    let report = materialize_tree(&env.db, &env.store, "main", false).unwrap();
+    assert_eq!(report.unchanged, paths.len() + 2);
+    for path in paths {
+        assert!(entity_id_at(&env, "main", path).is_some(), "{path}");
+        assert_eq!(
+            fs::read(env.view_path("main", path)).unwrap(),
+            path.as_bytes()
+        );
+    }
+}
+
+#[test]
+fn ingest_warns_and_continues_after_source_permission_denied() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let src = env.source_dir("src");
+    let file = src.join("blocked-file");
+    let dir = src.join("blocked-dir");
+    write_file(&file, b"private");
+    write_file(&dir.join("child"), b"nested");
+    write_file(&src.join("good"), b"good");
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o000)).unwrap();
+    // root 等特权用户仍可能读到 000 文件，无法触发权限错误。
+    if fs::File::open(&file).is_ok() {
+        return;
+    }
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o000)).unwrap();
+    let out = mirror_cmd(&env, &[("main", &src)])
+        .arg("ingest")
+        .output()
+        .unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+    let report = assert_success(&out, "ingest");
+    assert!(report.contains("skipped=2"), "{report}");
+    let warnings = stderr_of(&out);
+    for name in ["blocked-file", "blocked-dir"] {
+        assert!(
+            warnings
+                .lines()
+                .any(|line| line.contains("[WARN]") && line.contains(name)),
+            "{warnings}"
+        );
+        assert!(tree_entry(&env, "main", name).is_none());
+    }
+    assert_eq!(fs::read(env.view_path("main", "good")).unwrap(), b"good");
+
+    // 恢复权限后下轮补齐，已入库的正常文件无需重读。
+    let source = mirror("main", "main", &src, 0);
+    let retry = ingest_source(&env.db, &env.store, &source).unwrap();
+    assert_eq!(retry.files_ingested, 2);
+    assert_eq!(retry.files_skipped, 1);
+}
+
+#[test]
 fn ingest_skips_non_utf8_names_and_symlink_targets() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
