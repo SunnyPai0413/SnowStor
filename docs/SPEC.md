@@ -84,7 +84,10 @@
 ## 6. GC 与导出
 
 - **GC（`snow gc`）**：仅显式触发；`[gc].enabled = false` 时跳过。开启时先执行 `materialize_all`（`--dry-run` 同步 dry-run），投影失败即中止 GC。统一 `plan_gc` + `apply_gc`：`--dry-run --prune-orphans` 与真实执行共用同一计划，通过排除拟删除孤儿实体（当前与历史版本）引用精确计算拟释放的孤儿 Blob。按需（`--prune-orphans`）清理孤儿实体（不在 `tree_entries` 与 `entity_relations`，宽限期 `orphan_grace_secs` 默认 7 天，以摘除引用时刷新的 `entities.updated_at` 判定），再删除未被 `entities ∪ entity_versions` 引用且 `mtime` 超宽限期的孤儿 Blob 与超 `staging_grace_secs`（默认 7 天）的 `staging/` 普通文件，并同步删除 SQLite 中对应已清盘失效 Blob 的 `blobs` 与 `mirror_state` 记录（防止 Mirror 跳过重入库）；物理删除中途失败对已删项即时 DB 对账后再返回错误。
-- **导出（`snow export --tree <t> [--virtual-path <p>] --dest <dir>`）**：只读导出，**仅允许导出到不存在的新目录**（目标已存在即拒绝），拒绝落入 `data_root`/`blobs/`/`staging/`/`views/`（含经 symlink 解析逃逸）。先完成计划与 Blob 预检，再在同父目录创建私有 staging 目录（`0700`）完成全部写入：优先 reflink 零拷贝（不做逐文件 `fsync`），在发布前对临时文件 fd 调用 `fchmod`（仅还原 `0o0777`，严禁还原 `setuid`/`setgid`/`sticky` 位）与 `futimens`，还原 symlink 与空目录；全部完成后单次 `renameat2(RENAME_NOREPLACE)` 原子 rename 发布，失败自动清理 staging，保证零部分写入、零越界。
+- **导出（`snow export --tree <t> [--virtual-path <p>] --dest <dir>`）** 只读访问仓库，**仅允许导出到不存在的新目录**，拒绝落入 `data_root`、`blobs/`、`staging/` 或 `views/`（含软链解析后的路径）。计划与 Blob 预检通过后，在目标父目录下创建私有临时目录（`0700`）。全部完成后用 `renameat2(RENAME_NOREPLACE)` 原子发布，失败时清理临时目录。应以 root 运行，属主还原失败会中止导出并报错。
+  1. 从浅到深建目录，临时使用 `0755`。
+  2. 普通文件优先 reflink，不逐文件 `fsync`。写完后依次恢复已记录的 UID/GID、`mode & 0o0777` 和纳秒级 mtime，剥离 setuid、setgid 和 sticky 位。软链按原始目标创建，用 `AT_SYMLINK_NOFOLLOW` 恢复链接自身的 UID/GID 和 mtime，不改权限。
+  3. 从深到浅按普通文件的顺序恢复目录元数据。`--virtual-path` 选中目录时，最后将其元数据应用到 `--dest` 本身。没有关联实体的目录使用 `0755`。
 
 ## 7. CLI 与配置
 

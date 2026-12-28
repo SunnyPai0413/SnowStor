@@ -328,10 +328,25 @@ impl MetaDb {
     /// 1. 校验树名和每条虚拟路径，明确区分 `entity_id IS NULL`（合法空目录）和外键损坏（直接报错）。
     /// 2. 自动为深层路径补齐隐式父目录 `TreeItem::Dir`，并在读取阶段再次检查文件/软链不能有子项（防外部改坏 DB）。
     pub fn load_tree_plan(&self, tree_name: &str, prefix: Option<&str>) -> Result<TreePlan> {
+        self.load_tree_plan_with_meta(tree_name, prefix, |_, _| {})
+    }
+
+    /// 导出还需要投影蓝图中省略的目录和软链元数据，从同一次查询取出，避免二次读库。
+    pub(crate) fn load_tree_plan_with_meta(
+        &self,
+        tree_name: &str,
+        prefix: Option<&str>,
+        mut on_non_file: impl FnMut(&str, &EntityMeta),
+    ) -> Result<TreePlan> {
         validate_tree_name(tree_name)?;
         let mut entries = BTreeMap::new();
         for entry in self.list_tree_entries(tree_name, prefix)? {
             let path = entry.virtual_path;
+            if let Some(entity) = &entry.entity {
+                if matches!(entity.kind, EntityKind::Group | EntityKind::Symlink) {
+                    on_non_file(&path, &entity.meta);
+                }
+            }
             let mut item = match entry.entity {
                 None => TreeItem::EmptyDir,
                 Some(entity) => match entity.kind {

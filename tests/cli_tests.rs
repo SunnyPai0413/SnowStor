@@ -690,6 +690,117 @@ fn cli_tree_entity_ingest_and_export_smoke() {
 }
 
 #[test]
+fn cli_export_restores_read_only_dirs_and_nanosecond_mtimes() {
+    let env = Env::new();
+    let parent = env.group_entity("main", "service");
+    let child = env.group_entity("main", "service/private");
+    let (file, _, _) = env.file_entity("main", "service/private/data", b"payload", 0o640);
+    let link = env.symlink_entity("main", "service/private/link", "data");
+    let owner = fs::metadata(env.root()).unwrap();
+    for (id, mode, nanos) in [
+        (parent, 0o7555, 123_456_789),
+        (child, 0o500, 987_654_321),
+        (file, 0o4640, 111_222_333),
+        (link, 0o000, 444_555_666),
+    ] {
+        env.db
+            .patch_entity_meta(
+                &id,
+                Some(format!("2020-01-01T00:00:00.{nanos:09}Z")),
+                Some(mode),
+                Some(Some(owner.uid())),
+                Some(Some(owner.gid())),
+                None,
+            )
+            .unwrap();
+    }
+
+    // 整树和子树导出都应还原 service 本身，包括它作为 --dest 的情况。
+    for subtree in [false, true] {
+        let dest = env.root().join(if subtree { "sub" } else { "full" });
+        let mut args = vec!["export", "--tree", "main", "--dest", dest.to_str().unwrap()];
+        if subtree {
+            args.extend(["--virtual-path", "service"]);
+        }
+        env.ok(&args);
+        let service = if subtree { dest } else { dest.join("service") };
+        let private = service.join("private");
+        assert_eq!(fs::read(private.join("data")).unwrap(), b"payload");
+        assert_eq!(
+            fs::read_link(private.join("link")).unwrap(),
+            Path::new("data")
+        );
+        for (path, mode, nanos) in [
+            (&service, 0o555, 123_456_789),
+            (&private, 0o500, 987_654_321),
+            (&private.join("data"), 0o640, 111_222_333),
+            (&private.join("link"), 0o777, 444_555_666),
+        ] {
+            let m = fs::symlink_metadata(path).unwrap();
+            assert_eq!(m.mode() & 0o7777, mode, "{path:?}");
+            assert_eq!(
+                (m.mtime(), m.mtime_nsec()),
+                (1_577_836_800, nanos),
+                "{path:?}"
+            );
+            assert_eq!((m.uid(), m.gid()), (owner.uid(), owner.gid()), "{path:?}");
+        }
+        // TempDir 以普通用户运行时也要能清理只读目录。
+        for path in [&service, &private] {
+            fs::set_permissions(path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+    }
+}
+
+#[test]
+fn cli_export_restores_distinct_owners_or_reports_eperm() {
+    let env = Env::new();
+    let dir = env.group_entity("main", "service");
+    // 父目录 chown 失败时，已经收尾的只读子目录也必须能回滚。
+    let child = env.group_entity("main", "service/private");
+    env.db
+        .patch_entity_meta(&child, None, Some(0o500), None, None, None)
+        .unwrap();
+    let (file, _, _) = env.file_entity("main", "service/private/data", b"payload", 0o640);
+    let link = env.symlink_entity("main", "service/link", "private/data");
+    let root = unsafe { libc::geteuid() } == 0;
+    for (id, path, op, uid, gid) in [
+        (file, "service/private/data", "chown", 1111, 2111),
+        (link, "service/link", "lchown", 1112, 2112),
+        (dir, "service", "chown", 1113, 2113),
+    ] {
+        let (uid, gid) = if root { (uid, gid) } else { (0, 0) };
+        env.db
+            .patch_entity_meta(&id, None, None, Some(Some(uid)), Some(Some(gid)), None)
+            .unwrap();
+        let dest = env.root().join(&id);
+        let args = ["export", "--tree", "main", "--dest", dest.to_str().unwrap()];
+        if root {
+            env.ok(&args);
+            let m = fs::symlink_metadata(dest.join(path)).unwrap();
+            assert_eq!((m.uid(), m.gid()), (uid, gid), "{path}");
+            if op == "lchown" {
+                let target = fs::metadata(dest.join(path)).unwrap();
+                assert_eq!((target.uid(), target.gid()), (1111, 2111));
+            }
+        } else {
+            let err = env.fail(&args);
+            assert!(err.contains(&format!("{op} {path}")), "{err}");
+            assert!(err.contains("EPERM") && err.contains("root"), "{err}");
+            assert!(!dest.exists());
+            assert!(!fs::read_dir(env.root()).unwrap().any(|e| e
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .starts_with(".snowstor-export")));
+            env.db
+                .patch_entity_meta(&id, None, None, Some(None), Some(None), None)
+                .unwrap();
+        }
+    }
+}
+
+#[test]
 fn cli_export_requires_new_destination_and_cleans_up_on_failure() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();

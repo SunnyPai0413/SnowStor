@@ -1,8 +1,8 @@
 //! 只读原子导出：把指定目录树（或子树）完整导出到一个**尚不存在的新目录**。
 //! - 管什么：先全量预检目标边界和 Blob 完好性，再在同父目录建私有临时目录（`0700`）写完全部文件，最后一次原子改名发布。
-//! - 会改哪里：只在 `--dest` 所在父目录下建临时目录并原子改名为 `--dest`（文件优先 reflink，权限剥离 setuid/setgid/sticky 只留 `0o0777`）。
+//! - 会改哪里：只在 `--dest` 所在父目录下建临时目录并原子改名为 `--dest`（文件优先 reflink，文件和目录权限剥离 setuid/setgid/sticky 只留 `0o0777`）。
 //! - 绝不会碰什么：绝不写 SQLite，绝不改动 `blobs/`、`staging/`、`views/` 或 `data_root`，目标目录已存在立刻报错拒绝合并。
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::ErrorKind;
@@ -11,7 +11,7 @@ use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 use chrono::DateTime;
 
 use crate::db::{MetaDb, TreeItem, TreePlan};
@@ -118,42 +118,66 @@ fn ensure_not_managed(resolved_dest: &Path, store: &BlobStore) -> Result<()> {
     Ok(())
 }
 
-fn build_export_plan(
-    tree_name: &str,
+#[derive(Default)]
+struct ExportPlan<'a> {
+    root: Option<&'a EntityMeta>,
+    dirs: Vec<(&'a str, Option<&'a EntityMeta>)>,
+    files: Vec<(&'a str, &'a BlobHash, &'a EntityMeta)>,
+    symlinks: Vec<(&'a str, &'a str, &'a EntityMeta)>,
+}
+
+fn build_export_plan<'a>(
     prefix: Option<&str>,
-    plan: TreePlan,
-) -> Result<Vec<(String, TreeItem)>> {
-    let Some(prefix) = prefix else {
-        return Ok(plan.entries.into_iter().collect());
-    };
-    ensure!(
-        !plan.entries.is_empty(),
-        "virtual path not found in {tree_name}: {prefix}"
-    );
-    let with_slash = format!("{prefix}/");
-    let mut out = Vec::new();
-    for (vpath, item) in plan.entries {
-        if vpath == prefix {
-            if matches!(item, TreeItem::File { .. } | TreeItem::Symlink(_)) {
-                let leaf = prefix.rsplit('/').next().unwrap_or(prefix);
-                return Ok(vec![(leaf.to_string(), item)]);
+    plan: &'a TreePlan,
+    non_file_meta: &'a HashMap<String, EntityMeta>,
+) -> Result<ExportPlan<'a>> {
+    let mut out = ExportPlan::default();
+    if let Some(prefix) = prefix {
+        ensure!(
+            !plan.entries.is_empty(),
+            "virtual path not found in {}: {prefix}",
+            plan.tree_name
+        );
+    }
+    for (vpath, item) in &plan.entries {
+        let rel = match prefix {
+            None => vpath.as_str(),
+            Some(p) if vpath == p => {
+                if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
+                    // 导出子树时，目标目录本身就是所选目录。
+                    out.root = non_file_meta.get(vpath);
+                    continue;
+                }
+                vpath
+                    .rsplit_once('/')
+                    .map_or(vpath.as_str(), |(_, leaf)| leaf)
             }
-            continue;
-        }
-        if let Some(rel) = vpath.strip_prefix(&with_slash) {
-            if !rel.is_empty() {
-                out.push((rel.to_string(), item));
+            Some(p) => {
+                // 跳过 TreePlan 补齐的、位于所选子树之外的隐式祖先。
+                let Some(rel) = vpath.strip_prefix(p).and_then(|s| s.strip_prefix('/')) else {
+                    continue;
+                };
+                rel
+            }
+        };
+        match item {
+            TreeItem::Dir | TreeItem::EmptyDir => out.dirs.push((rel, non_file_meta.get(vpath))),
+            TreeItem::File { hash, meta } => out.files.push((rel, hash, meta)),
+            TreeItem::Symlink(target) => {
+                let meta = non_file_meta
+                    .get(vpath)
+                    .ok_or_else(|| anyhow!("missing symlink metadata: {vpath}"))?;
+                out.symlinks.push((rel, target, meta));
             }
         }
     }
+    out.dirs
+        .sort_by_cached_key(|(rel, _)| rel.split('/').count());
     Ok(out)
 }
 
-fn preflight_blobs(store: &BlobStore, plan: &[(String, TreeItem)]) -> Result<()> {
-    for (_, item) in plan {
-        let TreeItem::File { hash, .. } = item else {
-            continue;
-        };
+fn preflight_blobs(store: &BlobStore, plan: &ExportPlan<'_>) -> Result<()> {
+    for &(_, hash, _) in &plan.files {
         let st = store.stat_blob(hash).map_err(|e| {
             if e.kind() == ErrorKind::NotFound {
                 anyhow!("blob not found: {hash}")
@@ -223,12 +247,62 @@ fn rel_components(rel: &str) -> Result<Vec<&str>> {
     Ok(parts)
 }
 
-fn open_rel_parent(staging_fd: RawFd, parts: &[&str]) -> Result<(OwnedFd, String)> {
-    let (leaf, parents) = parts
-        .split_last()
+fn open_rel_parent(staging_fd: RawFd, rel: &str) -> Result<(OwnedFd, &OsStr)> {
+    let parts = rel_components(rel)?;
+    let parent = sfs::open_parent_nofollow(staging_fd, &parts)?;
+    let &leaf = parts
+        .last()
         .ok_or_else(|| anyhow!("empty export relative path"))?;
-    let parent = sfs::open_or_create_dir_chain(staging_fd, parents, 0o755)?;
-    Ok((parent, (*leaf).to_string()))
+    Ok((parent, OsStr::new(leaf)))
+}
+
+fn restore_owner(
+    rel: &str,
+    meta: &EntityMeta,
+    op: &str,
+    chown: impl FnOnce(u32, u32) -> std::io::Result<()>,
+) -> Result<()> {
+    if meta.uid.is_none() && meta.gid.is_none() {
+        return Ok(());
+    }
+    // POSIX 的 -1 表示保留当前值，不能把显式记录的 -1 当作还原成功。
+    ensure!(
+        meta.uid != Some(u32::MAX) && meta.gid != Some(u32::MAX),
+        "invalid uid or gid for {rel}"
+    );
+    let uid = meta.uid.unwrap_or(u32::MAX);
+    let gid = meta.gid.unwrap_or(u32::MAX);
+    chown(uid, gid).map_err(|err| {
+        let hint = if err.raw_os_error() == Some(libc::EPERM) {
+            " (EPERM: run snow export as root with CAP_CHOWN)"
+        } else {
+            ""
+        };
+        let describe =
+            |id: Option<u32>| id.map_or_else(|| "unchanged".to_owned(), |n| n.to_string());
+        anyhow::Error::new(err).context(format!(
+            "failed to {op} {rel} to uid={} gid={}{hint}",
+            describe(meta.uid),
+            describe(meta.gid)
+        ))
+    })
+}
+
+/// 文件与目录共用同一顺序。chown 可能清除权限位，mtime 必须最后设置。
+fn restore_fd_meta(fd: RawFd, rel: &str, meta: Option<&EntityMeta>) -> Result<()> {
+    // 隐式父目录、NULL 挂载和整树导出的根目录没有对应实体。
+    let Some(meta) = meta else {
+        return sfs::fchmod_fd(fd, 0o755).with_context(|| format!("failed to chmod {rel}"));
+    };
+    restore_owner(rel, meta, "chown", |uid, gid| sfs::fchown_fd(fd, uid, gid))?;
+    sfs::fchmod_fd(fd, meta.mode & 0o0777).with_context(|| format!("failed to chmod {rel}"))?;
+    let mtime = DateTime::parse_from_rfc3339(&meta.mtime)?;
+    sfs::futimens_fd(
+        fd,
+        mtime.timestamp(),
+        i64::from(mtime.timestamp_subsec_nanos()),
+    )
+    .with_context(|| format!("failed to restore mtime for {rel}"))
 }
 
 fn export_file(
@@ -239,11 +313,10 @@ fn export_file(
     meta: &EntityMeta,
     report: &mut ExportReport,
 ) -> Result<()> {
-    let parts = rel_components(rel)?;
-    let (parent_fd, leaf) = open_rel_parent(staging_fd, &parts)?;
+    let (parent_fd, leaf) = open_rel_parent(staging_fd, rel)?;
     let blob = store.open_blob(hash)?;
     let c_leaf =
-        CString::new(leaf.as_str()).map_err(|_| anyhow!("invalid export filename: {leaf:?}"))?;
+        CString::new(leaf.as_bytes()).map_err(|_| anyhow!("invalid export filename: {leaf:?}"))?;
     // 用 O_CREAT|O_EXCL|O_NOFOLLOW|O_CLOEXEC 在已锚定的 staging 父目录里排他创建导出文件，防软链劫持和覆盖同名文件。
     let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // 调用 Linux `openat` 相对父目录句柄新建 0600 导出文件。
@@ -260,15 +333,7 @@ fn export_file(
         IngestMethod::Reflink => report.reflinked += 1,
         _ => report.copied += 1,
     }
-    // 只还原 `0o0777` 常规读写执行位，强制剥离 setuid/setgid/sticky 等危险特权位。
-    sfs::fchmod_fd(dst.as_raw_fd(), meta.mode & 0o0777)?;
-    if let Ok(parsed) = DateTime::parse_from_rfc3339(&meta.mtime) {
-        sfs::futimens_fd(
-            dst.as_raw_fd(),
-            parsed.timestamp(),
-            i64::from(parsed.timestamp_subsec_nanos()),
-        )?;
-    }
+    restore_fd_meta(dst.as_raw_fd(), rel, Some(meta))?;
     report.files_exported += 1;
     Ok(())
 }
@@ -277,11 +342,23 @@ fn export_symlink(
     staging_fd: RawFd,
     rel: &str,
     target: &str,
+    meta: &EntityMeta,
     report: &mut ExportReport,
 ) -> Result<()> {
-    let parts = rel_components(rel)?;
-    let (parent_fd, leaf) = open_rel_parent(staging_fd, &parts)?;
-    sfs::symlinkat(OsStr::new(target), parent_fd.as_raw_fd(), OsStr::new(&leaf))?;
+    let (parent_fd, leaf) = open_rel_parent(staging_fd, rel)?;
+    let fd = parent_fd.as_raw_fd();
+    sfs::symlinkat(OsStr::new(target), fd, leaf)?;
+    restore_owner(rel, meta, "lchown", |uid, gid| {
+        sfs::fchownat_nofollow(fd, leaf, uid, gid)
+    })?;
+    let mtime = DateTime::parse_from_rfc3339(&meta.mtime)?;
+    sfs::utimensat_nofollow(
+        fd,
+        leaf,
+        mtime.timestamp(),
+        i64::from(mtime.timestamp_subsec_nanos()),
+    )
+    .with_context(|| format!("failed to restore symlink mtime for {rel}"))?;
     report.symlinks_exported += 1;
     Ok(())
 }
@@ -289,8 +366,8 @@ fn export_symlink(
 /// 原子导出整棵树或指定子树的主流程：
 /// 1. 校验树名、路径与 `--dest` 不落入仓库托管区，读出共享 `TreePlan` 并预检所有待导出 Blob 都在盘上。
 /// 2. 锚定 `--dest` 父目录句柄，二次核对真实路径（`/proc/self/fd`）不在托管区，并确认 `--dest` 尚不存在。
-/// 3. 在同父目录建 `0700` 私有 staging 目录并挂上 `StagingDirGuard`，全程无跟随写入全部目录、文件（优先 reflink + 还原安全权限与 mtime）和软链。
-/// 4. 把 staging 权限放开为 `0755`，调用 `renameat2(RENAME_NOREPLACE)` 瞬间原子发布为 `--dest` 并撤防守卫。
+/// 3. 在同父目录建 `0700` 私有 staging 目录并挂上 `StagingDirGuard`，先建目录，再写文件和软链。
+/// 4. 从深到浅还原目录元数据，调用 `renameat2(RENAME_NOREPLACE)` 瞬间原子发布为 `--dest` 并撤防守卫。
 ///
 /// 中途报错或断电状态：原子改名前任何错误都会由 `StagingDirGuard` 自动删除整个临时目录，`--dest` 完全不出现；若极端断电只会在父目录留一个隐藏的 `.snowstor-export-...` 目录，不影响原仓库。
 pub fn export_tree(
@@ -310,8 +387,11 @@ pub fn export_tree(
     };
     let (parent_path, dest_name) = split_dest(dest)?;
     ensure_not_managed(&resolve_path(parent_path)?.join(dest_name), store)?;
-    let plan = db.load_tree_plan(tree_name, prefix)?;
-    let plan = build_export_plan(tree_name, prefix, plan)?;
+    let mut non_file_meta = HashMap::new();
+    let tree = db.load_tree_plan_with_meta(tree_name, prefix, |path, meta| {
+        non_file_meta.insert(path.to_owned(), meta.clone());
+    })?;
+    let plan = build_export_plan(prefix, &tree, &non_file_meta)?;
     preflight_blobs(store, &plan)?;
 
     fs::create_dir_all(parent_path)?;
@@ -332,24 +412,30 @@ pub fn export_tree(
     let mut guard = StagingDirGuard::new(&parent_fd, create_staging_dir(parent_fd.as_raw_fd())?);
     let staging_fd = sfs::openat_dir_nofollow(parent_fd.as_raw_fd(), guard.name())?;
     let mut report = ExportReport::default();
-    for (rel, item) in &plan {
-        if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
-            let parts = rel_components(rel)?;
-            sfs::open_or_create_dir_chain(staging_fd.as_raw_fd(), &parts, 0o755)?;
-            report.dirs_created += 1;
-        }
+    let root = staging_fd.as_raw_fd();
+
+    // 1. 从浅到深建骨架，暂不应用备份中的只读目录权限。
+    for &(rel, _) in &plan.dirs {
+        let (parent, leaf) = open_rel_parent(root, rel)?;
+        sfs::mkdirat(parent.as_raw_fd(), leaf, 0o755)?;
+        report.dirs_created += 1;
     }
-    for (rel, item) in &plan {
-        if let TreeItem::File { hash, meta } = item {
-            export_file(store, staging_fd.as_raw_fd(), rel, hash, meta, &mut report)?;
-        }
+
+    // 2. 文件写完、软链创建后立即还原各自的元数据。
+    for &(rel, hash, meta) in &plan.files {
+        export_file(store, root, rel, hash, meta, &mut report)?;
     }
-    for (rel, item) in &plan {
-        if let TreeItem::Symlink(target) = item {
-            export_symlink(staging_fd.as_raw_fd(), rel, target, &mut report)?;
-        }
+    for &(rel, target, meta) in &plan.symlinks {
+        export_symlink(root, rel, target, meta, &mut report)?;
     }
-    sfs::fchmod_fd(staging_fd.as_raw_fd(), 0o755)?;
+
+    // 3. 子项全部落盘后从深到浅收尾，避免创建子项刷新父目录 mtime。
+    for &(rel, meta) in plan.dirs.iter().rev() {
+        let (parent, leaf) = open_rel_parent(root, rel)?;
+        let dir = sfs::openat_dir_nofollow(parent.as_raw_fd(), leaf)?;
+        restore_fd_meta(dir.as_raw_fd(), rel, meta)?;
+    }
+    restore_fd_meta(root, prefix.unwrap_or("."), plan.root)?;
     sfs::renameat2_noreplace(
         parent_fd.as_raw_fd(),
         guard.name(),

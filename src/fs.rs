@@ -249,6 +249,15 @@ pub(crate) fn read_dir_names(dir_fd: RawFd) -> io::Result<Vec<OsString>> {
     names.sort();
     Ok(names)
 }
+pub(crate) fn fchown_fd(fd: RawFd, uid: u32, gid: u32) -> io::Result<()> {
+    sys_retry(|| unsafe { libc::fchown(fd, uid, gid) }).map(|_| ())
+}
+/// 相当于相对父目录句柄执行 lchown，绝不修改链接目标。
+pub(crate) fn fchownat_nofollow(fd: RawFd, name: &OsStr, uid: u32, gid: u32) -> io::Result<()> {
+    let c = component_cstr(name)?;
+    sys_retry(|| unsafe { libc::fchownat(fd, c.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW) })
+        .map(|_| ())
+}
 /// 直接改已打开句柄的权限位（如把暂存 Blob 锁定成 `0444`），绝不按路径名改权，防软链劫持。
 pub(crate) fn fchmod_fd(fd: RawFd, mode: u32) -> io::Result<()> {
     // 调用 Linux `fchmod` 按 fd 修改权限。
@@ -262,6 +271,24 @@ pub(crate) fn futimens_fd(fd: RawFd, secs: i64, nsec: i64) -> io::Result<()> {
     ts.tv_nsec = nsec as _;
     // 调用 Linux `futimens` 同时设置 atime 和 mtime。
     sys_retry(|| unsafe { libc::futimens(fd, [ts, ts].as_ptr()) }).map(|_| ())
+}
+/// 只还原软链自身的 mtime，即使链接悬空也无需解析目标。
+pub(crate) fn utimensat_nofollow(fd: RawFd, name: &OsStr, secs: i64, nsec: i64) -> io::Result<()> {
+    let c = component_cstr(name)?;
+    let times = [
+        libc::timespec {
+            tv_sec: 0,
+            tv_nsec: libc::UTIME_OMIT,
+        },
+        libc::timespec {
+            tv_sec: secs,
+            tv_nsec: nsec,
+        },
+    ];
+    sys_retry(|| unsafe {
+        libc::utimensat(fd, c.as_ptr(), times.as_ptr(), libc::AT_SYMLINK_NOFOLLOW)
+    })
+    .map(|_| ())
 }
 /// 刷新已打开的文件或目录句柄，让改名后的目录项也落盘。
 pub(crate) fn fsync_fd(fd: RawFd) -> io::Result<()> {
@@ -365,6 +392,14 @@ pub(crate) fn remove_dir_tree_nofollow(parent_fd: RawFd, name: &OsStr) -> io::Re
         Err(err) => return Err(err),
     };
     if mode_is_dir(&st) {
+        // 导出可能在收尾或发布时失败。清理前恢复私有目录的访问权限，
+        // 否则普通用户无法打开 0000 目录，或删除 0500 目录中的子项。
+        if st.st_mode & 0o700 != 0o700 && st.st_uid == unsafe { libc::geteuid() } {
+            let c = component_cstr(name)?;
+            sys_retry(|| unsafe {
+                libc::fchmodat(parent_fd, c.as_ptr(), 0o700, libc::AT_SYMLINK_NOFOLLOW)
+            })?;
+        }
         let dir_fd = openat_dir_nofollow(parent_fd, name)?;
         for entry in read_dir_names(dir_fd.as_raw_fd())? {
             remove_dir_tree_nofollow(dir_fd.as_raw_fd(), &entry)?;
