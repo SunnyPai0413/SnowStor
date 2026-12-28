@@ -2,18 +2,13 @@
 
 use clap::Parser;
 use snowstor::cli::{run, Cli};
-use tracing_subscriber::EnvFilter;
 
-#[tokio::main]
-async fn main() {
-    let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_writer(std::io::stderr)
-        .try_init();
-    let cli = Cli::parse();
-    if let Err(err) = run(cli).await {
-        eprintln!("error: {err:#}");
-        std::process::exit(1);
+fn main() -> std::process::ExitCode {
+    match run(Cli::parse()) {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err:#}");
+            std::process::ExitCode::FAILURE
+        }
     }
 }

@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use common::*;
+use snowstor::{BlobStore, EntityKind, NewEntityInput, ResolvedTreeEntry};
 
 fn config_with_source(env: &Env, id: &str, tree: &str, source: &Path) -> PathBuf {
     let path = env.root().join(format!("{id}.toml"));
@@ -16,6 +17,20 @@ fn config_with_source(env: &Env, id: &str, tree: &str, source: &Path) -> PathBuf
     );
     write_file(&path, text.as_bytes());
     path
+}
+
+fn tree_entry(env: &Env, tree: &str, vpath: &str) -> Option<ResolvedTreeEntry> {
+    env.db
+        .list_tree_entries(tree, Some(vpath))
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.virtual_path == vpath)
+}
+
+fn entity_id_at(env: &Env, tree: &str, vpath: &str) -> Option<String> {
+    tree_entry(env, tree, vpath)
+        .and_then(|entry| entry.entity)
+        .map(|entity| entity.id)
 }
 
 #[test]
@@ -34,7 +49,7 @@ fn materialize_incremental_idempotent_content_updates_and_dry_run() {
     let outside = env.root().join("outside-target.txt");
     write_file(&outside, b"outside sentinel");
     env.symlink_entity("main", "escape.txt", outside.to_str().unwrap());
-    env.db.set_tree_entry("main", "empty", None).unwrap();
+    env.db.mount_tree_entry("main", "empty", None).unwrap();
     env.file_entity("other", "other.txt", b"other tree", 0o644);
 
     let views = env.data_root().join("views");
@@ -117,17 +132,8 @@ fn materialize_incremental_idempotent_content_updates_and_dry_run() {
         PathBuf::from("escape.txt")
     );
 
-    env.db.set_tree_entry("main", "escape.txt", None).unwrap();
-    let symlink_to_dir = env.ok(&["materialize", "--tree", "main"]);
-    assert!(
-        symlink_to_dir.contains("materialize dry_run=false linked=0 unchanged=8 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0"),
-        "stdout: {symlink_to_dir}"
-    );
-    assert!(env.view_path("main", "escape.txt").is_dir());
-    assert_eq!(fs::read(&outside).unwrap(), b"outside sentinel");
-
     env.db
-        .set_tree_entry("main", "empty", Some(&top_id))
+        .mount_tree_entry("main", "empty", Some(&top_id))
         .unwrap();
     let dir_to_file = env.ok(&["materialize", "--tree", "main"]);
     assert!(
@@ -135,7 +141,7 @@ fn materialize_incremental_idempotent_content_updates_and_dry_run() {
         "stdout: {dir_to_file}"
     );
     assert_eq!(ino_of(&env.view_path("main", "empty")), ino_of(&top_blob));
-    env.db.set_tree_entry("main", "keep-empty", None).unwrap();
+    env.db.mount_tree_entry("main", "keep-empty", None).unwrap();
     let add_empty = env.ok(&["materialize", "--tree", "main"]);
     assert!(
         add_empty.contains("materialize dry_run=false linked=0 unchanged=9 unlinked=0 dirs_created=1 dirs_removed=0 symlinks_updated=0"),
@@ -151,7 +157,7 @@ fn materialize_incremental_idempotent_content_updates_and_dry_run() {
     env.db.remove_tree_entry("main", "escape.txt").unwrap();
     let cleanup = env.ok(&["materialize", "--tree", "main"]);
     assert!(
-        cleanup.contains("materialize dry_run=false linked=0 unchanged=6 unlinked=2 dirs_created=0 dirs_removed=2 symlinks_updated=0"),
+        cleanup.contains("materialize dry_run=false linked=0 unchanged=6 unlinked=3 dirs_created=0 dirs_removed=1 symlinks_updated=0"),
         "stdout: {cleanup}"
     );
     assert!(!env.view_path("main", "docs/sub").exists());
@@ -224,7 +230,7 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
     // first instead of deadlocking.
     env.symlink_entity("main", "docs/old-link", "readme.txt");
     env.db
-        .set_tree_entry("main", "docs/empty-sub", None)
+        .mount_tree_entry("main", "docs/empty-sub", None)
         .unwrap();
     env.ok(&["materialize", "--tree", "main"]);
     env.db.remove_tree_entry("main", "docs/readme.txt").unwrap();
@@ -242,6 +248,8 @@ fn materialize_file_to_directory_replacement_and_conflicts() {
     assert_eq!(ino_of(&docs_view), ino_of(&replaced_blob));
     assert_eq!(fs::read(&docs_view).unwrap(), b"docs is now a file");
 
+    // A non-empty directory containing unmanaged regular files (nlink == 1) must
+    // fail closed when a file or symlink is expected at that path.
     for symlink_expected in [false, true] {
         let env = Env::new();
         env.db.create_tree("main").unwrap();
@@ -314,6 +322,58 @@ fn materialize_rejects_traversal_and_symlinked_parents() {
 }
 
 #[test]
+fn materialize_rejects_invalid_tree_name_in_db_without_mutation() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    env.file_entity("main", "keep.txt", b"keep content", 0o644);
+    env.ok(&["materialize", "--tree", "main"]);
+    let view = env.view_path("main", "keep.txt");
+    assert_eq!(fs::read(&view).unwrap(), b"keep content");
+
+    sql_exec(
+        env.sqlite_path(),
+        "INSERT INTO trees (name, created_at) VALUES ('../escape', '2026-01-01T00:00:00Z');",
+    );
+    let err = env.fail(&["materialize"]);
+    assert!(err.contains("invalid tree name"), "stderr: {err}");
+    assert_eq!(fs::read(&view).unwrap(), b"keep content");
+    assert!(!env.root().join("escape").exists());
+
+    let err = env.fail(&["materialize", "--tree", "../escape"]);
+    assert!(err.contains("invalid tree name"), "stderr: {err}");
+    assert!(!env.root().join("escape").exists());
+}
+
+#[test]
+fn materialize_fails_closed_when_expected_directory_is_symlink() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    env.db.mount_tree_entry("main", "dir", None).unwrap();
+    let outside = env.root().join("outside-dir");
+    write_file(&outside.join("sentinel.txt"), b"untouched");
+    let main_view = env.data_root().join("views/main");
+    fs::create_dir_all(&main_view).unwrap();
+    let dir_link = main_view.join("dir");
+    env.make_symlink(&dir_link, &outside);
+
+    let dry_err = env.fail(&["materialize", "--tree", "main", "--dry-run"]);
+    assert!(
+        dry_err.contains("symlink") && dry_err.contains("fail-closed"),
+        "stderr: {dry_err}"
+    );
+    let err = env.fail(&["materialize", "--tree", "main"]);
+    assert!(
+        err.contains("symlink") && err.contains("fail-closed"),
+        "stderr: {err}"
+    );
+    assert_eq!(fs::read_link(&dir_link).unwrap(), outside);
+    assert_eq!(
+        fs::read(outside.join("sentinel.txt")).unwrap(),
+        b"untouched"
+    );
+}
+
+#[test]
 fn materialize_all_cleans_deleted_trees_with_symlink_only_unlink() {
     let env = Env::new();
     env.db.create_tree("main").unwrap();
@@ -371,7 +431,7 @@ fn materialize_all_cleans_deleted_trees_with_symlink_only_unlink() {
 #[test]
 fn cli_tree_entity_ingest_and_export_smoke() {
     let env = Env::new();
-    assert!(env.ok(&["migrate"]).contains("schema_version: 1"));
+    assert!(env.ok(&["migrate"]).contains("schema_version: 2"));
     assert!(env
         .ok(&["tree", "create", "main"])
         .contains("created tree main"));
@@ -407,14 +467,12 @@ fn cli_tree_entity_ingest_and_export_smoke() {
         stdout.contains("source cli (tree main): files=1"),
         "stdout: {stdout}"
     );
+    assert!(
+        stdout.contains("sources_deleted=1") && stdout.contains("materialized=true"),
+        "stdout: {stdout}"
+    );
     assert!(!src_file.exists());
-    let id = env
-        .db
-        .get_tree_entry("main", "docs/hello.txt")
-        .unwrap()
-        .unwrap()
-        .entity_id
-        .unwrap();
+    let id = entity_id_at(&env, "main", "docs/hello.txt").unwrap();
     let other_id = env
         .file_entity("main", "other.txt", b"other entity", 0o644)
         .0;
@@ -487,7 +545,7 @@ fn cli_tree_entity_ingest_and_export_smoke() {
     ]);
     let exp = env.ok(&["export", "--tree", "main", "--dest", dest.to_str().unwrap()]);
     assert!(exp.contains("exported: files=2"), "export: {exp}");
-    assert!(exp.contains("empty_directories=1"), "export: {exp}");
+    assert!(exp.contains("symlinks=0"), "export: {exp}");
     assert_eq!(
         fs::read(dest.join("docs/hello.txt")).unwrap(),
         b"cli replaced content"
@@ -506,6 +564,7 @@ fn cli_tree_entity_ingest_and_export_smoke() {
             .timestamp()
     );
     assert!(dest.join("empty/exported").is_dir());
+    let missing_dest = env.root().join("export-missing");
     assert!(env
         .fail(&[
             "export",
@@ -514,9 +573,10 @@ fn cli_tree_entity_ingest_and_export_smoke() {
             "--virtual-path",
             "missing",
             "--dest",
-            dest.to_str().unwrap()
+            missing_dest.to_str().unwrap()
         ])
         .contains("virtual path not found"));
+    assert!(!missing_dest.exists());
     let bad_dest = env.data_root().join("blobs/evil");
     let err = env.fail(&[
         "export",
@@ -530,6 +590,144 @@ fn cli_tree_entity_ingest_and_export_smoke() {
         "stderr: {err}"
     );
     assert!(!bad_dest.exists());
+}
+
+#[test]
+fn cli_export_requires_new_destination_and_cleans_up_on_failure() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let (hello_id, hello_hash, _) =
+        env.file_entity("main", "docs/hello.txt", b"export hello", 0o4755);
+    env.db
+        .patch_entity_meta(
+            &hello_id,
+            Some("2020-05-06T07:08:09Z".to_string()),
+            None,
+            None,
+            None,
+            None,
+        )
+        .unwrap();
+    env.symlink_entity("main", "docs/link.txt", "hello.txt");
+    env.symlink_entity("main", "dangling.txt", "missing-target");
+    env.db
+        .mount_tree_entry("main", "empty/nested", None)
+        .unwrap();
+
+    let dest = env.root().join("new-export");
+    let exp = env.ok(&["export", "--tree", "main", "--dest", dest.to_str().unwrap()]);
+    assert!(
+        exp.contains("exported: files=1 directories=3 symlinks=2"),
+        "stdout: {exp}"
+    );
+    let exported_file = dest.join("docs/hello.txt");
+    assert_eq!(fs::read(&exported_file).unwrap(), b"export hello");
+    let exported_meta = fs::metadata(&exported_file).unwrap();
+    assert_eq!(
+        exported_meta.permissions().mode() & 0o7777,
+        0o0755,
+        "export must strip special mode bits and keep 0o0777 permissions"
+    );
+    assert_eq!(
+        chrono::DateTime::<chrono::Utc>::from(exported_meta.modified().unwrap()).timestamp(),
+        chrono::DateTime::parse_from_rfc3339("2020-05-06T07:08:09Z")
+            .unwrap()
+            .timestamp()
+    );
+    assert!(is_symlink(&dest.join("docs/link.txt")));
+    assert_eq!(
+        fs::read_link(dest.join("docs/link.txt")).unwrap(),
+        PathBuf::from("hello.txt")
+    );
+    assert!(is_symlink(&dest.join("dangling.txt")));
+    assert_eq!(
+        fs::read_link(dest.join("dangling.txt")).unwrap(),
+        PathBuf::from("missing-target")
+    );
+    assert!(dest.join("empty/nested").is_dir());
+    assert_eq!(fs::read_dir(dest.join("empty/nested")).unwrap().count(), 0);
+    let staging_leftovers: Vec<_> = fs::read_dir(env.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".snowstor-export"))
+        .collect();
+    assert!(
+        staging_leftovers.is_empty(),
+        "export must not leave staging dirs behind: {staging_leftovers:?}"
+    );
+
+    // Existing destination directory must be rejected without modification.
+    let err = env.fail(&["export", "--tree", "main", "--dest", dest.to_str().unwrap()]);
+    assert!(err.contains("already exists"), "stderr: {err}");
+    assert_eq!(fs::read(&exported_file).unwrap(), b"export hello");
+    assert_eq!(
+        fs::read_link(dest.join("docs/link.txt")).unwrap(),
+        PathBuf::from("hello.txt")
+    );
+    // Existing destination file must also be rejected.
+    let existing_file = env.root().join("existing-dest");
+    write_file(&existing_file, b"existing file");
+    let err = env.fail(&[
+        "export",
+        "--tree",
+        "main",
+        "--dest",
+        existing_file.to_str().unwrap(),
+    ]);
+    assert!(err.contains("already exists"), "stderr: {err}");
+    assert_eq!(fs::read(&existing_file).unwrap(), b"existing file");
+
+    // Destinations inside the managed data_root or blobs/ must be rejected.
+    let inside_root = env.data_root().join("inside-export");
+    let err = env.fail(&[
+        "export",
+        "--tree",
+        "main",
+        "--dest",
+        inside_root.to_str().unwrap(),
+    ]);
+    assert!(
+        err.contains("refusing to export into the managed data root"),
+        "stderr: {err}"
+    );
+    assert!(!inside_root.exists());
+    let inside_blobs = env.data_root().join("blobs/evil");
+    let err = env.fail(&[
+        "export",
+        "--tree",
+        "main",
+        "--dest",
+        inside_blobs.to_str().unwrap(),
+    ]);
+    assert!(
+        err.contains("refusing to export into the blob store"),
+        "stderr: {err}"
+    );
+    assert!(!inside_blobs.exists());
+
+    // Mid-flight failure (missing blob) must leave neither destination nor staging dirs.
+    let blob = env.store.blob_path(&hello_hash);
+    fs::remove_file(&blob).unwrap();
+    let failed_dest = env.root().join("failed-export");
+    let err = env.fail(&[
+        "export",
+        "--tree",
+        "main",
+        "--dest",
+        failed_dest.to_str().unwrap(),
+    ]);
+    assert!(err.contains("blob not found"), "stderr: {err}");
+    assert!(!failed_dest.exists());
+    let leftovers: Vec<_> = fs::read_dir(env.root())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.starts_with(".snowstor-export"))
+        .collect();
+    assert!(
+        leftovers.is_empty(),
+        "failed export must not leave staging dirs behind: {leftovers:?}"
+    );
+    assert!(staging_empty(&env.store));
 }
 
 #[test]
@@ -591,7 +789,7 @@ fn cli_search_ai_vectors_and_removed_surfaces() {
         "ai", "set-vec", "--entity", &id, "--model", "ext", "--vec", "[3,4]",
     ]);
     assert!(set_vec.contains(&format!("set-vec {id}: model=ext dim=2")));
-    let stored = env.db.get_embedding(&id).unwrap().unwrap();
+    let stored = env.db.get_ai_embedding(&id).unwrap().unwrap();
     assert!((stored.embedding[0] - 0.6).abs() < 1e-6 && (stored.embedding[1] - 0.8).abs() < 1e-6);
     let vec_file = env.root().join("vector.json");
     write_file(&vec_file, b"[0,5]");
@@ -612,7 +810,7 @@ fn cli_search_ai_vectors_and_removed_surfaces() {
         .contains("must not be empty"));
     assert!(env
         .fail(&["ai", "set-vec", "--entity", &id, "--model", "ext", "--vec", "[0,0]"])
-        .contains("non-zero L2 norm"));
+        .contains("non-zero finite L2 norm"));
 
     let vs = env.ok(&["ai", "vec-search", "--vec", "[6,8]", "--limit", "5"]);
     assert!(
@@ -625,10 +823,10 @@ fn cli_search_ai_vectors_and_removed_surfaces() {
         .contains("limit: 1"));
     assert!(env
         .fail(&["ai", "vec-search", "--vec", "[0,0]"])
-        .contains("non-zero L2 norm"));
+        .contains("non-zero finite L2 norm"));
     assert!(env.ok(&["ai", "clear", &id]).contains("true"));
-    assert!(env.db.get_ai_semantic(&id).unwrap().is_none());
-    assert!(env.db.get_embedding(&id).unwrap().is_none());
+    assert!(env.db.get_ai_semantics(&id).unwrap().is_none());
+    assert!(env.db.get_ai_embedding(&id).unwrap().is_none());
 
     for (args, needle) in [
         (vec!["serve"], "serve"),
@@ -641,4 +839,313 @@ fn cli_search_ai_vectors_and_removed_surfaces() {
         let err = env.fail(&args);
         assert!(err.contains(needle), "stderr for {args:?}: {err}");
     }
+}
+
+#[test]
+fn cli_repo_safety_rejects_missing_or_unmigrated_store_without_writes() {
+    let env = Env::new();
+    let base = env.root().join("uninit");
+    let data_root = base.join("data");
+    let sqlite = data_root.join("snowstor.sqlite");
+
+    // Case 1: neither data_root nor SQLite exists.
+    for args in [vec!["gc"], vec!["materialize"]] {
+        let mut cmd = snow_cmd();
+        cmd.arg("--data-root")
+            .arg(&data_root)
+            .arg("--sqlite-path")
+            .arg(&sqlite)
+            .args(&args);
+        let err = assert_failure(
+            &cmd.output().unwrap(),
+            &format!("snow {args:?} on missing store"),
+        );
+        assert!(
+            err.contains("data_root") || err.contains("No such file"),
+            "stderr: {err}"
+        );
+        assert!(
+            !data_root.exists(),
+            "failed command must not create data_root"
+        );
+        assert!(
+            !sqlite.exists(),
+            "failed command must not create an empty SQLite database"
+        );
+    }
+
+    // Case 2: data_root with blobs/views exists, but SQLite is missing.
+    let store = BlobStore::new(&data_root).unwrap();
+    let hash = put_blob(&store, b"precious blob");
+    let blob_path = store.blob_path(&hash);
+    let view_file = data_root.join("views/main/keep.txt");
+    write_file(&view_file, b"precious view");
+    write_file(
+        &data_root.join(".snowstor-store-id"),
+        format!("{}\n", "a".repeat(32)).as_bytes(),
+    );
+    drop(store);
+    assert!(!sqlite.exists());
+
+    for args in [vec!["gc"], vec!["gc", "--dry-run"], vec!["materialize"]] {
+        let mut cmd = snow_cmd();
+        cmd.arg("--data-root")
+            .arg(&data_root)
+            .arg("--sqlite-path")
+            .arg(&sqlite)
+            .args(&args);
+        let err = assert_failure(
+            &cmd.output().unwrap(),
+            &format!("snow {args:?} with missing sqlite"),
+        );
+        assert!(
+            err.contains("database file not found") || err.contains("migrate"),
+            "stderr: {err}"
+        );
+        assert!(!sqlite.exists(), "missing SQLite must never be created");
+        assert!(blob_path.is_file(), "blob must be preserved");
+        assert_eq!(fs::read(&blob_path).unwrap(), b"precious blob");
+        assert_eq!(fs::read(&view_file).unwrap(), b"precious view");
+    }
+
+    // Case 3: SQLite file exists but was never migrated (no schema_migrations).
+    let unmigrated = base.join("unmigrated.sqlite");
+    write_file(&unmigrated, b"");
+    let mut cmd = snow_cmd();
+    cmd.arg("--data-root")
+        .arg(&data_root)
+        .arg("--sqlite-path")
+        .arg(&unmigrated)
+        .arg("gc");
+    let err = assert_failure(&cmd.output().unwrap(), "snow gc with unmigrated sqlite");
+    assert!(
+        err.contains("migrate") || err.contains("schema_migrations"),
+        "stderr: {err}"
+    );
+    assert!(blob_path.is_file());
+    assert_eq!(fs::read(&view_file).unwrap(), b"precious view");
+}
+
+#[test]
+fn cli_repo_safety_rejects_store_id_mismatch() {
+    let env_a = Env::new();
+    let env_b = Env::new();
+    env_a.db.create_tree("main").unwrap();
+    let (_, _, blob_a) = env_a.file_entity("main", "keep.txt", b"store a content", 0o644);
+    env_a.ok(&["materialize", "--tree", "main"]);
+    let view_a = env_a.view_path("main", "keep.txt");
+    assert_eq!(fs::read(&view_a).unwrap(), b"store a content");
+
+    for args in [vec!["gc"], vec!["materialize"]] {
+        let mut cmd = snow_cmd();
+        cmd.arg("--data-root")
+            .arg(env_a.data_root())
+            .arg("--sqlite-path")
+            .arg(env_b.sqlite_path())
+            .args(&args);
+        let err = assert_failure(
+            &cmd.output().unwrap(),
+            &format!("snow {args:?} with mismatched store"),
+        );
+        assert!(err.contains("store identity mismatch"), "stderr: {err}");
+        assert!(blob_a.is_file());
+        assert_eq!(fs::read(&blob_a).unwrap(), b"store a content");
+        assert_eq!(fs::read(&view_a).unwrap(), b"store a content");
+    }
+
+    // Ingest must refuse before touching configured source files.
+    let src = env_a.source_dir("mismatch-src");
+    let source_file = src.join("precious.txt");
+    write_file(&source_file, b"precious source");
+    set_mtime(&source_file, old_time(120));
+    let cfg = env_a.root().join("mismatch.toml");
+    let text = format!(
+        "[paths]\ndata_root = \"{}\"\nsqlite_path = \"{}\"\n\n[[sources]]\nid = \"mis\"\nmode = \"dropzone\"\ntree = \"main\"\npath = \"{}\"\ncooldown_secs = 0\n",
+        env_a.data_root().display(),
+        env_b.sqlite_path().display(),
+        src.display()
+    );
+    write_file(&cfg, text.as_bytes());
+    let mut cmd = snow_cmd();
+    cmd.arg("--config").arg(&cfg).arg("ingest");
+    let out = cmd.output().unwrap();
+    let err = assert_failure(&out, "snow ingest with mismatched store");
+    assert!(err.contains("store identity mismatch"), "stderr: {err}");
+    assert!(source_file.is_file());
+    assert_eq!(fs::read(&source_file).unwrap(), b"precious source");
+    assert!(blob_a.is_file());
+    assert_eq!(fs::read(&view_a).unwrap(), b"store a content");
+}
+
+#[test]
+fn cli_gc_dry_run_prune_orphans_reports_exact_and_makes_no_writes() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let (_, active_hash, active_blob) =
+        env.file_entity("main", "active.txt", b"active content", 0o644);
+    env.ok(&["materialize"]);
+    let view_file = env.view_path("main", "active.txt");
+    assert_eq!(fs::read(&view_file).unwrap(), b"active content");
+
+    let orphan_payload = b"orphan exclusive payload";
+    let orphan_hash = put_blob(&env.store, orphan_payload);
+    env.db
+        .ensure_blob(&orphan_hash, orphan_payload.len() as u64)
+        .unwrap();
+    let orphan_entity = env
+        .db
+        .create_entity(
+            NewEntityInput::new(EntityKind::File, file_meta(0o644))
+                .with_blob_hash(orphan_hash.clone()),
+        )
+        .unwrap();
+    let shared_orphan = env
+        .db
+        .create_entity(
+            NewEntityInput::new(EntityKind::File, file_meta(0o644))
+                .with_blob_hash(active_hash.clone()),
+        )
+        .unwrap();
+    sql_exec(
+        env.sqlite_path(),
+        &format!(
+            "UPDATE entities SET updated_at = '2020-01-01T00:00:00Z' WHERE id IN ('{}', '{}');",
+            orphan_entity.id, shared_orphan.id
+        ),
+    );
+    let stray_payload = b"stray unreferenced blob";
+    let stray_hash = put_blob(&env.store, stray_payload);
+    let old = old_time(30 * 24 * 3600);
+    let orphan_blob = env.store.blob_path(&orphan_hash);
+    let stray_blob = env.store.blob_path(&stray_hash);
+    set_mtime(&active_blob, old);
+    set_mtime(&orphan_blob, old);
+    set_mtime(&stray_blob, old);
+
+    let view_before = ino_of(&view_file);
+    let expected_bytes = orphan_payload.len() as u64 + stray_payload.len() as u64;
+    let dry = env.ok(&["gc", "--dry-run", "--prune-orphans"]);
+    assert!(dry.contains("gc dry_run=true"), "stdout: {dry}");
+    assert!(dry.contains("blobs_scanned=3"), "stdout: {dry}");
+    assert!(dry.contains("orphan_blobs=2"), "stdout: {dry}");
+    assert!(dry.contains("blobs_deleted=0"), "stdout: {dry}");
+    assert!(
+        dry.contains(&format!("bytes_reclaimed={expected_bytes}")),
+        "stdout: {dry}"
+    );
+    assert!(
+        dry.contains("orphans: total=2 eligible=2 pruned=0"),
+        "stdout: {dry}"
+    );
+
+    // dry-run must be read-only: no entities, blobs, views, or staging touched.
+    assert!(env.db.get_entity(&orphan_entity.id).unwrap().is_some());
+    assert!(env.db.get_entity(&shared_orphan.id).unwrap().is_some());
+    assert!(env.db.get_blob(&orphan_hash).unwrap().is_some());
+    assert!(active_blob.is_file());
+    assert_eq!(fs::read(&active_blob).unwrap(), b"active content");
+    assert_eq!(fs::read(&orphan_blob).unwrap(), orphan_payload);
+    assert_eq!(fs::read(&stray_blob).unwrap(), stray_payload);
+    assert_eq!(ino_of(&view_file), view_before);
+    assert_eq!(fs::read(&view_file).unwrap(), b"active content");
+    assert!(staging_empty(&env.store));
+
+    let real = env.ok(&["gc", "--prune-orphans"]);
+    assert!(real.contains("orphan_blobs=2"), "stdout: {real}");
+    assert!(real.contains("blobs_deleted=2"), "stdout: {real}");
+    assert!(
+        real.contains("orphans: total=2 eligible=2 pruned=2"),
+        "stdout: {real}"
+    );
+    assert!(!orphan_blob.exists());
+    assert!(!stray_blob.exists());
+    assert!(active_blob.is_file());
+    assert!(env.db.get_entity(&orphan_entity.id).unwrap().is_none());
+    assert!(env.db.get_entity(&shared_orphan.id).unwrap().is_none());
+    assert!(env.db.get_blob(&orphan_hash).unwrap().is_none());
+    assert_eq!(fs::read(&view_file).unwrap(), b"active content");
+}
+
+#[test]
+fn cli_config_precedence_cli_env_toml_defaults_isolated() {
+    let env = Env::new();
+    let root = env.root();
+    let write_toml = |name: &str, data_root: &Path, with_sqlite: bool| -> (PathBuf, PathBuf) {
+        let cfg = root.join(name);
+        let sqlite = data_root.join("custom.sqlite");
+        let paths = if with_sqlite {
+            format!(
+                "[paths]\ndata_root = \"{}\"\nsqlite_path = \"{}\"\n",
+                data_root.display(),
+                sqlite.display()
+            )
+        } else {
+            format!("[paths]\ndata_root = \"{}\"\n", data_root.display())
+        };
+        write_file(&cfg, paths.as_bytes());
+        (cfg, sqlite)
+    };
+    let cli_root = root.join("cli-data");
+    let env_root = root.join("env-data");
+    let toml_root = root.join("toml-data");
+    let other_root = root.join("other-data");
+    let (toml_cfg, toml_sqlite) = write_toml("toml.toml", &toml_root, true);
+    let (other_cfg, _other_sqlite) = write_toml("other.toml", &other_root, true);
+    let env_cfg_root = root.join("env-cfg-data");
+    let (env_cfg, _) = write_toml("env.toml", &env_cfg_root, false);
+
+    // CLI flags override env vars, which override TOML config.
+    let cli_sqlite = cli_root.join("cli.sqlite");
+    let mut cmd = snow_cmd();
+    cmd.current_dir(root)
+        .arg("--config")
+        .arg(&toml_cfg)
+        .arg("--data-root")
+        .arg(&cli_root)
+        .arg("--sqlite-path")
+        .arg(&cli_sqlite)
+        .arg("migrate")
+        .env("SNOWSTOR_CONFIG", &other_cfg)
+        .env("SNOWSTOR_DATA_ROOT", &env_root)
+        .env("SNOWSTOR_SQLITE_PATH", env_root.join("env.sqlite"));
+    assert_success(&cmd.output().unwrap(), "config cli precedence");
+    assert!(cli_sqlite.is_file());
+    assert!(!env_root.exists() && !toml_root.exists() && !other_root.exists());
+
+    // Explicit --config beats SNOWSTOR_CONFIG env var.
+    let mut cmd = snow_cmd();
+    cmd.current_dir(root)
+        .arg("--config")
+        .arg(&toml_cfg)
+        .arg("migrate")
+        .env("SNOWSTOR_CONFIG", &other_cfg);
+    assert_success(&cmd.output().unwrap(), "config explicit over env config");
+    assert!(toml_sqlite.is_file() && !other_root.exists());
+
+    // SNOWSTOR_DATA_ROOT env var overrides TOML data_root.
+    let mut cmd = snow_cmd();
+    cmd.current_dir(root)
+        .arg("migrate")
+        .env("SNOWSTOR_CONFIG", &env_cfg)
+        .env("SNOWSTOR_DATA_ROOT", &env_root);
+    assert_success(&cmd.output().unwrap(), "env over config");
+    assert!(env_root.join("snowstor.sqlite").is_file());
+    assert!(!env_cfg_root.exists());
+
+    // SNOWSTOR_SQLITE_PATH env var alone is honored.
+    let env_sqlite = root.join("env.sqlite");
+    let mut cmd = snow_cmd();
+    cmd.current_dir(root)
+        .arg("migrate")
+        .env("SNOWSTOR_SQLITE_PATH", &env_sqlite);
+    assert_success(&cmd.output().unwrap(), "env sqlite path");
+    assert!(env_sqlite.is_file());
+
+    // Built-in default paths apply when nothing is provided.
+    let default_cwd = root.join("default-cwd");
+    fs::create_dir_all(&default_cwd).unwrap();
+    let mut cmd = snow_cmd();
+    cmd.current_dir(&default_cwd).arg("migrate");
+    assert_success(&cmd.output().unwrap(), "config default");
+    assert!(default_cwd.join("snowstor-data/snowstor.sqlite").is_file());
 }

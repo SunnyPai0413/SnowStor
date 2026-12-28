@@ -1,331 +1,269 @@
-//! Blobs, entities, ingestion batches, mirror state, and orphan GC.
-use std::collections::BTreeSet;
+//! Entities, versions, ingest batches, mirror state, and orphan GC.
+use std::collections::{HashMap, HashSet};
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration, Utc};
-use rusqlite::{params, Connection, Row};
+use rusqlite::{params, Connection, Transaction};
 
-use super::batch::{create_entity_conn, ingest_item_conn};
-use super::vec::vec0_delete_conn;
+use super::trees::{resolve_tree_id_tx, set_tree_entry_tx};
 use super::*;
 use crate::model::{
-    BlobRecord, EntityKind, EntityRecord, EntityVersionRecord, IngestBatchItem, IngestBatchResult,
-    IngestClueRecord, MirrorStateInput, MirrorStateRecord, NewEntityInput, OrphanGcReport,
-    VecBackend,
+    generate_ulid, new_entity_id, validate_tree_name, validate_virtual_path, BlobHash, EntityKind,
+    EntityRecord, EntityVersionRecord, IngestBatchItem, IngestBatchResult, IngestClueRecord,
+    MirrorStateInput, MirrorStateRecord, NewEntityInput, OrphanGcReport,
 };
 
-type RawBlob = (String, i64, String, String);
+type RawVersion = (String, i64, String, String);
 type RawClue = (String, String, String, String, String, String);
 type RawMirror = (String, String, i64, String, String, String);
 
-fn select_clue(row: &Row<'_>) -> rusqlite::Result<RawClue> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
+fn require_entity_conn(conn: &Connection, id: &str) -> Result<EntityRecord> {
+    get_entity_conn(conn, id)?.ok_or_else(|| anyhow!("not found: entity {id}"))
 }
 
-fn select_mirror(row: &Row<'_>) -> rusqlite::Result<RawMirror> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
-fn blob_from_raw((hash, size, created_at, verified_at): RawBlob) -> Result<BlobRecord> {
-    Ok(BlobRecord {
-        hash: parse_blob_hash_str(&hash, "blobs.hash")?,
-        size: size_from_i64(size)?,
-        created_at: parse_utc(&created_at, "blobs.created_at")?,
-        verified_at: parse_utc(&verified_at, "blobs.verified_at")?,
-    })
-}
-
-fn clue_from_raw(raw: RawClue) -> Result<IngestClueRecord> {
-    let (id, entity_id, source_host, orig_path, mtime, ingested_at) = raw;
-    Ok(IngestClueRecord {
-        id,
-        entity_id,
-        source_host,
-        orig_path,
-        mtime: parse_utc(&mtime, "ingest_clues.mtime")?,
-        ingested_at: parse_utc(&ingested_at, "ingest_clues.ingested_at")?,
-    })
-}
-
-fn mirror_from_raw(raw: RawMirror) -> Result<MirrorStateRecord> {
-    let (source_id, rel_path, size, mtime, blob_hash, updated_at) = raw;
-    Ok(MirrorStateRecord {
-        source_id,
-        rel_path,
-        size: size_from_i64(size)?,
-        mtime: parse_utc(&mtime, "mirror_state.mtime")?,
-        blob_hash: parse_blob_hash_str(&blob_hash, "mirror_state.blob_hash")?,
-        updated_at: parse_utc(&updated_at, "mirror_state.updated_at")?,
-    })
-}
-
-fn version_from_raw(raw: (String, i64, String, String)) -> Result<EntityVersionRecord> {
-    let (entity_id, version, blob_hash, created_at) = raw;
-    Ok(EntityVersionRecord {
-        entity_id,
-        version,
-        blob_hash: parse_blob_hash_str(&blob_hash, "entity_versions.blob_hash")?,
-        created_at: parse_utc(&created_at, "entity_versions.created_at")?,
-    })
-}
-
-pub(super) fn get_mirror_state_conn(
-    conn: &Connection,
-    source_id: &str,
-    rel_path: &str,
-) -> Result<Option<MirrorStateRecord>> {
-    let raw = query_opt(
-        conn,
-        "SELECT source_id, rel_path, size, mtime, blob_hash, updated_at
-         FROM mirror_state
-         WHERE source_id = ?1 AND rel_path = ?2",
-        params![source_id, rel_path],
-        select_mirror,
+fn append_version_tx(
+    tx: &Transaction<'_>,
+    entity_id: &str,
+    blob_hash: &BlobHash,
+    now: &str,
+) -> Result<i64> {
+    let version: i64 = tx.query_row(
+        "SELECT COALESCE(MAX(version), 0) + 1 FROM entity_versions WHERE entity_id = ?1",
+        params![entity_id],
+        |r| r.get(0),
     )?;
-    raw.map(mirror_from_raw).transpose()
+    tx.execute(
+        "INSERT INTO entity_versions (entity_id, version, blob_hash, created_at) VALUES (?1, ?2, ?3, ?4)",
+        params![entity_id, version, blob_hash.as_str(), now])?;
+    Ok(version)
 }
 
-pub(super) fn upsert_mirror_state_conn(
-    conn: &Connection,
-    input: &MirrorStateInput,
-    at: DateTime<Utc>,
-) -> Result<MirrorStateRecord> {
-    if get_raw_blob_conn(conn, &input.blob_hash)?.is_none() {
-        bail!("not found: blob {}", input.blob_hash);
-    }
-    conn.execute(
+fn upsert_mirror_state_tx(tx: &Transaction<'_>, input: &MirrorStateInput, now: &str) -> Result<()> {
+    tx.execute(
         "INSERT INTO mirror_state (source_id, rel_path, size, mtime, blob_hash, updated_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-         ON CONFLICT(source_id, rel_path) DO UPDATE SET
-             size = excluded.size,
-             mtime = excluded.mtime,
-             blob_hash = excluded.blob_hash,
-             updated_at = excluded.updated_at",
-        params![
-            input.source_id,
-            input.rel_path,
-            size_to_i64(input.size)?,
-            format_utc(input.mtime),
-            input.blob_hash.as_str(),
-            format_utc(at)
-        ],
-    )?;
-    Ok(MirrorStateRecord {
-        source_id: input.source_id.clone(),
-        rel_path: input.rel_path.clone(),
-        size: input.size,
-        mtime: input.mtime,
-        blob_hash: input.blob_hash.clone(),
-        updated_at: at,
-    })
+         ON CONFLICT(source_id, rel_path) DO UPDATE SET size = excluded.size, mtime = excluded.mtime,
+             blob_hash = excluded.blob_hash, updated_at = excluded.updated_at",
+        params![input.source_id, input.rel_path, size_to_i64(input.size)?, format_ts(input.mtime),
+            input.blob_hash.as_str(), now])?;
+    Ok(())
 }
 
-pub(super) fn active_blob_hashes_conn(conn: &Connection) -> Result<BTreeSet<BlobHash>> {
-    let rows = query_all(
-        conn,
-        "SELECT blob_hash FROM entities WHERE blob_hash IS NOT NULL
-         UNION
-         SELECT blob_hash FROM entity_versions WHERE blob_hash IS NOT NULL
-         ORDER BY blob_hash",
-        [],
-        |row| row.get::<_, String>(0),
+fn trees_mounting_entity_tx(tx: &Transaction<'_>, entity_id: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = query_all(
+        tx,
+        "SELECT DISTINCT t.name FROM tree_entries te JOIN trees t ON t.id = te.tree_id
+         WHERE te.entity_id = ?1 ORDER BY t.name",
+        params![entity_id],
+        |r| r.get(0),
     )?;
-    rows.into_iter()
-        .map(|hash| parse_blob_hash_str(&hash, "active blob hash"))
-        .collect()
+    names.iter().try_for_each(|name| validate_tree_name(name))?;
+    Ok(names)
 }
 
-fn orphan_entities_conn(conn: &Connection) -> Result<Vec<EntityRecord>> {
-    let raw = query_all(
+fn active_blob_hashes_conn(
+    conn: &Connection,
+    excluded: &HashSet<&str>,
+) -> Result<HashSet<BlobHash>> {
+    let rows: Vec<(String, String)> = query_all(
         conn,
-        "SELECT e.id, e.kind, e.blob_hash, e.meta_json, e.created_at, e.updated_at
-         FROM entities e
-         WHERE NOT EXISTS (SELECT 1 FROM tree_entries t WHERE t.entity_id = e.id)
-           AND NOT EXISTS (
-               SELECT 1 FROM entity_relations r
-               WHERE r.parent_id = e.id OR r.child_id = e.id
-           )
-         ORDER BY e.id",
+        "SELECT blob_hash, id FROM entities WHERE blob_hash IS NOT NULL
+         UNION ALL SELECT blob_hash, entity_id FROM entity_versions",
         [],
-        select_entity,
+        |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    raw.into_iter().map(entity_from_raw).collect()
+    let mut active = HashSet::new();
+    for (hash, entity_id) in rows {
+        if !excluded.contains(entity_id.as_str()) {
+            active.insert(parse_blob_hash_str(&hash, "active blob hash")?);
+        }
+    }
+    Ok(active)
 }
 
 impl MetaDb {
-    pub fn record_blob(&self, hash: &BlobHash, size: u64) -> Result<BlobRecord> {
-        Ok(ensure_blob_conn(&*self.lock()?, hash, size, Utc::now())?.0)
-    }
-
-    pub fn get_blob(&self, hash: &BlobHash) -> Result<Option<BlobRecord>> {
-        let raw = get_raw_blob_conn(&*self.lock()?, hash)?;
-        raw.map(blob_from_raw).transpose()
-    }
-
-    pub fn active_blob_hashes(&self) -> Result<BTreeSet<BlobHash>> {
-        active_blob_hashes_conn(&*self.lock()?)
-    }
-
-    pub fn list_inactive_blob_hashes(&self) -> Result<Vec<BlobHash>> {
-        let conn = self.lock()?;
-        let active = active_blob_hashes_conn(&conn)?;
-        let rows = query_all(&conn, "SELECT hash FROM blobs ORDER BY hash", [], |row| {
-            row.get::<_, String>(0)
-        })?;
-        let mut inactive = Vec::new();
-        for raw_hash in rows {
-            let hash = parse_blob_hash_str(&raw_hash, "blobs.hash")?;
-            if !active.contains(&hash) {
-                inactive.push(hash);
-            }
-        }
-        Ok(inactive)
-    }
-
-    /// Delete inactive blob rows and any `mirror_state` entries referencing them.
-    /// Re-verifies active references inside the write transaction so concurrently
-    /// ingested blobs are never removed from SQLite.
-    pub fn delete_inactive_blobs(&self, hashes: &[BlobHash]) -> Result<usize> {
-        if hashes.is_empty() {
-            return Ok(0);
-        }
+    pub fn create_entity(&self, input: NewEntityInput) -> Result<EntityRecord> {
+        let now = Utc::now();
+        let ts = format_ts(now);
         self.with_tx(|tx| {
-            let active = active_blob_hashes_conn(tx)?;
-            let mut deleted_blobs = 0usize;
-            for hash in hashes {
-                if active.contains(hash) {
-                    continue;
-                }
-                let hash_str = hash.as_str();
-                tx.execute(
-                    "DELETE FROM mirror_state WHERE blob_hash = ?1",
-                    params![hash_str],
-                )?;
-                deleted_blobs +=
-                    tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash_str])?;
+            let id = match input.id {
+                Some(id) if id.trim().is_empty() => bail!("invalid database data: entity id must not be empty"),
+                Some(id) => id,
+                None => new_entity_id(),
+            };
+            validate_kind_blob_rule(input.kind, input.blob_hash.as_ref())?;
+            let (meta, meta_json) = validate_meta_json(&input.meta_json, input.kind)?;
+            if let Some(hash) = &input.blob_hash {
+                if get_raw_blob_conn(tx, hash)?.is_none() { bail!("not found: blob {hash}"); }
             }
-            Ok(deleted_blobs)
+            tx.execute(
+                "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                params![id, input.kind.as_str(), input.blob_hash.as_ref().map(BlobHash::as_str), meta_json, ts])?;
+            if input.kind == EntityKind::File {
+                if let Some(hash) = &input.blob_hash { append_version_tx(tx, &id, hash, &ts)?; }
+            }
+            Ok(EntityRecord { id, kind: input.kind, blob_hash: input.blob_hash, meta, meta_json,
+                created_at: now, updated_at: now })
         })
     }
 
-    pub fn create_entity(&self, input: NewEntityInput) -> Result<EntityRecord> {
-        let now = Utc::now();
-        self.with_tx(|tx| create_entity_conn(tx, &input, now))
-    }
-
     pub fn get_entity(&self, id: &str) -> Result<Option<EntityRecord>> {
-        get_entity_conn(&*self.lock()?, id)
-    }
-
-    pub fn list_entities(&self) -> Result<Vec<EntityRecord>> {
-        let raw = query_all(
-            &*self.lock()?,
-            "SELECT id, kind, blob_hash, meta_json, created_at, updated_at
-             FROM entities
-             ORDER BY id",
-            [],
-            select_entity,
-        )?;
-        raw.into_iter().map(entity_from_raw).collect()
+        self.with_conn(|conn| get_entity_conn(conn, id))
     }
 
     pub fn update_entity_meta(&self, id: &str, meta_json: &str) -> Result<EntityRecord> {
-        let timestamp = format_utc(Utc::now());
+        let ts = now_rfc3339();
         self.with_tx(|tx| {
-            let existing = get_entity_conn(tx, id)?
-                .ok_or_else(|| anyhow::anyhow!("not found: entity {id}"))?;
+            let existing = require_entity_conn(tx, id)?;
             let (_, canonical) = validate_meta_json(meta_json, existing.kind)?;
             tx.execute(
                 "UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
-                params![canonical, timestamp, id],
+                params![canonical, ts, id],
             )?;
-            get_entity_conn(tx, id)?.ok_or_else(|| anyhow::anyhow!("not found: entity {id}"))
+            require_entity_conn(tx, id)
+        })
+    }
+
+    pub fn patch_entity_meta(
+        &self,
+        id: &str,
+        mtime: Option<String>,
+        mode: Option<u32>,
+        uid: Option<Option<u32>>,
+        gid: Option<Option<u32>>,
+        symlink_target: Option<String>,
+    ) -> Result<EntityRecord> {
+        let now = Utc::now();
+        let ts = format_ts(now);
+        self.with_tx(|tx| {
+            let existing = require_entity_conn(tx, id)?;
+            let mut meta = existing.meta;
+            if let Some(mtime) = mtime {
+                meta.mtime = mtime;
+            }
+            if let Some(mode) = mode {
+                meta.mode = mode;
+            }
+            if let Some(uid) = uid {
+                meta.uid = uid;
+            }
+            if let Some(gid) = gid {
+                meta.gid = gid;
+            }
+            if let Some(target) = symlink_target {
+                meta.symlink_target = Some(target);
+            }
+            let (meta, meta_json) = validate_meta_json(&meta.to_json()?, existing.kind)?;
+            tx.execute(
+                "UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
+                params![meta_json, ts, id],
+            )?;
+            Ok(EntityRecord {
+                id: existing.id,
+                kind: existing.kind,
+                blob_hash: existing.blob_hash,
+                meta,
+                meta_json,
+                created_at: existing.created_at,
+                updated_at: now,
+            })
         })
     }
 
     pub fn replace_entity_blob(
         &self,
         id: &str,
-        hash: &BlobHash,
-        size: u64,
-        meta_json: &str,
-    ) -> Result<EntityVersionRecord> {
+        new_hash: &BlobHash,
+        new_size: u64,
+        meta_json: Option<&str>,
+    ) -> Result<(EntityRecord, i64)> {
         let now = Utc::now();
-        let timestamp = format_utc(now);
+        let ts = format_ts(now);
         self.with_tx(|tx| {
-            let existing = get_entity_conn(tx, id)?
-                .ok_or_else(|| anyhow::anyhow!("not found: entity {id}"))?;
-            if existing.kind != EntityKind::File {
-                bail!("invalid database data: entity {id} is not a file entity");
+            let existing = require_entity_conn(tx, id)?;
+            if existing.kind == EntityKind::Symlink {
+                bail!("invalid database data: entity {id} is a symlink entity");
             }
-            let (_, canonical) = validate_meta_json(meta_json, EntityKind::File)?;
-            ensure_blob_conn(tx, hash, size, now)?;
-            let next_version: i64 = tx.query_row(
-                "SELECT COALESCE(MAX(version), 0) + 1 FROM entity_versions WHERE entity_id = ?1",
-                params![id],
-                |row| row.get(0),
-            )?;
-            let hash_str = hash.as_str();
-            tx.execute(
-                "INSERT INTO entity_versions (entity_id, version, blob_hash, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![id, next_version, hash_str, timestamp],
-            )?;
+            let (meta, canonical) = match meta_json {
+                Some(json) => validate_meta_json(json, existing.kind)?,
+                None => (existing.meta, existing.meta_json),
+            };
+            ensure_blob_tx(tx, new_hash, new_size, &ts)?;
+            let version = append_version_tx(tx, id, new_hash, &ts)?;
             tx.execute(
                 "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3 WHERE id = ?4",
-                params![hash_str, canonical, timestamp, id],
+                params![new_hash.as_str(), canonical, ts, id],
             )?;
-            tx.execute(
-                "UPDATE tree_entries SET updated_at = ?1 WHERE entity_id = ?2",
-                params![timestamp, id],
-            )?;
-            Ok(EntityVersionRecord {
-                entity_id: id.to_string(),
-                version: next_version,
-                blob_hash: hash.clone(),
-                created_at: now,
-            })
+            Ok((
+                EntityRecord {
+                    id: existing.id,
+                    kind: existing.kind,
+                    blob_hash: Some(new_hash.clone()),
+                    meta,
+                    meta_json: canonical,
+                    created_at: existing.created_at,
+                    updated_at: now,
+                },
+                version,
+            ))
         })
     }
 
-    pub fn list_entity_versions(&self, id: &str) -> Result<Vec<EntityVersionRecord>> {
-        let conn = self.lock()?;
-        let raw = query_all(
-            &conn,
-            "SELECT entity_id, version, blob_hash, created_at
-             FROM entity_versions
-             WHERE entity_id = ?1
-             ORDER BY version",
-            params![id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        )?;
-        raw.into_iter().map(version_from_raw).collect()
+    pub fn list_entity_versions(&self, entity_id: &str) -> Result<Vec<EntityVersionRecord>> {
+        self.with_conn(|conn| {
+            let raw: Vec<RawVersion> = query_all(
+                conn,
+                "SELECT entity_id, version, blob_hash, created_at FROM entity_versions
+                 WHERE entity_id = ?1 ORDER BY version",
+                params![entity_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+            raw.into_iter()
+                .map(|(entity_id, version, blob_hash, created_at)| {
+                    Ok(EntityVersionRecord {
+                        entity_id,
+                        version,
+                        blob_hash: parse_blob_hash_str(&blob_hash, "entity_versions.blob_hash")?,
+                        created_at: parse_ts(&created_at)?,
+                    })
+                })
+                .collect()
+        })
     }
 
-    pub fn list_ingest_clues(&self) -> Result<Vec<IngestClueRecord>> {
-        let raw = query_all(
-            &*self.lock()?,
-            "SELECT id, entity_id, source_host, orig_path, mtime, ingested_at
-             FROM ingest_clues
-             ORDER BY ingested_at, id",
-            [],
-            select_clue,
-        )?;
-        raw.into_iter().map(clue_from_raw).collect()
+    pub fn list_ingest_clues(&self, entity_id: &str) -> Result<Vec<IngestClueRecord>> {
+        self.with_conn(|conn| {
+            let raw: Vec<RawClue> = query_all(
+                conn,
+                "SELECT id, entity_id, source_host, orig_path, mtime, ingested_at
+                 FROM ingest_clues WHERE entity_id = ?1 ORDER BY ingested_at, id",
+                params![entity_id],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            raw.into_iter()
+                .map(
+                    |(id, entity_id, source_host, orig_path, mtime, ingested_at)| {
+                        Ok(IngestClueRecord {
+                            id,
+                            entity_id,
+                            source_host,
+                            orig_path,
+                            mtime: parse_ts(&mtime)?,
+                            ingested_at: parse_ts(&ingested_at)?,
+                        })
+                    },
+                )
+                .collect()
+        })
     }
 
     pub fn get_mirror_state(
@@ -333,117 +271,253 @@ impl MetaDb {
         source_id: &str,
         rel_path: &str,
     ) -> Result<Option<MirrorStateRecord>> {
-        get_mirror_state_conn(&*self.lock()?, source_id, rel_path)
+        self.with_conn(|conn| {
+            let raw: Option<RawMirror> = query_opt(
+                conn,
+                "SELECT source_id, rel_path, size, mtime, blob_hash, updated_at
+                 FROM mirror_state WHERE source_id = ?1 AND rel_path = ?2",
+                params![source_id, rel_path],
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
+            )?;
+            raw.map(
+                |(source_id, rel_path, size, mtime, blob_hash, updated_at)| {
+                    Ok(MirrorStateRecord {
+                        source_id,
+                        rel_path,
+                        size: size_from_i64(size)?,
+                        mtime: parse_ts(&mtime)?,
+                        blob_hash: parse_blob_hash_str(&blob_hash, "mirror_state.blob_hash")?,
+                        updated_at: parse_ts(&updated_at)?,
+                    })
+                },
+            )
+            .transpose()
+        })
     }
 
-    pub fn is_mirror_unchanged(
+    pub fn get_mirror_tree_entry(
         &self,
-        source_id: &str,
-        rel_path: &str,
-        size: u64,
-        mtime: DateTime<Utc>,
-    ) -> Result<bool> {
-        Ok(self
-            .get_mirror_state(source_id, rel_path)?
-            .is_some_and(|record| record.size == size && record.mtime == mtime))
+        tree_name: &str,
+        virtual_path: &str,
+    ) -> Result<Option<(EntityKind, Option<BlobHash>, String)>> {
+        validate_virtual_path(virtual_path)?;
+        self.with_conn(|conn| {
+            let raw: Option<(String, Option<String>, String)> = query_opt(
+                conn,
+                "SELECT e.kind, e.blob_hash, e.meta_json FROM tree_entries te
+                 JOIN trees t ON t.id = te.tree_id JOIN entities e ON e.id = te.entity_id
+                 WHERE t.name = ?1 AND te.virtual_path = ?2",
+                params![tree_name, virtual_path],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            raw.map(|(kind, blob_hash, meta_json)| {
+                Ok((
+                    kind.parse::<EntityKind>()?,
+                    blob_hash
+                        .map(|h| parse_blob_hash_str(&h, "entities.blob_hash"))
+                        .transpose()?,
+                    meta_json,
+                ))
+            })
+            .transpose()
+        })
+    }
+
+    pub fn delete_mirror_state(&self, source_id: &str, rel_path: &str) -> Result<bool> {
+        self.with_tx(|tx| {
+            let deleted = tx.execute(
+                "DELETE FROM mirror_state WHERE source_id = ?1 AND rel_path = ?2",
+                params![source_id, rel_path],
+            )?;
+            Ok(deleted > 0)
+        })
     }
 
     pub fn ingest_batch(&self, items: &[IngestBatchItem]) -> Result<IngestBatchResult> {
         let now = Utc::now();
+        let ts = format_ts(now);
         self.with_tx(|tx| {
             let mut result = IngestBatchResult::default();
+            let mut tree_ids: HashMap<String, i64> = HashMap::new();
             for item in items {
-                let outcome = ingest_item_conn(tx, item, now)?;
-                if item.blob_hash.is_some() {
-                    if outcome.blob_created {
-                        result.blobs_created += 1;
-                    } else {
-                        result.blobs_existing += 1;
+                validate_virtual_path(&item.virtual_path)?;
+                let tree_id = match tree_ids.get(&item.tree_name) {
+                    Some(&id) => id,
+                    None => {
+                        let id = resolve_tree_id_tx(tx, &item.tree_name)?;
+                        tree_ids.insert(item.tree_name.clone(), id);
+                        id
                     }
+                };
+                let is_file = item.kind == EntityKind::File;
+                let has_blob = item.blob_hash.is_some() || item.blob_size.is_some();
+                if is_file && (item.blob_hash.is_none() || item.blob_size.is_none()) {
+                    bail!("invalid database data: file ingest item requires blob_hash and blob_size");
                 }
-                if outcome.entity_created {
-                    result.entities_created += 1;
-                } else {
-                    result.entities_updated += 1;
+                if !is_file && has_blob {
+                    bail!("invalid database data: non-file ingest item must not carry blob data");
                 }
-                if outcome.version.is_some() {
-                    result.versions_appended += 1;
+                validate_kind_blob_rule(item.kind, item.blob_hash.as_ref())?;
+                let (meta, canonical) = validate_meta_json(&item.meta_json, item.kind)?;
+                if let (Some(hash), Some(size)) = (&item.blob_hash, item.blob_size) {
+                    if ensure_blob_tx(tx, hash, size, &ts)? { result.blobs_created += 1 } else { result.blobs_existing += 1 }
                 }
-                if outcome.clue_id.is_some() {
-                    result.clues_recorded += 1;
-                }
-                if outcome.mirror_updated {
+                let existing_id: Option<String> = query_opt(tx,
+                    "SELECT entity_id FROM tree_entries WHERE tree_id = ?1 AND virtual_path = ?2",
+                    params![tree_id, item.virtual_path], |r| r.get::<_, Option<String>>(0))?.flatten();
+                let existing = match existing_id.as_deref() {
+                    Some(id) => get_entity_conn(tx, id)?,
+                    None => None,
+                };
+                let entity_id = match existing {
+                    Some(entity) if entity.kind == item.kind => {
+                        result.entities_updated += 1;
+                        if let Some(hash) = &item.blob_hash {
+                            append_version_tx(tx, &entity.id, hash, &ts)?;
+                            result.versions_appended += 1;
+                            tx.execute(
+                                "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3 WHERE id = ?4",
+                                params![hash.as_str(), canonical, ts, entity.id])?;
+                        } else {
+                            tx.execute("UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
+                                params![canonical, ts, entity.id])?;
+                        }
+                        for tree_name in trees_mounting_entity_tx(tx, &entity.id)? {
+                            result.affected_trees.insert(tree_name);
+                        }
+                        entity.id
+                    }
+                    _ => {
+                        let id = new_entity_id();
+                        tx.execute(
+                            "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+                            params![id, item.kind.as_str(), item.blob_hash.as_ref().map(BlobHash::as_str), canonical, ts])?;
+                        if let Some(hash) = &item.blob_hash {
+                            append_version_tx(tx, &id, hash, &ts)?;
+                            result.versions_appended += 1;
+                        }
+                        result.entities_created += 1;
+                        id
+                    }
+                };
+                set_tree_entry_tx(tx, tree_id, &item.virtual_path, Some(&entity_id), Some(item.kind), &ts)?;
+                result.affected_trees.insert(item.tree_name.clone());
+                if let (Some(source_id), Some(hash), Some(size)) = (&item.source_id, &item.blob_hash, item.blob_size) {
+                    let rel_path = item.rel_path.as_deref().filter(|p| !p.is_empty()).unwrap_or(&item.virtual_path);
+                    let mtime = match &item.clue { Some(clue) => clue.mtime, None => parse_ts(&meta.mtime)? };
+                    upsert_mirror_state_tx(tx, &MirrorStateInput {
+                        source_id: source_id.clone(), rel_path: rel_path.to_string(), size, mtime, blob_hash: hash.clone(),
+                    }, &ts)?;
                     result.mirror_states_updated += 1;
                 }
-                result.items.push(outcome);
+                if let Some(clue) = &item.clue {
+                    tx.execute(
+                        "INSERT INTO ingest_clues (id, entity_id, source_host, orig_path, mtime, ingested_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                        params![generate_ulid(), entity_id, clue.source_host, clue.orig_path, format_ts(clue.mtime), ts])?;
+                    result.clues_recorded += 1;
+                }
             }
             Ok(result)
         })
     }
 
-    pub fn list_orphan_entities(&self) -> Result<Vec<EntityRecord>> {
-        orphan_entities_conn(&*self.lock()?)
+    pub fn active_blob_hashes(&self) -> Result<HashSet<BlobHash>> {
+        self.with_conn(|conn| active_blob_hashes_conn(conn, &HashSet::new()))
     }
 
-    /// Evaluate and optionally prune orphan entities whose `updated_at`
-    /// (refreshed whenever an entity is detached from a tree or relation) is
-    /// strictly older than `now - grace`.
-    pub fn gc_orphan_entities(
+    pub fn list_eligible_orphan_entities(
         &self,
-        prune: bool,
-        now: DateTime<Utc>,
         grace: Duration,
-    ) -> Result<OrphanGcReport> {
+        now: DateTime<Utc>,
+    ) -> Result<(usize, Vec<String>)> {
         let cutoff = now
             .checked_sub_signed(grace)
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
-        if !prune {
-            let conn = self.lock()?;
-            let orphans = orphan_entities_conn(&conn)?;
-            let eligible = orphans
-                .iter()
-                .filter(|entity| entity.updated_at < cutoff)
-                .count();
-            return Ok(OrphanGcReport {
-                total_orphans: orphans.len(),
-                eligible_orphans: eligible,
-                pruned_entities: 0,
-            });
+        self.with_conn(|conn| {
+            let rows: Vec<(String, String)> = query_all(conn,
+                "SELECT e.id, e.updated_at FROM entities e
+                 WHERE NOT EXISTS (SELECT 1 FROM tree_entries te WHERE te.entity_id = e.id)
+                   AND NOT EXISTS (SELECT 1 FROM entity_relations r WHERE r.parent_id = e.id OR r.child_id = e.id)
+                 ORDER BY e.id", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let total = rows.len();
+            let mut eligible = Vec::new();
+            for (id, updated_at) in rows {
+                if parse_ts(&updated_at)? <= cutoff { eligible.push(id); }
+            }
+            Ok((total, eligible))
+        })
+    }
+
+    pub fn active_blob_hashes_excluding_entities(
+        &self,
+        excluded_entity_ids: &[String],
+    ) -> Result<HashSet<BlobHash>> {
+        let excluded: HashSet<&str> = excluded_entity_ids.iter().map(String::as_str).collect();
+        self.with_conn(|conn| active_blob_hashes_conn(conn, &excluded))
+    }
+
+    pub fn delete_entities_by_ids(&self, entity_ids: &[String]) -> Result<usize> {
+        if entity_ids.is_empty() {
+            return Ok(0);
         }
         self.with_tx(|tx| {
-            let backend = self.vec_backend;
-            let orphans = orphan_entities_conn(tx)?;
-            let total_orphans = orphans.len();
-            let eligible: Vec<EntityRecord> = orphans
-                .into_iter()
-                .filter(|entity| entity.updated_at < cutoff)
-                .collect();
-            let mut pruned_entities = 0usize;
-            for entity in &eligible {
-                if backend == VecBackend::SqliteVec {
-                    vec0_delete_conn(tx, &entity.id)?;
+            let mut deleted = 0usize;
+            for id in entity_ids {
+                let referenced: i64 = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM tree_entries WHERE entity_id = ?1)
+                         OR EXISTS(SELECT 1 FROM entity_relations WHERE parent_id = ?1 OR child_id = ?1)",
+                    params![id], |r| r.get(0))?;
+                if referenced == 0 {
+                    deleted += tx.execute("DELETE FROM entities WHERE id = ?1", params![id])?;
                 }
-                for sql in [
-                    "DELETE FROM ai_semantics_embeddings WHERE entity_id = ?1",
-                    "DELETE FROM ai_semantics WHERE entity_id = ?1",
-                    "DELETE FROM entity_versions WHERE entity_id = ?1",
-                    "DELETE FROM ingest_clues WHERE entity_id = ?1",
-                    "DELETE FROM tree_entries WHERE entity_id = ?1",
-                ] {
-                    tx.execute(sql, params![entity.id])?;
-                }
-                tx.execute(
-                    "DELETE FROM entity_relations WHERE parent_id = ?1 OR child_id = ?1",
-                    params![entity.id],
-                )?;
-                tx.execute("DELETE FROM entities WHERE id = ?1", params![entity.id])?;
-                pruned_entities += 1;
             }
-            Ok(OrphanGcReport {
-                total_orphans,
-                eligible_orphans: eligible.len(),
-                pruned_entities,
-            })
+            Ok(deleted)
+        })
+    }
+
+    pub fn prune_orphan_entities(&self, grace: Duration, dry_run: bool) -> Result<OrphanGcReport> {
+        let now = Utc::now();
+        let (total_orphans, eligible) = self.list_eligible_orphan_entities(grace, now)?;
+        let pruned_entities = if dry_run {
+            0
+        } else {
+            self.delete_entities_by_ids(&eligible)?
+        };
+        Ok(OrphanGcReport {
+            total_orphans,
+            eligible_orphans: eligible.len(),
+            pruned_entities,
+        })
+    }
+
+    pub fn delete_unreferenced_blobs(&self, hashes: &[BlobHash]) -> Result<usize> {
+        if hashes.is_empty() {
+            return Ok(0);
+        }
+        self.with_tx(|tx| {
+            let mut deleted = 0usize;
+            for hash in hashes {
+                let referenced: i64 = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM entities WHERE blob_hash = ?1)
+                         OR EXISTS(SELECT 1 FROM entity_versions WHERE blob_hash = ?1)",
+                    params![hash.as_str()],
+                    |r| r.get(0),
+                )?;
+                if referenced == 0 {
+                    deleted +=
+                        tx.execute("DELETE FROM blobs WHERE hash = ?1", params![hash.as_str()])?;
+                }
+            }
+            Ok(deleted)
         })
     }
 }

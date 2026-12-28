@@ -8,7 +8,8 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use snowstor::{
-    BlobHash, BlobStore, EntityKind, EntityMeta, MetaDb, NewEntityInput, SourceConfig, SourceMode,
+    BlobHash, BlobStore, EntityKind, EntityMeta, MetaDb, NewEntityInput, OpenMode, SourceConfig,
+    SourceMode, Store,
 };
 use tempfile::TempDir;
 
@@ -70,18 +71,6 @@ pub fn is_symlink(path: &Path) -> bool {
 pub fn file_meta(mode: u32) -> String {
     EntityMeta {
         mtime: "2026-01-01T00:00:00Z".to_string(),
-        mode,
-        uid: None,
-        gid: None,
-        symlink_target: None,
-    }
-    .to_json()
-    .unwrap()
-}
-
-pub fn file_meta_at(mode: u32, mtime: &str) -> String {
-    EntityMeta {
-        mtime: mtime.to_string(),
         mode,
         uid: None,
         gid: None,
@@ -199,6 +188,18 @@ pub fn wait_until(timeout: Duration, mut cond: impl FnMut() -> bool) -> bool {
     }
 }
 
+/// Build a `snow` command with all host `SNOWSTOR_*` environment variables removed
+/// so tests are isolated from the caller's environment.
+pub fn snow_cmd() -> Command {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_snow"));
+    for (k, _) in std::env::vars_os() {
+        if k.to_string_lossy().starts_with("SNOWSTOR_") {
+            cmd.env_remove(k);
+        }
+    }
+    cmd
+}
+
 pub struct Env {
     _tmp: TempDir,
     root: PathBuf,
@@ -214,8 +215,12 @@ impl Env {
         let root = tmp.path().to_path_buf();
         let data_root = root.join("data");
         let sqlite_path = data_root.join("snowstor.sqlite");
-        let store = BlobStore::new(&data_root).unwrap();
-        let db = MetaDb::open(&sqlite_path).unwrap();
+        // Initialize schema v2 + paired store_id, then immediately release the
+        // data_root flock so spawned `snow` subprocesses can acquire it.
+        let init = Store::open_paths(&data_root, &sqlite_path, None, OpenMode::Init).unwrap();
+        drop(init);
+        let store = BlobStore::open_existing(&data_root).unwrap();
+        let db = MetaDb::open_existing(&sqlite_path, None).unwrap();
         Self {
             _tmp: tmp,
             root,
@@ -249,7 +254,7 @@ impl Env {
     }
 
     pub fn cmd(&self) -> Command {
-        let mut cmd = Command::new(env!("CARGO_BIN_EXE_snow"));
+        let mut cmd = snow_cmd();
         cmd.arg("--data-root")
             .arg(&self.data_root)
             .arg("--sqlite-path")
@@ -280,9 +285,11 @@ impl Env {
         bytes: &[u8],
         mode: u32,
     ) -> (String, BlobHash, PathBuf) {
-        self.db.ensure_tree(tree).unwrap();
+        if self.db.get_tree_by_name(tree).unwrap().is_none() {
+            self.db.create_tree(tree).unwrap();
+        }
         let hash = put_blob(&self.store, bytes);
-        self.db.record_blob(&hash, bytes.len() as u64).unwrap();
+        self.db.ensure_blob(&hash, bytes.len() as u64).unwrap();
         let entity = self
             .db
             .create_entity(
@@ -290,26 +297,30 @@ impl Env {
             )
             .unwrap();
         self.db
-            .set_tree_entry(tree, vpath, Some(&entity.id))
+            .mount_tree_entry(tree, vpath, Some(&entity.id))
             .unwrap();
-        let blob = self.store.resolve_path(&hash);
+        let blob = self.store.blob_path(&hash);
         (entity.id, hash, blob)
     }
 
     pub fn group_entity(&self, tree: &str, vpath: &str) -> String {
-        self.db.ensure_tree(tree).unwrap();
+        if self.db.get_tree_by_name(tree).unwrap().is_none() {
+            self.db.create_tree(tree).unwrap();
+        }
         let entity = self
             .db
             .create_entity(NewEntityInput::new(EntityKind::Group, file_meta(0o755)))
             .unwrap();
         self.db
-            .set_tree_entry(tree, vpath, Some(&entity.id))
+            .mount_tree_entry(tree, vpath, Some(&entity.id))
             .unwrap();
         entity.id
     }
 
     pub fn symlink_entity(&self, tree: &str, vpath: &str, target: &str) -> String {
-        self.db.ensure_tree(tree).unwrap();
+        if self.db.get_tree_by_name(tree).unwrap().is_none() {
+            self.db.create_tree(tree).unwrap();
+        }
         let entity = self
             .db
             .create_entity(NewEntityInput::new(
@@ -318,7 +329,7 @@ impl Env {
             ))
             .unwrap();
         self.db
-            .set_tree_entry(tree, vpath, Some(&entity.id))
+            .mount_tree_entry(tree, vpath, Some(&entity.id))
             .unwrap();
         entity.id
     }

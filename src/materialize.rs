@@ -1,23 +1,21 @@
-//! Incremental hardlink projection of SQLite trees into `<data_root>/views/`.
+//! Safe three-phase projection of SQLite trees into `<data_root>/views/`.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::fs;
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Result};
 
-use crate::db::MetaDb;
+use crate::db::{MetaDb, TreeItem, TreePlan};
 use crate::fs::{self as sfs, BlobStore};
-use crate::model::{validate_tree_name, validate_virtual_path, BlobHash, EntityKind, EntityMeta};
+use crate::model::{validate_tree_name, validate_virtual_path, BlobHash};
 
 pub const VIEWS_DIR: &str = "views";
 const NON_EMPTY_DIR_ERR: &str = "existing directory is not empty (fail-closed)";
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MaterializeReport {
+    pub dry_run: bool,
     pub linked: usize,
     pub unchanged: usize,
     pub unlinked: usize,
@@ -25,14 +23,6 @@ pub struct MaterializeReport {
     pub dirs_removed: usize,
     pub symlinks_updated: usize,
 }
-
-pub(crate) enum TreeItem {
-    EmptyDir,
-    Dir,
-    File { hash: BlobHash, meta: EntityMeta },
-    Symlink(String),
-}
-
 enum DiskEntry {
     Dir,
     File {
@@ -43,7 +33,13 @@ enum DiskEntry {
     Symlink(OsString),
     Other,
 }
-
+#[derive(Default)]
+struct Actions {
+    stale: Vec<(String, bool)>,               // (path, is_dir), bottom-up
+    dirs: Vec<String>,                        // missing/replaced dirs, top-down
+    files: Vec<(String, BlobHash, u64, u64)>, // (path, hash, blob_dev, blob_ino)
+    symlinks: Vec<(String, String)>,          // (path, target)
+}
 enum LeafTarget<'a> {
     File {
         blob_dir_fd: RawFd,
@@ -52,44 +48,6 @@ enum LeafTarget<'a> {
         ino: u64,
     },
     Symlink(&'a str),
-}
-
-/// Resolve all entries in `tree` (optionally scoped to `prefix`) using a single
-/// SQL `LEFT JOIN` query instead of per-entry `get_entity` lookups.
-pub(crate) fn resolve_tree_entries(
-    db: &MetaDb,
-    tree: &str,
-    prefix: Option<&str>,
-) -> Result<Vec<(String, TreeItem)>> {
-    db.list_resolved_tree_entries(tree, prefix)?
-        .into_iter()
-        .map(|entry| {
-            validate_virtual_path(&entry.virtual_path)
-                .map_err(|err| anyhow!("invalid virtual path: {err}"))?;
-            let item = match entry.entity {
-                None => TreeItem::EmptyDir,
-                Some(entity) => match entity.kind {
-                    EntityKind::Group => TreeItem::Dir,
-                    EntityKind::File => TreeItem::File {
-                        hash: entity
-                            .blob_hash
-                            .ok_or_else(|| anyhow!("file entity {} has no blob_hash", entity.id))?,
-                        meta: entity.meta,
-                    },
-                    EntityKind::Symlink => TreeItem::Symlink(
-                        entity
-                            .meta
-                            .symlink_target
-                            .filter(|target| !target.is_empty())
-                            .ok_or_else(|| {
-                                anyhow!("symlink entity {} has empty target", entity.id)
-                            })?,
-                    ),
-                },
-            };
-            Ok((entry.virtual_path, item))
-        })
-        .collect()
 }
 
 pub fn materialize(
@@ -115,151 +73,175 @@ pub fn materialize_tree(
         db.get_tree_by_name(tree)?.is_some(),
         "tree not found: {tree}"
     );
-    let views_root = ensure_views_root(store, dry_run)?;
-    let mut report = MaterializeReport::default();
-    sync_tree(db, store, &views_root, tree, dry_run, &mut report)?;
+    let plan = db.load_tree_plan(tree, None)?;
+    let views_fd = ensure_views_root(store, dry_run)?;
+    let mut report = MaterializeReport {
+        dry_run,
+        ..Default::default()
+    };
+    let actions = plan_tree(
+        store,
+        plan,
+        &scan_tree_disk(views_fd.as_ref(), tree)?,
+        &mut report,
+    )?;
+    if !dry_run {
+        apply_tree(
+            store,
+            views_fd.as_ref().expect("views root exists").as_raw_fd(),
+            tree,
+            &actions,
+        )?;
+    }
     Ok(report)
 }
 
 pub fn materialize_all(db: &MetaDb, store: &BlobStore, dry_run: bool) -> Result<MaterializeReport> {
     let trees = db.list_trees()?;
-    let views_root = ensure_views_root(store, dry_run)?;
-    let mut report = MaterializeReport::default();
     for tree in &trees {
-        sync_tree(db, store, &views_root, &tree.name, dry_run, &mut report)?;
+        validate_tree_name(&tree.name)?;
     }
-
-    let active_tree_names: BTreeSet<&str> = trees.iter().map(|tree| tree.name.as_str()).collect();
-    if let Some(views_fd) = map_nofollow_io(sfs::open_dir_nofollow(&views_root), true)? {
-        let views_raw_fd = views_fd.as_raw_fd();
-        for entry_name in sfs::read_dir_names(views_raw_fd)? {
-            let Some(tree_name) = entry_name.to_str() else {
-                continue;
-            };
-            if validate_tree_name(tree_name).is_err() || active_tree_names.contains(tree_name) {
-                continue;
-            }
-            let Some(stat) =
-                map_nofollow_io(sfs::fstatat_nofollow(views_raw_fd, &entry_name), true)?
-            else {
-                continue;
-            };
-            if sfs::mode_is_symlink(&stat) {
-                report.unlinked += 1;
-                if !dry_run {
-                    let _ = sfs::unlinkat(views_raw_fd, &entry_name, false);
-                }
-            } else if sfs::mode_is_dir(&stat) {
-                cleanup_deleted_dir(views_raw_fd, &entry_name, dry_run, &mut report)?;
-            }
+    let views_fd = ensure_views_root(store, dry_run)?;
+    let mut report = MaterializeReport {
+        dry_run,
+        ..Default::default()
+    };
+    // Precheck and plan every active tree before any destructive change.
+    let mut planned = Vec::with_capacity(trees.len());
+    for tree in &trees {
+        let plan = db.load_tree_plan(&tree.name, None)?;
+        let actions = plan_tree(
+            store,
+            plan,
+            &scan_tree_disk(views_fd.as_ref(), &tree.name)?,
+            &mut report,
+        )?;
+        planned.push((tree.name.as_str(), actions));
+    }
+    if !dry_run {
+        let views_raw = views_fd.as_ref().expect("views root exists").as_raw_fd();
+        for (tree_name, actions) in &planned {
+            apply_tree(store, views_raw, tree_name, actions)?;
         }
+    }
+    let active: BTreeSet<&str> = trees.iter().map(|t| t.name.as_str()).collect();
+    if let Some(views_fd) = views_fd.as_ref() {
+        cleanup_deleted_trees(views_fd.as_raw_fd(), &active, dry_run, &mut report)?;
     }
     Ok(report)
 }
 
-fn ensure_views_root(store: &BlobStore, dry_run: bool) -> Result<PathBuf> {
-    let data_root = store.data_root();
-    let blobs_root = store.blobs_root();
-    let views_root = data_root.join(VIEWS_DIR);
+fn nofollow_ctx<T>(res: std::io::Result<T>, label: &str) -> Result<T> {
+    res.map_err(|e| {
+        if sfs::is_no_follow_error(&e) {
+            anyhow!("{label} is a symlink or non-directory (fail-closed)")
+        } else {
+            anyhow::Error::from(e)
+        }
+    })
+}
 
-    let blobs_meta = match fs::symlink_metadata(&blobs_root) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound && dry_run => return Ok(views_root),
-        Err(err) => return Err(err.into()),
-    };
-    ensure!(
-        !blobs_meta.file_type().is_symlink() && blobs_meta.file_type().is_dir(),
-        "blobs root is not a real directory"
-    );
+fn stat_or_none(fd: RawFd, name: &OsStr) -> Result<Option<libc::stat>> {
+    sfs::fstatat_nofollow(fd, name).map(Some).or_else(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            Ok(None)
+        } else {
+            Err(e.into())
+        }
+    })
+}
 
-    let validate_views_meta = |meta: fs::Metadata| -> Result<()> {
-        ensure!(
-            !meta.file_type().is_symlink() && meta.file_type().is_dir(),
-            "views root is a symlink or non-directory"
-        );
-        sfs::ensure_same_fs(blobs_meta.dev(), meta.dev())
-    };
+fn mkdir_if_missing(parent: RawFd, name: &OsStr) -> Result<()> {
+    sfs::mkdirat(parent, name, 0o755).or_else(|e| {
+        if e.kind() == ErrorKind::AlreadyExists {
+            Ok(())
+        } else {
+            Err(e.into())
+        }
+    })
+}
 
-    match fs::symlink_metadata(&views_root) {
-        Ok(meta) => validate_views_meta(meta)?,
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            sfs::ensure_same_fs(blobs_meta.dev(), fs::metadata(data_root)?.dev())?;
-            if !dry_run {
-                let _ = fs::create_dir(&views_root);
-                validate_views_meta(fs::symlink_metadata(&views_root)?)?;
+fn ensure_views_root(store: &BlobStore, dry_run: bool) -> Result<Option<OwnedFd>> {
+    let data_fd = sfs::open_dir_nofollow(store.data_root()).map_err(|e| {
+        anyhow!(
+            "failed to open data root {}: {e}",
+            store.data_root().display()
+        )
+    })?;
+    let views_name = OsStr::new(VIEWS_DIR);
+    let views_fd = match sfs::openat_dir_nofollow(data_fd.as_raw_fd(), views_name) {
+        Ok(fd) => fd,
+        Err(e) if sfs::is_no_follow_error(&e) => {
+            bail!("views root is a symlink or non-directory (fail-closed)")
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        Err(_) => {
+            // Check same-device before any write; dry-run stays write-free.
+            sfs::ensure_same_dev(data_fd.as_raw_fd(), store.blobs_fd(), "views root")?;
+            if dry_run {
+                return Ok(None);
             }
+            mkdir_if_missing(data_fd.as_raw_fd(), views_name)?;
+            nofollow_ctx(
+                sfs::openat_dir_nofollow(data_fd.as_raw_fd(), views_name),
+                "views root",
+            )?
         }
-        Err(err) => return Err(err.into()),
-    }
-    Ok(views_root)
+    };
+    sfs::ensure_same_dev(views_fd.as_raw_fd(), store.blobs_fd(), "views root")?;
+    Ok(Some(views_fd))
 }
 
-fn map_nofollow_io<T>(result: std::io::Result<T>, allow_missing: bool) -> Result<Option<T>> {
-    match result {
-        Ok(value) => Ok(Some(value)),
-        Err(err) if allow_missing && err.kind() == ErrorKind::NotFound => Ok(None),
-        Err(err) if sfs::is_no_follow_error(&err) => {
-            bail!("encountered symlink or non-directory while traversing views")
-        }
-        Err(err) => Err(err.into()),
+fn scan_tree_disk(views_fd: Option<&OwnedFd>, tree: &str) -> Result<BTreeMap<String, DiskEntry>> {
+    let mut disk = BTreeMap::new();
+    let Some(views_fd) = views_fd else {
+        return Ok(disk);
+    };
+    let vfd = views_fd.as_raw_fd();
+    let name = OsStr::new(tree);
+    let Some(stat) = stat_or_none(vfd, name)? else {
+        return Ok(disk);
+    };
+    if sfs::mode_is_symlink(&stat) {
+        bail!("views/{tree} is a symlink (fail-closed)");
     }
+    if !sfs::mode_is_dir(&stat) {
+        return Ok(disk);
+    } // non-symlink tree root is replaced on apply
+    let tree_fd = nofollow_ctx(
+        sfs::openat_dir_nofollow(vfd, name),
+        &format!("views/{tree}"),
+    )?;
+    walk_disk(tree_fd.as_raw_fd(), "", &mut disk)?;
+    Ok(disk)
 }
 
-fn open_child_dir(parent_fd: RawFd, name: &OsStr, create: bool) -> Result<Option<OwnedFd>> {
-    match sfs::openat_dir_nofollow(parent_fd, name) {
-        Ok(child_fd) => Ok(Some(child_fd)),
-        Err(err) if err.kind() == ErrorKind::NotFound && create => {
-            let _ = sfs::mkdirat(parent_fd, name, 0o755);
-            map_nofollow_io(sfs::openat_dir_nofollow(parent_fd, name), false)
-        }
-        other => map_nofollow_io(other, true),
-    }
-}
-
-fn open_parent_dir(
-    root_fd: RawFd,
-    rel_path: &str,
-    create_missing: bool,
-) -> Result<Option<(OwnedFd, OsString)>> {
-    let segments: Vec<&str> = rel_path.split('/').collect();
-    ensure!(
-        !rel_path.is_empty()
-            && !rel_path.contains('\0')
-            && segments
-                .iter()
-                .all(|seg| !seg.is_empty() && *seg != "." && *seg != ".."),
-        "invalid virtual path: {rel_path:?}"
-    );
-    let mut current_fd = sfs::dup_cloexec(root_fd)?;
-    for segment in &segments[..segments.len() - 1] {
-        let Some(next_fd) =
-            open_child_dir(current_fd.as_raw_fd(), OsStr::new(segment), create_missing)?
-        else {
-            return Ok(None);
+fn walk_disk(dir_fd: RawFd, prefix: &str, disk: &mut BTreeMap<String, DiskEntry>) -> Result<()> {
+    for name_os in sfs::read_dir_names(dir_fd)? {
+        let Some(name) = name_os.to_str() else {
+            bail!("non-UTF-8 path component in views: {name_os:?}");
         };
-        current_fd = next_fd;
-    }
-    Ok(Some((
-        current_fd,
-        OsString::from(segments[segments.len() - 1]),
-    )))
-}
-
-fn walk_disk(dir_fd: RawFd, prefix: &Path, disk: &mut BTreeMap<String, DiskEntry>) -> Result<()> {
-    for entry_name in sfs::read_dir_names(dir_fd)? {
-        let rel_path = prefix.join(&entry_name);
-        let key = rel_path
-            .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 path in views: {}", rel_path.display()))?
-            .replace('\\', "/");
-        let Some(stat) = map_nofollow_io(sfs::fstatat_nofollow(dir_fd, &entry_name), true)? else {
+        if name.is_empty() || name == "." || name == ".." || name.contains(['/', '\\', '\0']) {
+            bail!("invalid path component in views: {name:?}");
+        }
+        let rel = if prefix.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{prefix}/{name}")
+        };
+        let Some(stat) = stat_or_none(dir_fd, &name_os)? else {
             continue;
         };
-        let disk_entry = if sfs::mode_is_symlink(&stat) {
-            DiskEntry::Symlink(sfs::readlinkat(dir_fd, &entry_name)?)
+        let entry = if sfs::mode_is_symlink(&stat) {
+            DiskEntry::Symlink(sfs::readlinkat(dir_fd, &name_os)?)
         } else if sfs::mode_is_dir(&stat) {
-            if let Some(child_fd) = open_child_dir(dir_fd, &entry_name, false)? {
-                walk_disk(child_fd.as_raw_fd(), &rel_path, disk)?;
+            match sfs::openat_dir_nofollow(dir_fd, &name_os) {
+                Ok(child) => walk_disk(child.as_raw_fd(), &rel, disk)?,
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if sfs::is_no_follow_error(&e) => {
+                    bail!("encountered symlink or non-directory while traversing views")
+                }
+                Err(e) => return Err(e.into()),
             }
             DiskEntry::Dir
         } else if sfs::mode_is_file(&stat) {
@@ -271,236 +253,321 @@ fn walk_disk(dir_fd: RawFd, prefix: &Path, disk: &mut BTreeMap<String, DiskEntry
         } else {
             DiskEntry::Other
         };
-        disk.insert(key, disk_entry);
+        disk.insert(rel, entry);
     }
     Ok(())
 }
 
-fn path_depth(path: &str) -> usize {
-    path.split('/').count()
-}
-
-fn sync_tree(
-    db: &MetaDb,
+fn plan_tree(
     store: &BlobStore,
-    views_root: &Path,
-    tree: &str,
-    dry_run: bool,
+    plan: TreePlan,
+    disk: &BTreeMap<String, DiskEntry>,
     report: &mut MaterializeReport,
-) -> Result<()> {
-    let mut expected: BTreeMap<String, TreeItem> = BTreeMap::new();
-    for (virtual_path, item) in resolve_tree_entries(db, tree, None)? {
-        let is_dir = matches!(item, TreeItem::Dir | TreeItem::EmptyDir);
-        if let Some(previous) = expected.get(&virtual_path) {
-            ensure!(
-                is_dir && matches!(previous, TreeItem::Dir),
-                "conflicting tree entry at {virtual_path}"
-            );
+) -> Result<Actions> {
+    let expected = plan.entries;
+    // Precheck every projected blob before any filesystem mutation.
+    let mut blobs: BTreeMap<BlobHash, (u64, u64)> = BTreeMap::new();
+    for item in expected.values() {
+        let TreeItem::File { hash, .. } = item else {
+            continue;
+        };
+        if blobs.contains_key(hash) {
+            continue;
         }
-        let mut ancestor = virtual_path.as_str();
-        while let Some(slash_idx) = ancestor.rfind('/') {
-            ancestor = &ancestor[..slash_idx];
-            ensure!(
-                matches!(expected.get(ancestor), None | Some(TreeItem::Dir)),
-                "expected directory parent at {ancestor}"
-            );
-            expected
-                .entry(ancestor.to_string())
-                .or_insert(TreeItem::Dir);
-        }
-        expected.insert(virtual_path, if is_dir { TreeItem::Dir } else { item });
+        let st = store
+            .stat_blob(hash)
+            .map_err(|e| anyhow!("missing or unreadable blob {hash}: {e}"))?;
+        ensure!(sfs::mode_is_file(&st), "blob {hash} is not a regular file");
+        ensure!(
+            st.st_dev == store.dev(),
+            "blob {hash} is not on the store filesystem (EXDEV)"
+        );
+        blobs.insert(hash.clone(), (st.st_dev, st.st_ino));
     }
-
-    let views_fd = map_nofollow_io(sfs::open_dir_nofollow(views_root), dry_run)?;
-    let mut disk = BTreeMap::new();
-    if let Some(views_dir) = &views_fd {
-        if let Some(existing_tree_fd) =
-            open_child_dir(views_dir.as_raw_fd(), OsStr::new(tree), false)?
-        {
-            walk_disk(existing_tree_fd.as_raw_fd(), Path::new(""), &mut disk)?;
-        }
-    }
-
-    let is_disk_dir = |path: &str| matches!(disk.get(path), Some(DiskEntry::Dir));
+    let store_dev = store.dev();
+    let mut actions = Actions::default();
     for (path, item) in &expected {
-        let mut ancestor = path.as_str();
-        while let Some(slash_idx) = ancestor.rfind('/') {
-            ancestor = &ancestor[..slash_idx];
-            if let Some(disk_entry) = disk.get(ancestor) {
-                ensure!(
-                    !matches!(disk_entry, DiskEntry::Symlink(_)),
-                    "parent path {ancestor} is a symlink (fail-closed)"
-                );
-                ensure!(
-                    matches!(disk_entry, DiskEntry::Dir)
-                        || matches!(expected.get(ancestor), Some(TreeItem::Dir)),
-                    "parent path {ancestor} is not a directory"
-                );
+        for (i, _) in path.rmatch_indices('/') {
+            if matches!(disk.get(&path[..i]), Some(DiskEntry::Symlink(_))) {
+                bail!("parent path {} is a symlink (fail-closed)", &path[..i]);
             }
         }
-        if is_disk_dir(path) && !matches!(item, TreeItem::Dir) {
-            let child_prefix = format!("{path}/");
-            let has_unmanaged_descendant = disk.iter().any(|(candidate, entry)| {
-                candidate.starts_with(&child_prefix)
-                    && matches!(
-                        entry,
-                        DiskEntry::File { nlink: 0..=1, .. } | DiskEntry::Other
-                    )
-            });
-            ensure!(!has_unmanaged_descendant, "{NON_EMPTY_DIR_ERR}");
+        if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
+            if matches!(disk.get(path), Some(DiskEntry::Symlink(_))) {
+                bail!("expected directory {path} is a symlink on disk (fail-closed)");
+            }
+            if matches!(disk.get(path), Some(DiskEntry::Dir)) {
+                report.unchanged += 1;
+            } else {
+                report.dirs_created += 1;
+                actions.dirs.push(path.clone());
+            }
+            continue;
+        }
+        if matches!(disk.get(path), Some(DiskEntry::Dir)) {
+            // Prefix range query: O(log N + K) descendants, never O(N).
+            let prefix = format!("{path}/");
+            for (candidate, entry) in disk.range(prefix.clone()..) {
+                if !candidate.starts_with(&prefix) {
+                    break;
+                }
+                ensure!(is_managed_entry(entry, store_dev), NON_EMPTY_DIR_ERR);
+            }
+        }
+        match item {
+            TreeItem::Dir | TreeItem::EmptyDir => unreachable!(),
+            TreeItem::File { hash, .. } => {
+                let &(dev, ino) = blobs.get(hash).expect("blob prechecked");
+                let same = matches!(disk.get(path), Some(DiskEntry::File { dev: d, ino: i, .. }) if *d == dev && *i == ino);
+                if same {
+                    report.unchanged += 1;
+                } else {
+                    report.linked += 1;
+                    actions.files.push((path.clone(), hash.clone(), dev, ino));
+                }
+            }
+            TreeItem::Symlink(target) => {
+                let same = matches!(disk.get(path), Some(DiskEntry::Symlink(cur)) if cur.as_os_str() == OsStr::new(target));
+                if same {
+                    report.unchanged += 1;
+                } else {
+                    report.symlinks_updated += 1;
+                    actions.symlinks.push((path.clone(), target.clone()));
+                }
+            }
         }
     }
-
-    let blobs_fd = expected
-        .values()
-        .any(|item| matches!(item, TreeItem::File { .. }))
-        .then(|| sfs::open_dir_nofollow(&store.blobs_root()))
-        .transpose()?;
-    let tree_fd = (!dry_run)
-        .then(|| {
-            open_child_dir(
-                views_fd
-                    .as_ref()
-                    .expect("views root exists when not dry-run")
-                    .as_raw_fd(),
-                OsStr::new(tree),
-                true,
-            )
-        })
-        .transpose()?
-        .flatten();
-
-    // Phase 1: Remove stale files, symlinks, and subdirectories bottom-up FIRST so
-    // any directory being replaced by a file/symlink is emptied before Phase 3.
-    let mut stale_entries: Vec<(&String, &DiskEntry)> = disk
+    let mut stale: Vec<(&String, &DiskEntry)> = disk
         .iter()
-        .filter(|(path, _)| !expected.contains_key(*path))
+        .filter(|(p, _)| !expected.contains_key(*p))
         .collect();
-    stale_entries.sort_by(|(left, _), (right, _)| {
-        path_depth(right)
-            .cmp(&path_depth(left))
-            .then_with(|| right.cmp(left))
-    });
-    for (stale_path, disk_entry) in stale_entries {
-        let is_dir = matches!(disk_entry, DiskEntry::Dir);
+    stale.sort_by(|(l, _), (r, _)| path_depth(r).cmp(&path_depth(l)).then_with(|| r.cmp(l)));
+    for (path, entry) in stale {
+        let is_dir = matches!(entry, DiskEntry::Dir);
         if is_dir {
             report.dirs_removed += 1;
         } else {
             report.unlinked += 1;
         }
-        if let Some(root_fd) = &tree_fd {
-            if let Some((parent_fd, leaf)) =
-                open_parent_dir(root_fd.as_raw_fd(), stale_path, false)?
-            {
-                let parent_raw_fd = parent_fd.as_raw_fd();
-                if let Some(stat) =
-                    map_nofollow_io(sfs::fstatat_nofollow(parent_raw_fd, &leaf), true)?
-                {
-                    ensure!(
-                        sfs::mode_is_dir(&stat) == is_dir,
-                        "stale entry {stale_path} changed type concurrently"
-                    );
-                    map_nofollow_io(sfs::unlinkat(parent_raw_fd, &leaf, is_dir), true)?;
-                }
+        actions.stale.push((path.clone(), is_dir));
+    }
+    actions
+        .dirs
+        .sort_by(|l, r| path_depth(l).cmp(&path_depth(r)).then_with(|| l.cmp(r)));
+    Ok(actions)
+}
+
+fn apply_tree(store: &BlobStore, views_fd: RawFd, tree: &str, actions: &Actions) -> Result<()> {
+    let tree_fd = ensure_dir_child(views_fd, OsStr::new(tree), &format!("views/{tree}"))?;
+    let root = tree_fd.as_raw_fd();
+    // Phase 1: remove stale files, symlinks, and directories bottom-up.
+    for (path, is_dir) in &actions.stale {
+        if let Some((parent, leaf)) = open_parent_opt(root, path)? {
+            unlink_ignore_notfound(parent.as_raw_fd(), &leaf, *is_dir)?;
+        }
+    }
+    // Phase 2: create expected directories top-down.
+    for path in &actions.dirs {
+        let (parent, leaf) = open_parent_required(root, path)?;
+        drop(ensure_dir_child(parent.as_raw_fd(), &leaf, path)?);
+    }
+    // Phase 3: atomically replace hardlinks and symlinks.
+    for (path, hash, dev, ino) in &actions.files {
+        let (p1, p2, name) = hash.shard_parts();
+        let blob_parent = sfs::open_parent_nofollow(store.blobs_fd(), &[p1, p2, name])?;
+        replace_leaf(
+            root,
+            path,
+            LeafTarget::File {
+                blob_dir_fd: blob_parent.as_raw_fd(),
+                blob_name: OsStr::new(name),
+                dev: *dev,
+                ino: *ino,
+            },
+        )?;
+    }
+    for (path, target) in &actions.symlinks {
+        replace_leaf(root, path, LeafTarget::Symlink(target))?;
+    }
+    Ok(())
+}
+
+fn ensure_dir_child(parent_fd: RawFd, name: &OsStr, label: &str) -> Result<OwnedFd> {
+    match sfs::openat_dir_nofollow(parent_fd, name) {
+        Ok(fd) => return Ok(fd),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) if sfs::is_no_follow_error(&e) => match stat_or_none(parent_fd, name)? {
+            Some(st) if sfs::mode_is_symlink(&st) => bail!("{label} is a symlink (fail-closed)"),
+            Some(_) => unlink_ignore_notfound(parent_fd, name, false)?,
+            None => {}
+        },
+        Err(e) => return Err(e.into()),
+    }
+    mkdir_if_missing(parent_fd, name)?;
+    nofollow_ctx(sfs::openat_dir_nofollow(parent_fd, name), label)
+}
+
+fn open_parent_opt(root_fd: RawFd, rel_path: &str) -> Result<Option<(OwnedFd, OsString)>> {
+    validate_virtual_path(rel_path)?;
+    let comps: Vec<&str> = rel_path.split('/').collect();
+    let leaf = *comps.last().expect("validated non-empty path");
+    match sfs::open_parent_nofollow(root_fd, &comps) {
+        Ok(fd) => Ok(Some((fd, OsString::from(leaf)))),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) if sfs::is_no_follow_error(&e) => {
+            bail!("encountered symlink or non-directory while traversing views")
+        }
+        Err(e) => Err(e.into()),
+    }
+}
+
+fn open_parent_required(root_fd: RawFd, rel_path: &str) -> Result<(OwnedFd, OsString)> {
+    open_parent_opt(root_fd, rel_path)?
+        .ok_or_else(|| anyhow!("missing parent directory for {rel_path}"))
+}
+
+fn replace_leaf(tree_fd: RawFd, rel_path: &str, target: LeafTarget<'_>) -> Result<()> {
+    let (parent, leaf) = open_parent_required(tree_fd, rel_path)?;
+    let pfd = parent.as_raw_fd();
+    if let Some(st) = stat_or_none(pfd, &leaf)? {
+        let same = match &target {
+            LeafTarget::File { dev, ino, .. } => {
+                sfs::mode_is_file(&st) && st.st_dev == *dev && st.st_ino == *ino
+            }
+            LeafTarget::Symlink(expected) => {
+                sfs::mode_is_symlink(&st)
+                    && sfs::readlinkat(pfd, &leaf)?.as_os_str() == OsStr::new(*expected)
+            }
+        };
+        if same {
+            return Ok(());
+        }
+        if sfs::mode_is_dir(&st) {
+            match sfs::unlinkat(pfd, &leaf, true) {
+                Ok(()) => {}
+                Err(e) if e.kind() == ErrorKind::NotFound => {}
+                Err(e) if is_dir_busy_error(&e) => bail!("{NON_EMPTY_DIR_ERR}"),
+                Err(e) => return Err(e.into()),
             }
         }
     }
+    let temp = sfs::unique_temp_name("mat");
+    let created = match &target {
+        LeafTarget::File {
+            blob_dir_fd,
+            blob_name,
+            ..
+        } => sfs::hardlinkat(*blob_dir_fd, blob_name, pfd, &temp),
+        LeafTarget::Symlink(t) => sfs::symlinkat(OsStr::new(*t), pfd, &temp),
+    };
+    if let Err(e) = created {
+        return Err(temp_io_error(pfd, &temp, rel_path, e));
+    }
+    match sfs::renameat(pfd, &temp, pfd, &leaf) {
+        Ok(()) => Ok(()),
+        Err(e) if is_dir_busy_error(&e) => Err(temp_cleanup_error(pfd, &temp, NON_EMPTY_DIR_ERR)),
+        Err(e) => Err(temp_io_error(pfd, &temp, rel_path, e)),
+    }
+}
 
-    // Phase 2: Ensure expected directories exist top-down.
-    let mut expected_dirs: Vec<&String> = expected
-        .iter()
-        .filter_map(|(path, item)| matches!(item, TreeItem::Dir).then_some(path))
-        .collect();
-    expected_dirs.sort_by(|left, right| {
-        path_depth(left)
-            .cmp(&path_depth(right))
-            .then_with(|| left.cmp(right))
-    });
-    for dir_path in expected_dirs {
-        if is_disk_dir(dir_path) {
-            report.unchanged += 1;
+fn temp_cleanup_error(pfd: RawFd, temp: &OsStr, msg: &str) -> anyhow::Error {
+    match unlink_ignore_notfound(pfd, temp, false) {
+        Ok(()) => anyhow!("{msg}"),
+        Err(ce) => anyhow!("{msg}; failed to remove temporary link: {ce}"),
+    }
+}
+
+fn temp_io_error(pfd: RawFd, temp: &OsStr, rel_path: &str, e: std::io::Error) -> anyhow::Error {
+    if e.raw_os_error() == Some(libc::EXDEV) {
+        return temp_cleanup_error(pfd, temp, "cannot hardlink across filesystems (EXDEV)");
+    }
+    match unlink_ignore_notfound(pfd, temp, false) {
+        Ok(()) => anyhow!(e),
+        Err(ce) => {
+            anyhow!("failed to replace {rel_path}: {e}; failed to remove temporary link: {ce}")
+        }
+    }
+}
+
+fn cleanup_deleted_trees(
+    views_fd: RawFd,
+    active: &BTreeSet<&str>,
+    dry_run: bool,
+    report: &mut MaterializeReport,
+) -> Result<()> {
+    for entry in sfs::read_dir_names(views_fd)? {
+        let Some(name) = entry.to_str() else {
+            continue;
+        };
+        if validate_tree_name(name).is_err() || active.contains(name) {
+            continue;
+        }
+        let Some(stat) = stat_or_none(views_fd, &entry)? else {
+            continue;
+        };
+        if sfs::mode_is_dir(&stat) {
+            cleanup_dir_tree(views_fd, &entry, dry_run, report)?;
         } else {
-            report.dirs_created += 1;
-        }
-        if let Some(root_fd) = &tree_fd {
-            let (parent_fd, leaf) = open_parent_dir(root_fd.as_raw_fd(), dir_path, true)?
-                .ok_or_else(|| anyhow!("missing parent directory for {dir_path}"))?;
-            let parent_raw_fd = parent_fd.as_raw_fd();
-            if map_nofollow_io(sfs::fstatat_nofollow(parent_raw_fd, &leaf), true)?
-                .is_some_and(|stat| !sfs::mode_is_dir(&stat))
-            {
-                let _ = sfs::unlinkat(parent_raw_fd, &leaf, false);
+            report.unlinked += 1;
+            if !dry_run {
+                unlink_ignore_notfound(views_fd, &entry, false)?;
             }
-            let _ = sfs::mkdirat(parent_raw_fd, &leaf, 0o755);
-            ensure!(
-                sfs::mode_is_dir(&sfs::fstatat_nofollow(parent_raw_fd, &leaf)?),
-                "path {dir_path} is not a directory after mkdirat"
-            );
-        }
-    }
-
-    // Phase 3: Link files and create/update symlinks.
-    for (virtual_path, item) in &expected {
-        match item {
-            TreeItem::File { hash, .. } => {
-                let blob_rel = hash.blob_rel_path();
-                let (blob_parent_fd, blob_name) = open_parent_dir(
-                    blobs_fd.as_ref().expect("blobs dir opened").as_raw_fd(),
-                    blob_rel.to_str().expect("blob path is ASCII"),
-                    false,
-                )?
-                .ok_or_else(|| anyhow!("missing blob directory for {hash}"))?;
-                let blob_stat = sfs::fstatat_nofollow(blob_parent_fd.as_raw_fd(), &blob_name)?;
-                ensure!(
-                    sfs::mode_is_file(&blob_stat),
-                    "blob {hash} is not a regular file"
-                );
-                let already_linked = matches!(
-                    disk.get(virtual_path),
-                    Some(DiskEntry::File { dev, ino, .. })
-                        if *dev == blob_stat.st_dev && *ino == blob_stat.st_ino
-                );
-                if already_linked {
-                    report.unchanged += 1;
-                } else {
-                    report.linked += 1;
-                    if let Some(root_fd) = &tree_fd {
-                        replace_leaf(
-                            root_fd.as_raw_fd(),
-                            virtual_path,
-                            LeafTarget::File {
-                                blob_dir_fd: blob_parent_fd.as_raw_fd(),
-                                blob_name: &blob_name,
-                                dev: blob_stat.st_dev,
-                                ino: blob_stat.st_ino,
-                            },
-                        )?;
-                    }
-                }
-            }
-            TreeItem::Symlink(link_target) => {
-                let already_matches = matches!(
-                    disk.get(virtual_path),
-                    Some(DiskEntry::Symlink(current))
-                        if current.as_os_str() == OsStr::new(link_target)
-                );
-                if already_matches {
-                    report.unchanged += 1;
-                } else {
-                    report.symlinks_updated += 1;
-                    if let Some(root_fd) = &tree_fd {
-                        replace_leaf(
-                            root_fd.as_raw_fd(),
-                            virtual_path,
-                            LeafTarget::Symlink(link_target),
-                        )?;
-                    }
-                }
-            }
-            TreeItem::Dir | TreeItem::EmptyDir => {}
         }
     }
     Ok(())
+}
+
+fn cleanup_dir_tree(
+    parent_fd: RawFd,
+    dir_name: &OsStr,
+    dry_run: bool,
+    report: &mut MaterializeReport,
+) -> Result<()> {
+    let dir_fd = match sfs::openat_dir_nofollow(parent_fd, dir_name) {
+        Ok(fd) => fd,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    let raw = dir_fd.as_raw_fd();
+    for child in sfs::read_dir_names(raw)? {
+        let Some(stat) = stat_or_none(raw, &child)? else {
+            continue;
+        };
+        if sfs::mode_is_dir(&stat) {
+            cleanup_dir_tree(raw, &child, dry_run, report)?;
+        } else {
+            report.unlinked += 1;
+            if !dry_run {
+                unlink_ignore_notfound(raw, &child, false)?;
+            }
+        }
+    }
+    report.dirs_removed += 1;
+    if !dry_run {
+        drop(dir_fd);
+        unlink_ignore_notfound(parent_fd, dir_name, true)?;
+    }
+    Ok(())
+}
+
+fn is_managed_entry(entry: &DiskEntry, store_dev: u64) -> bool {
+    match entry {
+        // Views symlinks and dirs are managed; a regular file is a managed old
+        // projection only when it is a hardlink on the store filesystem.
+        DiskEntry::Dir | DiskEntry::Symlink(_) => true,
+        DiskEntry::File { dev, nlink, .. } => *nlink > 1 && *dev == store_dev,
+        DiskEntry::Other => false,
+    }
+}
+
+fn unlink_ignore_notfound(fd: RawFd, name: &OsStr, is_dir: bool) -> Result<()> {
+    sfs::unlinkat(fd, name, is_dir).or_else(|e| {
+        if e.kind() == ErrorKind::NotFound {
+            Ok(())
+        } else {
+            Err(e.into())
+        }
+    })
 }
 
 fn is_dir_busy_error(err: &std::io::Error) -> bool {
@@ -510,89 +577,6 @@ fn is_dir_busy_error(err: &std::io::Error) -> bool {
     )
 }
 
-fn replace_leaf(tree_fd: RawFd, rel_path: &str, target: LeafTarget<'_>) -> Result<()> {
-    let (parent_fd, leaf) = open_parent_dir(tree_fd, rel_path, true)?
-        .ok_or_else(|| anyhow!("missing parent directory for {rel_path}"))?;
-    let parent_raw_fd = parent_fd.as_raw_fd();
-
-    if let Some(stat) = map_nofollow_io(sfs::fstatat_nofollow(parent_raw_fd, &leaf), true)? {
-        let already_matches = match target {
-            LeafTarget::File { dev, ino, .. } => {
-                sfs::mode_is_file(&stat) && stat.st_dev == dev && stat.st_ino == ino
-            }
-            LeafTarget::Symlink(expected_target) => {
-                sfs::mode_is_symlink(&stat)
-                    && sfs::readlinkat(parent_raw_fd, &leaf)?.as_os_str()
-                        == OsStr::new(expected_target)
-            }
-        };
-        if already_matches {
-            return Ok(());
-        }
-        if sfs::mode_is_dir(&stat) {
-            if let Err(err) = sfs::unlinkat(parent_raw_fd, &leaf, true) {
-                ensure!(!is_dir_busy_error(&err), "{NON_EMPTY_DIR_ERR}");
-                if err.kind() != ErrorKind::NotFound && !sfs::is_no_follow_error(&err) {
-                    return Err(err.into());
-                }
-            }
-        }
-    }
-
-    let temp_name = sfs::unique_temp_name("tmp");
-    let create_res = match target {
-        LeafTarget::File {
-            blob_dir_fd,
-            blob_name,
-            ..
-        } => sfs::hardlinkat(blob_dir_fd, blob_name, parent_raw_fd, &temp_name),
-        LeafTarget::Symlink(link_target) => {
-            sfs::symlinkat(OsStr::new(link_target), parent_raw_fd, &temp_name)
-        }
-    };
-    if let Err(err) = create_res {
-        ensure!(
-            err.raw_os_error() != Some(libc::EXDEV),
-            "cannot hardlink across filesystems (EXDEV)"
-        );
-        return Err(err.into());
-    }
-    if let Err(err) = sfs::renameat(parent_raw_fd, &temp_name, parent_raw_fd, &leaf) {
-        let _ = sfs::unlinkat(parent_raw_fd, &temp_name, false);
-        ensure!(!is_dir_busy_error(&err), "{NON_EMPTY_DIR_ERR}");
-        return Err(err.into());
-    }
-    Ok(())
-}
-
-fn cleanup_deleted_dir(
-    parent_fd: RawFd,
-    dir_name: &OsStr,
-    dry_run: bool,
-    report: &mut MaterializeReport,
-) -> Result<()> {
-    let Some(dir_fd) = open_child_dir(parent_fd, dir_name, false)? else {
-        return Ok(());
-    };
-    let dir_raw_fd = dir_fd.as_raw_fd();
-    for child_name in sfs::read_dir_names(dir_raw_fd)? {
-        let Some(stat) = map_nofollow_io(sfs::fstatat_nofollow(dir_raw_fd, &child_name), true)?
-        else {
-            continue;
-        };
-        if sfs::mode_is_dir(&stat) {
-            cleanup_deleted_dir(dir_raw_fd, &child_name, dry_run, report)?;
-        } else {
-            report.unlinked += 1;
-            if !dry_run {
-                map_nofollow_io(sfs::unlinkat(dir_raw_fd, &child_name, false), true)?;
-            }
-        }
-    }
-    report.dirs_removed += 1;
-    if !dry_run {
-        drop(dir_fd);
-        map_nofollow_io(sfs::unlinkat(parent_fd, dir_name, true), true)?;
-    }
-    Ok(())
+fn path_depth(path: &str) -> usize {
+    path.split('/').count()
 }

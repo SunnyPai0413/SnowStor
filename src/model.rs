@@ -1,30 +1,56 @@
 //! Domain models, identifiers, hashes, path validation, and DB records.
+use anyhow::{bail, ensure, Result};
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::fmt;
 use std::path::PathBuf;
 use std::str::FromStr;
 use std::time::{SystemTime, UNIX_EPOCH};
-
-use anyhow::{bail, ensure, Result};
-use chrono::DateTime;
-use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use sha2::{Digest, Sha256};
-
 pub const HASH_HEX_LEN: usize = 64;
 pub const MAX_TREE_NAME_LEN: usize = 64;
 pub const MAX_UNIX_MODE: u32 = 0o7777;
 pub const ULID_LEN: usize = 26;
 pub const DEFAULT_SEARCH_LIMIT: usize = 50;
 pub const MAX_SEARCH_LIMIT: usize = 200;
+pub const MAX_DURATION_SECS: u64 = 100 * 365 * 24 * 3600;
+pub const STORE_ID_HEX_LEN: usize = 32;
 const CROCKFORD: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
-
 pub fn clamp_search_limit(limit: Option<usize>) -> usize {
-    limit
-        .unwrap_or(DEFAULT_SEARCH_LIMIT)
-        .clamp(1, MAX_SEARCH_LIMIT)
+    let n = limit.unwrap_or(DEFAULT_SEARCH_LIMIT);
+    n.clamp(1, MAX_SEARCH_LIMIT)
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+pub fn validate_virtual_path(path: &str) -> Result<()> {
+    let ok = !path.contains(['\0', '\\'])
+        && path.trim_matches('/') == path
+        && path.split('/').all(|s| !matches!(s, "" | "." | ".."));
+    ensure!(ok, "invalid virtual path: {path:?}");
+    Ok(())
+}
+fn validate_name(name: &str, max: usize, tree: bool, label: &str) -> Result<()> {
+    let b = name.as_bytes();
+    let alpha = |c: u8| c.is_ascii_alphanumeric() && (!tree || !c.is_ascii_uppercase());
+    let suffix = |c: u8| alpha(c) || matches!(c, b'.' | b'_' | b'-');
+    let ok = (1..=max).contains(&b.len()) && alpha(b[0]) && b[1..].iter().all(|&c| suffix(c));
+    ensure!(ok, "invalid {label}: {name:?}");
+    Ok(())
+}
+pub fn validate_tree_name(name: &str) -> Result<()> {
+    validate_name(name, MAX_TREE_NAME_LEN, true, "tree name")
+}
+pub fn validate_source_id(id: &str) -> Result<()> {
+    validate_name(id, 64, false, "source id")
+}
+fn is_lower_hex(s: &str) -> bool {
+    s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+pub fn validate_store_id(id: &str) -> Result<()> {
+    let ok = id.len() == STORE_ID_HEX_LEN && is_lower_hex(id);
+    ensure!(ok, "invalid store id: {id:?}");
+    Ok(())
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HashAlgorithm {
     Sha256,
     Blake3,
@@ -37,22 +63,6 @@ impl HashAlgorithm {
         }
     }
 }
-impl fmt::Display for HashAlgorithm {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
-}
-impl FromStr for HashAlgorithm {
-    type Err = anyhow::Error;
-    fn from_str(v: &str) -> Result<Self> {
-        match v {
-            "sha256" => Ok(Self::Sha256),
-            "blake3" => Ok(Self::Blake3),
-            _ => bail!("invalid blob hash algorithm {v:?}"),
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobHash {
     value: String,
@@ -60,49 +70,38 @@ pub struct BlobHash {
 }
 impl BlobHash {
     pub fn parse(value: &str) -> Result<Self> {
-        let (algorithm, hex) = if let Some(rest) = value.strip_prefix("sha256-") {
-            (HashAlgorithm::Sha256, rest)
-        } else if let Some(rest) = value.strip_prefix("blake3-") {
-            (HashAlgorithm::Blake3, rest)
-        } else {
-            bail!("invalid blob hash: {value:?}");
+        let (algorithm, hex) = match value.split_once('-') {
+            Some(("sha256", hex)) => (HashAlgorithm::Sha256, hex),
+            Some(("blake3", hex)) => (HashAlgorithm::Blake3, hex),
+            _ => bail!("invalid blob hash: {value:?}"),
         };
-        ensure!(
-            hex.len() == HASH_HEX_LEN
-                && hex
-                    .bytes()
-                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
-            "invalid blob hash: {value:?}"
-        );
+        let valid = hex.len() == HASH_HEX_LEN && is_lower_hex(hex);
+        ensure!(valid, "invalid blob hash: {value:?}");
         Ok(Self {
             value: value.to_string(),
             algorithm,
         })
     }
     pub fn new(algorithm: HashAlgorithm, hex: &str) -> Result<Self> {
-        Self::parse(&format!("{algorithm}-{hex}"))
+        Self::parse(&format!("{}-{hex}", algorithm.as_str()))
     }
     pub fn sha256_from_bytes(bytes: &[u8]) -> Self {
-        let hex = hex::encode(Sha256::digest(bytes));
-        Self {
-            value: format!("sha256-{hex}"),
-            algorithm: HashAlgorithm::Sha256,
-        }
+        Self::new(HashAlgorithm::Sha256, &hex::encode(Sha256::digest(bytes)))
+            .expect("sha256 digest is 32 bytes")
     }
     pub fn algorithm(&self) -> HashAlgorithm {
         self.algorithm
     }
     pub fn hex(&self) -> &str {
-        &self.value[7..]
+        self.value.split_once('-').expect("validated").1
     }
-    pub fn file_name(&self) -> String {
-        format!("{}-{}", self.algorithm, self.hex())
+    pub fn shard_parts(&self) -> (&str, &str, &str) {
+        let h = self.hex();
+        (&h[0..2], &h[2..4], self.as_str())
     }
     pub fn blob_rel_path(&self) -> PathBuf {
-        let h = self.hex();
-        PathBuf::from(&h[0..2])
-            .join(&h[2..4])
-            .join(self.file_name())
+        let (a, b, name) = self.shard_parts();
+        PathBuf::from(a).join(b).join(name)
     }
     pub fn as_str(&self) -> &str {
         &self.value
@@ -111,17 +110,6 @@ impl BlobHash {
 impl fmt::Display for BlobHash {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.value)
-    }
-}
-impl FromStr for BlobHash {
-    type Err = anyhow::Error;
-    fn from_str(v: &str) -> Result<Self> {
-        Self::parse(v)
-    }
-}
-impl AsRef<str> for BlobHash {
-    fn as_ref(&self) -> &str {
-        &self.value
     }
 }
 impl Serialize for BlobHash {
@@ -135,68 +123,38 @@ impl<'de> Deserialize<'de> for BlobHash {
         Self::parse(&v).map_err(serde::de::Error::custom)
     }
 }
-
-pub fn validate_virtual_path(path: &str) -> Result<()> {
-    let bad = path.is_empty()
-        || path.contains('\0')
-        || path.contains('\\')
-        || path.starts_with('/')
-        || path.ends_with('/')
-        || path
-            .split('/')
-            .any(|s| s.is_empty() || s == "." || s == "..");
-    if bad {
-        bail!("invalid virtual path: {path:?}");
-    }
-    Ok(())
-}
-pub fn validate_tree_name(name: &str) -> Result<()> {
-    let b = name.as_bytes();
-    let ok = !b.is_empty()
-        && b.len() <= MAX_TREE_NAME_LEN
-        && (b[0].is_ascii_lowercase() || b[0].is_ascii_digit())
-        && b[1..].iter().all(|x| {
-            x.is_ascii_lowercase() || x.is_ascii_digit() || matches!(x, b'.' | b'_' | b'-')
-        });
-    if !ok {
-        bail!("invalid tree name: {name:?}");
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum EntityKind {
-    File,
-    Group,
-    Symlink,
-}
-impl EntityKind {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::File => "file",
-            Self::Group => "group",
-            Self::Symlink => "symlink",
+macro_rules! str_enum {
+    ($(#[$m:meta])* $name:ident, $err:literal, $($variant:ident => $s:literal),+ $(,)?) => {
+        $(#[$m])*
+        pub enum $name { $($variant),+ }
+        impl $name {
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $s),+ }
+            }
         }
-    }
+        impl FromStr for $name {
+            type Err = anyhow::Error;
+            fn from_str(v: &str) -> Result<Self> {
+                match v {
+                    $($s => Ok(Self::$variant),)+
+                    other => bail!(concat!($err, " {:?}"), other),
+                }
+            }
+        }
+    };
+}
+str_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    EntityKind, "invalid entity kind",
+    File => "file",
+    Group => "group",
+    Symlink => "symlink",
 }
 impl fmt::Display for EntityKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
 }
-impl FromStr for EntityKind {
-    type Err = anyhow::Error;
-    fn from_str(v: &str) -> Result<Self> {
-        match v {
-            "file" => Ok(Self::File),
-            "group" => Ok(Self::Group),
-            "symlink" => Ok(Self::Symlink),
-            other => bail!("invalid entity kind {other:?}"),
-        }
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EntityMeta {
@@ -211,148 +169,259 @@ pub struct EntityMeta {
 }
 impl EntityMeta {
     pub fn validate(&self, kind: EntityKind) -> Result<()> {
-        ensure!(
-            self.mode <= MAX_UNIX_MODE,
-            "invalid entity metadata: mode out of range"
-        );
-        ensure!(
-            !self.mtime.is_empty() && DateTime::parse_from_rfc3339(&self.mtime).is_ok(),
-            "invalid entity metadata: bad mtime"
-        );
+        let mode_ok = self.mode <= MAX_UNIX_MODE;
+        ensure!(mode_ok, "invalid entity metadata: mode out of range");
+        let mtime = DateTime::parse_from_rfc3339(&self.mtime);
+        ensure!(mtime.is_ok(), "invalid entity metadata: bad mtime");
         match (kind, &self.symlink_target) {
-            (EntityKind::Symlink, Some(t)) => ensure!(
-                !t.is_empty() && !t.contains('\0'),
-                "invalid entity metadata: bad symlink target"
-            ),
+            (EntityKind::Symlink, Some(t)) if !t.is_empty() && !t.contains('\0') => Ok(()),
+            (EntityKind::Symlink, Some(_)) => bail!("invalid entity metadata: bad symlink target"),
             (EntityKind::Symlink, None) => bail!("invalid entity metadata: missing symlink target"),
             (_, Some(_)) => bail!("invalid entity metadata: unexpected symlink target"),
-            (_, None) => {}
+            (_, None) => Ok(()),
         }
-        Ok(())
     }
     pub fn to_json(&self) -> Result<String> {
         Ok(serde_json::to_string(self)?)
     }
     pub fn from_json_validated(j: &str, k: EntityKind) -> Result<Self> {
         let m: Self = serde_json::from_str(j)?;
-        m.validate(k)?;
-        Ok(m)
+        m.validate(k).map(|()| m)
     }
 }
-
+str_enum! {
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    AiSemanticStatus, "unknown AI semantic status",
+    Pending => "pending",
+    Done => "done",
+    Ignored => "ignored",
+}
 fn random_bytes<const N: usize>() -> [u8; N] {
     let mut out = [0u8; N];
     let mut filled = 0usize;
     while filled < N {
-        let rc = unsafe {
-            libc::getrandom(
-                out[filled..].as_mut_ptr().cast::<libc::c_void>(),
-                N - filled,
-                0,
-            )
-        };
-        if rc > 0 {
-            filled += rc as usize;
-        } else {
-            let mut seed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_nanos() as u64)
-                .unwrap_or(1);
-            for slot in &mut out[filled..] {
-                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
-                *slot = (seed >> 33) as u8;
-            }
-            break;
+        match unsafe { libc::getrandom(out[filled..].as_mut_ptr().cast(), N - filled, 0) } {
+            n @ 1.. => filled += n as usize,
+            -1 if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted => {}
+            _ => panic!("getrandom failed: {}", std::io::Error::last_os_error()),
         }
     }
     out
 }
 pub fn generate_ulid() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0);
-    let r = random_bytes::<10>();
-    let mut v: u128 = u128::from(millis & 0xFFFF_FFFF_FFFF) << 80;
-    for (i, b) in r.iter().enumerate() {
-        v |= u128::from(*b) << (8 * (9 - i));
-    }
+    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH);
+    let millis = elapsed.map_or(0, |d| d.as_millis() as u64);
+    let mut buf = [0u8; 16];
+    buf[6..].copy_from_slice(&random_bytes::<10>());
+    let mut v = u128::from_be_bytes(buf) | (u128::from(millis & 0xFFFF_FFFF_FFFF) << 80);
     let mut out = [0u8; ULID_LEN];
     for slot in out.iter_mut().rev() {
         *slot = CROCKFORD[(v & 31) as usize];
         v >>= 5;
     }
-    String::from_utf8(out.to_vec()).expect("Crockford alphabet is ASCII")
+    std::str::from_utf8(&out).unwrap().to_owned()
 }
-pub fn generate_uuid_v4() -> String {
+pub fn new_entity_id() -> String {
     let mut b = random_bytes::<16>();
     b[6] = (b[6] & 0x0f) | 0x40;
     b[8] = (b[8] & 0x3f) | 0x80;
     let h = hex::encode(b);
-    format!(
-        "{}-{}-{}-{}-{}",
-        &h[0..8],
-        &h[8..12],
-        &h[12..16],
-        &h[16..20],
-        &h[20..32]
-    )
+    let (a, b, c, d, e) = (&h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]);
+    format!("{a}-{b}-{c}-{d}-{e}")
 }
-pub fn new_entity_id() -> String {
-    generate_uuid_v4()
+pub fn generate_store_id() -> String {
+    hex::encode(random_bytes::<16>())
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum VecBackend {
-    SqliteVec,
-    ExactCosine,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SqlitePragmaStatus {
+    pub journal_mode: String,
+    pub synchronous: i64,
+    pub foreign_keys: bool,
+    pub busy_timeout: i64,
 }
-impl VecBackend {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::SqliteVec => "sqlite-vec",
-            Self::ExactCosine => "exact-cosine",
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SchemaMigrationRecord {
+    pub version: u32,
+    pub applied_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlobRecord {
+    pub hash: BlobHash,
+    pub size: u64,
+    pub created_at: DateTime<Utc>,
+    pub verified_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityRecord {
+    pub id: String,
+    pub kind: EntityKind,
+    pub blob_hash: Option<BlobHash>,
+    pub meta: EntityMeta,
+    pub meta_json: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewEntityInput {
+    pub id: Option<String>,
+    pub kind: EntityKind,
+    pub blob_hash: Option<BlobHash>,
+    pub meta_json: String,
+}
+impl NewEntityInput {
+    pub fn new(kind: EntityKind, meta_json: impl Into<String>) -> Self {
+        Self {
+            id: None,
+            kind,
+            blob_hash: None,
+            meta_json: meta_json.into(),
         }
     }
-}
-impl fmt::Display for VecBackend {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
+    pub fn with_id(mut self, id: impl Into<String>) -> Self {
+        self.id = Some(id.into());
+        self
+    }
+    pub fn with_blob_hash(mut self, hash: BlobHash) -> Self {
+        self.blob_hash = Some(hash);
+        self
     }
 }
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum AiSemanticStatus {
-    Pending,
-    Done,
-    Ignored,
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityVersionRecord {
+    pub entity_id: String,
+    pub version: i64,
+    pub blob_hash: BlobHash,
+    pub created_at: DateTime<Utc>,
 }
-impl AiSemanticStatus {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Pending => "pending",
-            Self::Done => "done",
-            Self::Ignored => "ignored",
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntityRelationRecord {
+    pub parent_id: String,
+    pub child_id: String,
+    pub rel_name: String,
 }
-impl fmt::Display for AiSemanticStatus {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(self.as_str())
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeRecord {
+    pub id: i64,
+    pub name: String,
+    pub created_at: DateTime<Utc>,
 }
-impl FromStr for AiSemanticStatus {
-    type Err = anyhow::Error;
-    fn from_str(v: &str) -> Result<Self> {
-        match v {
-            "pending" => Ok(Self::Pending),
-            "done" => Ok(Self::Done),
-            "ignored" => Ok(Self::Ignored),
-            other => bail!("unknown AI semantic status {other:?}"),
-        }
-    }
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeEntryRecord {
+    pub tree_id: i64,
+    pub virtual_path: String,
+    pub entity_id: Option<String>,
+    pub updated_at: DateTime<Utc>,
 }
-
-pub use crate::db::records::*;
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedTreeEntry {
+    pub tree_id: i64,
+    pub virtual_path: String,
+    pub entity: Option<EntityRecord>,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestClueInput {
+    pub source_host: String,
+    pub orig_path: String,
+    pub mtime: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestClueRecord {
+    pub id: String,
+    pub entity_id: String,
+    pub source_host: String,
+    pub orig_path: String,
+    pub mtime: DateTime<Utc>,
+    pub ingested_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorStateInput {
+    pub source_id: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: DateTime<Utc>,
+    pub blob_hash: BlobHash,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MirrorStateRecord {
+    pub source_id: String,
+    pub rel_path: String,
+    pub size: u64,
+    pub mtime: DateTime<Utc>,
+    pub blob_hash: BlobHash,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IngestBatchItem {
+    pub tree_name: String,
+    pub virtual_path: String,
+    pub kind: EntityKind,
+    pub blob_hash: Option<BlobHash>,
+    pub blob_size: Option<u64>,
+    pub meta_json: String,
+    pub source_id: Option<String>,
+    pub rel_path: Option<String>,
+    pub clue: Option<IngestClueInput>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct IngestBatchResult {
+    pub blobs_created: usize,
+    pub blobs_existing: usize,
+    pub entities_created: usize,
+    pub entities_updated: usize,
+    pub versions_appended: usize,
+    pub clues_recorded: usize,
+    pub mirror_states_updated: usize,
+    pub affected_trees: BTreeSet<String>,
+}
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct OrphanGcReport {
+    pub total_orphans: usize,
+    pub eligible_orphans: usize,
+    pub pruned_entities: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSemanticInput {
+    pub entity_id: String,
+    pub description: Option<String>,
+    pub tags_json: Option<String>,
+    pub status: AiSemanticStatus,
+    pub model: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiSemanticRecord {
+    pub entity_id: String,
+    pub description: Option<String>,
+    pub tags_json: Option<String>,
+    pub status: AiSemanticStatus,
+    pub model: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemanticSearchResult {
+    pub limit: usize,
+    pub results: Vec<AiSemanticRecord>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct AiSemanticEmbeddingRecord {
+    pub entity_id: String,
+    pub model: String,
+    pub dim: usize,
+    pub embedding: Vec<f32>,
+    pub updated_at: DateTime<Utc>,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorSearchHit {
+    pub entity_id: String,
+    pub description: Option<String>,
+    pub tags_json: Option<String>,
+    pub status: Option<AiSemanticStatus>,
+    pub model: Option<String>,
+    pub embedding_model: String,
+    pub score: f32,
+}
+#[derive(Debug, Clone, PartialEq)]
+pub struct VectorSearchResult {
+    pub limit: usize,
+    pub results: Vec<VectorSearchHit>,
+}

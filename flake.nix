@@ -19,7 +19,6 @@
             clippy
             rustfmt
             pkg-config
-            sqlite
           ];
 
           buildInputs = with pkgs; [
@@ -45,6 +44,9 @@
               !(base == "target"
                 || base == ".git"
                 || base == ".obsidian"
+                || base == ".direnv"
+                || base == ".cospan"
+                || base == "snowstor-data"
                 || base == ".env"
                 || base == "auth.json"
                 || base == ".credentials.yaml"

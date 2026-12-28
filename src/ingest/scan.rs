@@ -1,277 +1,230 @@
-//! Source directory scanning, metadata extraction, and file hashing.
+//! Source directory scanning, hard-coded ignore rules, metadata extraction, and nofollow opens.
 use std::ffi::{OsStr, OsString};
-use std::fs;
-use std::io::{ErrorKind as EK, Read};
+use std::fs::File;
+use std::io::ErrorKind as EK;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
-use std::time::SystemTime;
+use std::path::{Component, Path};
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{anyhow, bail, Result};
 use chrono::{DateTime, Duration as ChronoDuration, SecondsFormat, Utc};
-use sha2::{Digest, Sha256};
 
-use crate::config::SourceConfig;
-use crate::fs::{self as sfs, SourceFingerprint};
-use crate::ignore::is_ignored_path;
-use crate::model::{BlobHash, EntityKind, EntityMeta, HashAlgorithm};
+use crate::config::{SourceConfig, SourceMode};
+use crate::fs::{self as sfs, is_no_follow_error, SourceFingerprint};
+use crate::model::{EntityKind, EntityMeta};
+
+fn is_ignored_name(segment: &str) -> bool {
+    segment.starts_with(".syncthing.")
+        || segment.starts_with("~syncthing~")
+        || segment.starts_with("._")
+        || [".stfolder", ".stignore", ".stversions", ".DS_Store"].contains(&segment)
+        || segment.eq_ignore_ascii_case("Thumbs.db")
+}
+
+pub fn is_ignored_path(path: &Path) -> bool {
+    path.components()
+        .any(|c| matches!(c, Component::Normal(n) if n.to_str().is_some_and(is_ignored_name)))
+}
 
 pub(super) struct ScannedEntry {
-    pub rel_path: String,
-    pub abs_path: PathBuf,
-    pub kind: EntityKind,
-    pub meta: EntityMeta,
-    pub meta_json: String,
-    pub size: u64,
-    pub mtime: DateTime<Utc>,
-    pub fingerprint: SourceFingerprint,
+    pub(super) rel_path: String,
+    pub(super) kind: EntityKind,
+    pub(super) meta: EntityMeta,
+    pub(super) size: u64,
+    pub(super) mtime: DateTime<Utc>,
+    pub(super) fingerprint: SourceFingerprint,
 }
 
-pub fn system_time_to_utc(time: SystemTime) -> DateTime<Utc> {
-    DateTime::<Utc>::from(time)
+pub(super) struct ScannedDir {
+    pub(super) rel_path: String,
+    pub(super) dev: u64,
+    pub(super) ino: u64,
 }
-fn meta_from_parts(
-    mtime: DateTime<Utc>,
-    mode: u32,
-    uid: u32,
-    gid: u32,
-    symlink_target: Option<String>,
-) -> EntityMeta {
-    EntityMeta {
+
+#[derive(Default)]
+pub(super) struct ScanSummary {
+    pub(super) dirs: Vec<ScannedDir>,
+    pub(super) skipped: usize,
+}
+
+pub(super) type ParentAt = Option<(OwnedFd, OsString)>;
+type EntryResult = Result<ScannedEntry>;
+type OpenedFile = Option<(File, SourceFingerprint)>;
+
+fn entry_at(rel: &str, kind: EntityKind, st: &libc::stat, target: Option<&str>) -> EntryResult {
+    let mtime = DateTime::<Utc>::from_timestamp(st.st_mtime, st.st_mtime_nsec as u32)
+        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH);
+    let meta = EntityMeta {
         mtime: mtime.to_rfc3339_opts(SecondsFormat::Nanos, true),
-        mode: mode & 0o7777,
-        uid: Some(uid),
-        gid: Some(gid),
-        symlink_target,
-    }
-}
-fn utc_from_stat(st: &libc::stat) -> DateTime<Utc> {
-    DateTime::<Utc>::from_timestamp(st.st_mtime, st.st_mtime_nsec as u32)
-        .unwrap_or(DateTime::<Utc>::UNIX_EPOCH)
-}
-fn entity_meta_from_stat(st: &libc::stat, target: Option<String>) -> EntityMeta {
-    meta_from_parts(utc_from_stat(st), st.st_mode, st.st_uid, st.st_gid, target)
-}
-pub fn entity_meta_from_metadata(
-    meta: &fs::Metadata,
-    symlink_target: Option<String>,
-) -> EntityMeta {
-    let modified = meta.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-    meta_from_parts(
-        system_time_to_utc(modified),
-        meta.permissions().mode(),
-        meta.uid(),
-        meta.gid(),
-        symlink_target,
-    )
-}
-pub(crate) fn hash_file(path: &Path) -> Result<(BlobHash, u64)> {
-    let mut file = fs::File::open(path)?;
-    let mut hasher = Sha256::new();
-    let mut buf = [0u8; 64 * 1024];
-    let mut size = 0u64;
-    loop {
-        let n = file.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        hasher.update(&buf[..n]);
-        size += n as u64;
-    }
-    let digest = hex::encode(hasher.finalize());
-    Ok((BlobHash::new(HashAlgorithm::Sha256, &digest)?, size))
-}
-pub(super) fn is_stable(mtime: DateTime<Utc>, now: DateTime<Utc>, cooldown_secs: u64) -> bool {
-    if cooldown_secs == 0 {
-        return true;
-    }
-    now.signed_duration_since(mtime)
-        >= ChronoDuration::seconds(cooldown_secs.min(i64::MAX as u64) as i64)
-}
-
-pub(super) fn scan_source(source: &SourceConfig) -> Result<(Vec<ScannedEntry>, usize)> {
-    let root_fd = match sfs::open_dir_nofollow(&source.path) {
-        Ok(fd) => fd,
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            bail!(
-                "source path {} is a symlink; refusing to follow it",
-                source.path.display()
-            )
-        }
-        Err(e) if e.raw_os_error() == Some(libc::ENOTDIR) => {
-            bail!("source path {} is not a directory", source.path.display())
-        }
-        Err(e) => return Err(e.into()),
+        mode: st.st_mode & 0o7777,
+        uid: Some(st.st_uid),
+        gid: Some(st.st_gid),
+        symlink_target: target.map(str::to_owned),
     };
-    let mut entries = Vec::new();
-    let mut ignored = 0usize;
-    walk_source_at(
-        &source.path,
-        root_fd.as_raw_fd(),
-        Path::new(""),
-        &mut entries,
-        &mut ignored,
-    )?;
-    Ok((entries, ignored))
+    meta.validate(kind)?;
+    let size = match kind {
+        EntityKind::File => st.st_size as u64,
+        _ => 0,
+    };
+    Ok(ScannedEntry {
+        rel_path: rel.to_owned(),
+        kind,
+        meta,
+        size,
+        mtime,
+        fingerprint: SourceFingerprint::from_stat(st),
+    })
 }
 
-fn walk_source_at(
-    root: &Path,
+fn is_stable(mtime: DateTime<Utc>, now: DateTime<Utc>, cooldown_secs: u64) -> bool {
+    let cooldown = i64::try_from(cooldown_secs)
+        .ok()
+        .and_then(ChronoDuration::try_seconds);
+    cooldown_secs == 0 || cooldown.is_some_and(|c| now.signed_duration_since(mtime) >= c)
+}
+
+pub(super) fn fstatat_opt(fd: RawFd, name: &OsStr) -> Result<Option<libc::stat>> {
+    match sfs::fstatat_nofollow(fd, name) {
+        Err(e) if e.kind() == EK::NotFound => Ok(None),
+        other => Ok(Some(other?)),
+    }
+}
+
+pub(super) fn readlinkat_opt(fd: RawFd, name: &OsStr) -> Result<Option<OsString>> {
+    match sfs::readlinkat(fd, name) {
+        Err(e) if e.kind() == EK::NotFound => Ok(None),
+        other => Ok(Some(other?)),
+    }
+}
+
+pub(super) fn open_source_root(path: &Path) -> Result<OwnedFd> {
+    sfs::open_dir_nofollow(path).map_err(|e| match e.raw_os_error() {
+        Some(libc::ELOOP) => anyhow!("source path {} is a symlink; refusing", path.display()),
+        Some(libc::ENOTDIR) => anyhow!("source path {} is not a directory", path.display()),
+        _ => e.into(),
+    })
+}
+
+pub(super) fn scan_source(
+    source: &SourceConfig,
+    root_fd: RawFd,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    on_entry: &mut dyn FnMut(ScannedEntry) -> Result<()>,
+) -> Result<ScanSummary> {
+    let mut summary = ScanSummary::default();
+    walk_at(source, root_fd, "", now, stop, &mut summary, on_entry)?;
+    Ok(summary)
+}
+
+fn walk_at(
+    source: &SourceConfig,
     dir_fd: RawFd,
-    rel_dir: &Path,
-    entries: &mut Vec<ScannedEntry>,
-    ignored: &mut usize,
+    rel_dir: &str,
+    now: DateTime<Utc>,
+    stop: &AtomicBool,
+    summary: &mut ScanSummary,
+    on_entry: &mut dyn FnMut(ScannedEntry) -> Result<()>,
 ) -> Result<()> {
+    if stop.load(Ordering::Relaxed) {
+        return Ok(());
+    }
     for name in sfs::read_dir_names(dir_fd)? {
-        let child_rel = rel_dir.join(&name);
-        if is_ignored_path(&child_rel) {
-            *ignored += 1;
+        if stop.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        if name.to_str().is_some_and(is_ignored_name) {
+            summary.skipped += 1;
             continue;
         }
-        let rel_path = child_rel
-            .to_str()
-            .ok_or_else(|| anyhow!("non-UTF-8 relative path: {}", child_rel.display()))?
-            .replace(std::path::MAIN_SEPARATOR, "/");
-        let abs_path = root.join(&child_rel);
-        let stat = match sfs::fstatat_nofollow(dir_fd, &name) {
-            Ok(s) => s,
-            Err(e) if e.kind() == EK::NotFound => continue,
-            Err(e) => return Err(e.into()),
+        let child = Path::new(rel_dir).join(&name);
+        let rel_path = child.to_str().ok_or_else(|| anyhow!("non-UTF-8 path"))?;
+        let Some(stat) = fstatat_opt(dir_fd, &name)? else {
+            continue;
         };
         if sfs::mode_is_dir(&stat) {
             let child_fd = match sfs::openat_dir_nofollow(dir_fd, &name) {
                 Ok(fd) => fd,
                 Err(e) if e.kind() == EK::NotFound => continue,
-                Err(e) if sfs::is_no_follow_error(&e) => {
-                    bail!(
-                        "refusing to traverse source path {}: entry is a symlink or non-directory",
-                        abs_path.display()
-                    )
-                }
+                Err(e) if is_no_follow_error(&e) => bail!("refusing to traverse {rel_path}"),
                 Err(e) => return Err(e.into()),
             };
-            let ds = sfs::fstatat_nofollow(child_fd.as_raw_fd(), OsStr::new("."))?;
-            let meta = entity_meta_from_stat(&ds, None);
-            meta.validate(EntityKind::Group)?;
-            let meta_json = meta.to_json()?;
-            entries.push(ScannedEntry {
-                rel_path: rel_path.clone(),
-                abs_path: abs_path.clone(),
-                kind: EntityKind::Group,
-                meta,
-                meta_json,
-                size: 0,
-                mtime: utc_from_stat(&ds),
-                fingerprint: SourceFingerprint::from_stat(&ds),
+            let child_raw = child_fd.as_raw_fd();
+            let ds = sfs::fstat(child_raw)?;
+            let (dev, ino) = (ds.st_dev as u64, ds.st_ino as u64);
+            summary.dirs.push(ScannedDir {
+                rel_path: rel_path.to_owned(),
+                dev,
+                ino,
             });
-            walk_source_at(root, child_fd.as_raw_fd(), &child_rel, entries, ignored)?;
-        } else if sfs::mode_is_file(&stat) {
-            let meta = entity_meta_from_stat(&stat, None);
-            meta.validate(EntityKind::File)?;
-            let meta_json = meta.to_json()?;
-            entries.push(ScannedEntry {
-                rel_path,
-                abs_path,
-                kind: EntityKind::File,
-                meta,
-                meta_json,
-                size: stat.st_size as u64,
-                mtime: utc_from_stat(&stat),
-                fingerprint: SourceFingerprint::from_stat(&stat),
-            });
-        } else if sfs::mode_is_symlink(&stat) {
-            let target = sfs::readlinkat(dir_fd, &name)?.into_string().map_err(|_| {
-                anyhow!(
-                    "non-UTF-8 symlink target for {} is not supported",
-                    abs_path.display()
-                )
-            })?;
-            let meta = entity_meta_from_stat(&stat, Some(target));
-            meta.validate(EntityKind::Symlink)?;
-            let meta_json = meta.to_json()?;
-            entries.push(ScannedEntry {
-                rel_path,
-                abs_path,
-                kind: EntityKind::Symlink,
-                meta,
-                meta_json,
-                size: 0,
-                mtime: utc_from_stat(&stat),
-                fingerprint: SourceFingerprint::from_stat(&stat),
-            });
+            let entry = entry_at(rel_path, EntityKind::Group, &ds, None)?;
+            on_entry(entry)?;
+            walk_at(source, child_raw, rel_path, now, stop, summary, on_entry)?;
+            continue;
         }
+        let entry = if sfs::mode_is_file(&stat) {
+            entry_at(rel_path, EntityKind::File, &stat, None)?
+        } else if sfs::mode_is_symlink(&stat) {
+            let fp1 = SourceFingerprint::from_stat(&stat);
+            let Some(target) = readlinkat_opt(dir_fd, &name)? else {
+                continue;
+            };
+            let Some(stat2) = fstatat_opt(dir_fd, &name)? else {
+                continue;
+            };
+            if !sfs::mode_is_symlink(&stat2) || SourceFingerprint::from_stat(&stat2) != fp1 {
+                crate::warn_log(&format!(
+                    "symlink changed during scan; skipping: {rel_path}"
+                ));
+                summary.skipped += 1;
+                continue;
+            }
+            let Ok(target) = target.into_string() else {
+                bail!("non-UTF-8 symlink target for {rel_path}");
+            };
+            entry_at(rel_path, EntityKind::Symlink, &stat2, Some(&target))?
+        } else {
+            continue;
+        };
+        if source.mode == SourceMode::Dropzone && !is_stable(entry.mtime, now, source.cooldown_secs)
+        {
+            summary.skipped += 1;
+            continue;
+        }
+        on_entry(entry)?;
     }
     Ok(())
 }
 
-pub(super) fn rel_components(rel: &Path) -> Result<Vec<OsString>> {
-    rel.components()
+pub(super) fn open_parent_at(root_fd: RawFd, rel_path: &str) -> Result<ParentAt> {
+    let parts: Vec<&str> = Path::new(rel_path)
+        .components()
         .map(|c| match c {
-            Component::Normal(n) => Ok(n.to_os_string()),
-            _ => bail!(
-                "refusing source path with unexpected components: {}",
-                rel.display()
-            ),
+            Component::Normal(n) => n.to_str().ok_or_else(|| anyhow!("non-UTF-8 source path")),
+            _ => bail!("refusing source path with unexpected components: {rel_path}"),
         })
-        .collect()
+        .collect::<Result<_>>()?;
+    let Some(&leaf) = parts.last() else {
+        bail!("refusing source path without a file name: {rel_path}");
+    };
+    match sfs::open_parent_nofollow(root_fd, &parts) {
+        Ok(fd) => Ok(Some((fd, OsString::from(leaf)))),
+        Err(e) if e.kind() == EK::NotFound => Ok(None),
+        Err(e) if is_no_follow_error(&e) => bail!("refusing to traverse {rel_path}: bad parent"),
+        Err(e) => Err(e.into()),
+    }
 }
 
-pub(super) fn open_source_file_at(
-    root: &Path,
-    rel_path: &str,
-) -> Result<Option<(OwnedFd, SourceFingerprint)>> {
-    let mut comps = rel_components(Path::new(rel_path))?;
-    let leaf = comps
-        .pop()
-        .ok_or_else(|| anyhow!("refusing source path without a file name: {rel_path}"))?;
-    let display = root.join(rel_path);
-    let root_fd = sfs::open_dir_nofollow(root)?;
-    let mut cur = root_fd;
-    for name in &comps {
-        cur = match sfs::openat_dir_nofollow(cur.as_raw_fd(), name) {
-            Ok(fd) => fd,
-            Err(e) if e.kind() == EK::NotFound => return Ok(None),
-            Err(e) if sfs::is_no_follow_error(&e) => bail!(
-                "refusing to read source path {}: parent {:?} is a symlink or non-directory",
-                display.display(),
-                name.to_string_lossy()
-            ),
-            Err(e) => return Err(e.into()),
-        };
-    }
-    let file = match sfs::openat_file_nofollow(cur.as_raw_fd(), &leaf) {
-        Ok(fd) => fs::File::from(fd),
+pub(super) fn open_source_file_at(root_fd: RawFd, rel_path: &str) -> Result<OpenedFile> {
+    let Some((parent, leaf)) = open_parent_at(root_fd, rel_path)? else {
+        return Ok(None);
+    };
+    let file = match sfs::openat_regular_nofollow(parent.as_raw_fd(), &leaf) {
+        Ok(file) => file,
         Err(e) if e.kind() == EK::NotFound => return Ok(None),
-        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
-            bail!(
-                "refusing to read source path {}: entry is a symlink",
-                display.display()
-            )
-        }
+        Err(e) if is_no_follow_error(&e) || e.kind() == EK::InvalidInput => return Ok(None),
         Err(e) => return Err(e.into()),
     };
-    let md = file.metadata()?;
-    if !md.is_file() {
-        bail!(
-            "refusing to read source path {}: not a regular file",
-            display.display()
-        );
-    }
-    let fingerprint = SourceFingerprint {
-        dev: md.dev(),
-        ino: md.ino(),
-        size: md.size(),
-        mtime_secs: md.mtime(),
-        mtime_nanos: md.mtime_nsec(),
-    };
-    Ok(Some((file.into(), fingerprint)))
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn pinned_fd_path(fd: RawFd) -> PathBuf {
-    PathBuf::from(format!("/proc/self/fd/{fd}"))
-}
-#[cfg(not(target_os = "linux"))]
-pub(super) fn pinned_fd_path(fd: RawFd) -> PathBuf {
-    PathBuf::from(format!("/dev/fd/{fd}"))
+    let st = sfs::fstat(file.as_raw_fd())?;
+    Ok(sfs::mode_is_file(&st).then(|| (file, SourceFingerprint::from_stat(&st))))
 }

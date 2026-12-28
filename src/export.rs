@@ -1,40 +1,36 @@
-//! One-shot export of blobs and trees outside `blobs/` (reflink/copy + atomic fd metadata).
+//! Atomic one-shot export of a tree to a brand-new destination directory.
 use std::collections::VecDeque;
-use std::ffi::{CString, OsString};
+use std::ffi::{CString, OsStr, OsString};
 use std::fs::{self, File};
 use std::io::ErrorKind;
-use std::os::fd::{AsRawFd, FromRawFd};
+use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::{symlink, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 
 use anyhow::{anyhow, bail, ensure, Result};
 use chrono::DateTime;
 
-use crate::db::MetaDb;
-use crate::fs::{self as sfs, BlobStore};
-use crate::materialize::{resolve_tree_entries, TreeItem};
-use crate::model::{validate_tree_name, BlobHash, EntityMeta};
-
-const BLOB_STORE_GUARD_ERR: &str = "refusing to export into the blob store";
-const SOURCE_INODE_GUARD_ERR: &str = "refusing to export blob onto its own source inode";
-const EXPORT_MODE_MASK: u32 = 0o0777;
+use crate::db::{MetaDb, TreeItem, TreePlan};
+use crate::fs::{self as sfs, BlobStore, IngestMethod};
+use crate::model::{validate_tree_name, validate_virtual_path, BlobHash, EntityMeta};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ExportReport {
-    pub files_written: usize,
-    pub directories_created: usize,
-    pub symlinks_created: usize,
-    pub empty_directories_created: usize,
+    pub files_exported: usize,
+    pub reflinked: usize,
+    pub copied: usize,
+    pub symlinks_exported: usize,
+    pub dirs_created: usize,
 }
 
-fn enqueue_path_components(queue: &mut VecDeque<Option<OsString>>, path: &Path, push_front: bool) {
-    let iter = path.components().filter_map(|component| match component {
+fn enqueue_segs(queue: &mut VecDeque<Option<OsString>>, path: &Path, front: bool) {
+    let iter = path.components().filter_map(|c| match c {
         Component::ParentDir => Some(None),
-        Component::Normal(segment) => Some(Some(segment.to_os_string())),
+        Component::Normal(n) => Some(Some(n.to_os_string())),
         _ => None,
     });
-    if push_front {
+    if front {
         for item in iter.rev() {
             queue.push_front(item);
         }
@@ -43,272 +39,307 @@ fn enqueue_path_components(queue: &mut VecDeque<Option<OsString>>, path: &Path, 
     }
 }
 
-fn resolve_outside_blobs(path: &Path, blobs_root: &Path, follow_last: bool) -> Result<PathBuf> {
-    let (target, tail) = if !follow_last && path.file_name().is_some() {
-        let parent = path
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        (parent, path.file_name())
+/// Resolve symlinks (including dangling ones) component-by-component.
+fn resolve_path(path: &Path) -> Result<PathBuf> {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
     } else {
-        (path, None)
+        std::env::current_dir()?.join(path)
     };
-    let absolute = if target.is_absolute() {
-        target.to_path_buf()
-    } else {
-        std::env::current_dir()?.join(target)
-    };
-
     let mut queue = VecDeque::new();
-    enqueue_path_components(&mut queue, &absolute, false);
-    let mut current = PathBuf::from("/");
-    let mut symlink_hops = 0usize;
-
-    while let Some(component) = queue.pop_front() {
-        let Some(segment) = component else {
-            current.pop();
+    enqueue_segs(&mut queue, &abs, false);
+    let mut cur = PathBuf::from("/");
+    let mut hops = 0usize;
+    while let Some(seg) = queue.pop_front() {
+        let Some(name) = seg else {
+            cur.pop();
             continue;
         };
-        let candidate = current.join(&segment);
-        ensure!(!candidate.starts_with(blobs_root), "{BLOB_STORE_GUARD_ERR}");
+        let candidate = cur.join(&name);
         match fs::symlink_metadata(&candidate) {
-            Ok(meta) if meta.file_type().is_symlink() => {
-                symlink_hops += 1;
-                ensure!(symlink_hops <= 40, "too many symlink levels");
-                let link_target = fs::read_link(&candidate)?;
-                if link_target.is_absolute() {
-                    current = PathBuf::from("/");
+            Ok(m) if m.file_type().is_symlink() => {
+                hops += 1;
+                ensure!(
+                    hops <= 40,
+                    "too many symlink levels resolving {}",
+                    path.display()
+                );
+                let target = fs::read_link(&candidate)?;
+                if target.is_absolute() {
+                    cur = PathBuf::from("/");
                 }
-                enqueue_path_components(&mut queue, &link_target, true);
+                enqueue_segs(&mut queue, &target, true);
             }
-            Ok(_) => current.push(segment),
-            Err(err) if err.kind() == ErrorKind::NotFound => current.push(segment),
-            Err(err) => return Err(err.into()),
+            Ok(_) => cur.push(name),
+            Err(e) if e.kind() == ErrorKind::NotFound => cur.push(name),
+            Err(e) => return Err(e.into()),
         }
     }
-    if let Some(leaf) = tail {
-        current.push(leaf);
-    }
-    ensure!(!current.starts_with(blobs_root), "{BLOB_STORE_GUARD_ERR}");
-    Ok(current)
+    Ok(cur)
 }
 
-fn ensure_export_dir(path: &Path, blobs_root: &Path) -> Result<PathBuf> {
-    let resolved = resolve_outside_blobs(path, blobs_root, false)?;
-    match fs::symlink_metadata(&resolved) {
-        Ok(meta) if meta.file_type().is_dir() => Ok(resolved),
-        Ok(_) => bail!("not a directory: {}", resolved.display()),
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            fs::create_dir_all(&resolved)?;
-            Ok(resolved)
+fn split_dest(dest: &Path) -> Result<(&Path, &OsStr)> {
+    let name = dest
+        .file_name()
+        .ok_or_else(|| anyhow!("invalid export destination: {}", dest.display()))?;
+    let b = name.as_bytes();
+    ensure!(
+        !b.is_empty() && b != b"." && b != b".." && !b.contains(&0),
+        "invalid export destination name: {}",
+        dest.display()
+    );
+    let parent = match dest.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    Ok((parent, name))
+}
+
+fn ensure_not_managed(resolved_dest: &Path, store: &BlobStore) -> Result<()> {
+    let views = store.data_root().join("views");
+    let regions: [(&Path, &str); 4] = [
+        (store.blobs_root(), "the blob store"),
+        (store.staging_root(), "the staging area"),
+        (views.as_path(), "the views area"),
+        (store.data_root(), "the managed data root"),
+    ];
+    for (region, label) in regions {
+        let r = resolve_path(region)?;
+        if resolved_dest.starts_with(&r) || r.starts_with(resolved_dest) {
+            bail!(
+                "refusing to export into {label}: {}",
+                resolved_dest.display()
+            );
         }
-        Err(err) => Err(err.into()),
     }
+    Ok(())
+}
+
+fn build_export_plan(
+    tree_name: &str,
+    prefix: Option<&str>,
+    plan: TreePlan,
+) -> Result<Vec<(String, TreeItem)>> {
+    let Some(prefix) = prefix else {
+        return Ok(plan.entries.into_iter().collect());
+    };
+    ensure!(
+        !plan.entries.is_empty(),
+        "virtual path not found in {tree_name}: {prefix}"
+    );
+    let with_slash = format!("{prefix}/");
+    let mut out = Vec::new();
+    for (vpath, item) in plan.entries {
+        if vpath == prefix {
+            if matches!(item, TreeItem::File { .. } | TreeItem::Symlink(_)) {
+                let leaf = prefix.rsplit('/').next().unwrap_or(prefix);
+                return Ok(vec![(leaf.to_string(), item)]);
+            }
+            continue;
+        }
+        if let Some(rel) = vpath.strip_prefix(&with_slash) {
+            if !rel.is_empty() {
+                out.push((rel.to_string(), item));
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn preflight_blobs(store: &BlobStore, plan: &[(String, TreeItem)]) -> Result<()> {
+    for (_, item) in plan {
+        let TreeItem::File { hash, .. } = item else {
+            continue;
+        };
+        let st = store.stat_blob(hash).map_err(|e| {
+            if e.kind() == ErrorKind::NotFound {
+                anyhow!("blob not found: {hash}")
+            } else {
+                anyhow!("failed to stat blob {hash}: {e}")
+            }
+        })?;
+        ensure!(sfs::mode_is_file(&st), "blob {hash} is not a regular file");
+    }
+    Ok(())
+}
+
+struct StagingDirGuard<'a> {
+    parent_fd: RawFd,
+    name: OsString,
+    armed: bool,
+    _parent: PhantomData<&'a OwnedFd>,
+}
+
+impl<'a> StagingDirGuard<'a> {
+    fn new(parent: &'a OwnedFd, name: OsString) -> Self {
+        Self {
+            parent_fd: parent.as_raw_fd(),
+            name,
+            armed: true,
+            _parent: PhantomData,
+        }
+    }
+    fn name(&self) -> &OsStr {
+        &self.name
+    }
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+impl Drop for StagingDirGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = sfs::remove_dir_tree_nofollow(self.parent_fd, &self.name);
+        }
+    }
+}
+
+fn create_staging_dir(parent_fd: RawFd) -> Result<OsString> {
+    for _ in 0..16 {
+        let name = sfs::unique_temp_name("export");
+        match sfs::mkdirat(parent_fd, &name, 0o700) {
+            Ok(()) => return Ok(name),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e.into()),
+        }
+    }
+    bail!("failed to allocate unique export staging directory")
+}
+
+fn rel_components(rel: &str) -> Result<Vec<&str>> {
+    let parts: Vec<&str> = rel.split('/').collect();
+    ensure!(
+        parts
+            .iter()
+            .all(|p| !p.is_empty() && *p != "." && *p != ".."),
+        "invalid export relative path: {rel:?}"
+    );
+    Ok(parts)
+}
+
+fn open_rel_parent(staging_fd: RawFd, parts: &[&str]) -> Result<(OwnedFd, String)> {
+    let (leaf, parents) = parts
+        .split_last()
+        .ok_or_else(|| anyhow!("empty export relative path"))?;
+    let parent = sfs::open_or_create_dir_chain(staging_fd, parents, 0o755)?;
+    Ok((parent, (*leaf).to_string()))
+}
+
+fn export_file(
+    store: &BlobStore,
+    staging_fd: RawFd,
+    rel: &str,
+    hash: &BlobHash,
+    meta: &EntityMeta,
+    report: &mut ExportReport,
+) -> Result<()> {
+    let parts = rel_components(rel)?;
+    let (parent_fd, leaf) = open_rel_parent(staging_fd, &parts)?;
+    let blob = store.open_blob(hash)?;
+    let c_leaf =
+        CString::new(leaf.as_str()).map_err(|_| anyhow!("invalid export filename: {leaf:?}"))?;
+    let flags = libc::O_CREAT | libc::O_EXCL | libc::O_RDWR | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let fd = unsafe { libc::openat(parent_fd.as_raw_fd(), c_leaf.as_ptr(), flags, 0o600) };
+    if fd < 0 {
+        bail!(
+            "failed to create export file {rel}: {}",
+            std::io::Error::last_os_error()
+        );
+    }
+    let dst = unsafe { File::from_raw_fd(fd) };
+    match sfs::copy_or_clone_fd(&blob, &dst)? {
+        IngestMethod::Reflink => report.reflinked += 1,
+        _ => report.copied += 1,
+    }
+    sfs::fchmod_fd(dst.as_raw_fd(), meta.mode & 0o0777)?;
+    if let Ok(parsed) = DateTime::parse_from_rfc3339(&meta.mtime) {
+        sfs::futimens_fd(
+            dst.as_raw_fd(),
+            parsed.timestamp(),
+            i64::from(parsed.timestamp_subsec_nanos()),
+        )?;
+    }
+    report.files_exported += 1;
+    Ok(())
+}
+
+fn export_symlink(
+    staging_fd: RawFd,
+    rel: &str,
+    target: &str,
+    report: &mut ExportReport,
+) -> Result<()> {
+    let parts = rel_components(rel)?;
+    let (parent_fd, leaf) = open_rel_parent(staging_fd, &parts)?;
+    sfs::symlinkat(OsStr::new(target), parent_fd.as_raw_fd(), OsStr::new(&leaf))?;
+    report.symlinks_exported += 1;
+    Ok(())
 }
 
 pub fn export_tree(
     db: &MetaDb,
     store: &BlobStore,
-    tree: &str,
+    tree_name: &str,
     virtual_path: Option<&str>,
     dest: &Path,
 ) -> Result<ExportReport> {
-    validate_tree_name(tree)?;
-    ensure!(
-        db.get_tree_by_name(tree)?.is_some(),
-        "tree not found: {tree}"
-    );
-    let prefix = virtual_path.filter(|value| !value.is_empty());
-    let entries = resolve_tree_entries(db, tree, prefix)?;
-    if let Some(prefix_str) = prefix {
-        ensure!(
-            !entries.is_empty(),
-            "virtual path not found in {tree}: {prefix_str}"
-        );
+    validate_tree_name(tree_name)?;
+    let prefix = match virtual_path {
+        Some(v) => {
+            validate_virtual_path(v)?;
+            Some(v)
+        }
+        None => None,
+    };
+    let (parent_path, dest_name) = split_dest(dest)?;
+    ensure_not_managed(&resolve_path(parent_path)?.join(dest_name), store)?;
+    let plan = db.load_tree_plan(tree_name, prefix)?;
+    let plan = build_export_plan(tree_name, prefix, plan)?;
+    preflight_blobs(store, &plan)?;
+
+    fs::create_dir_all(parent_path)?;
+    let parent_fd = sfs::open_dir_nofollow(parent_path).map_err(|e| {
+        anyhow!(
+            "failed to open export parent directory {}: {e}",
+            parent_path.display()
+        )
+    })?;
+    let real_parent = fs::read_link(format!("/proc/self/fd/{}", parent_fd.as_raw_fd()))?;
+    ensure_not_managed(&real_parent.join(dest_name), store)?;
+    match sfs::fstatat_nofollow(parent_fd.as_raw_fd(), dest_name) {
+        Ok(_) => bail!("export destination already exists: {}", dest.display()),
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
     }
 
-    let blobs_root = fs::canonicalize(store.blobs_root())?;
-    let mut plan = Vec::new();
-    for (entry_vpath, item) in entries {
-        let rel_path = match prefix {
-            None => entry_vpath,
-            Some(prefix_str) if entry_vpath == prefix_str => {
-                if matches!(item, TreeItem::File { .. } | TreeItem::Symlink(_)) {
-                    let leaf_name = prefix_str.rsplit('/').next().unwrap_or(prefix_str);
-                    plan = vec![(leaf_name.to_string(), item)];
-                    break;
-                }
-                continue;
-            }
-            Some(prefix_str) => match entry_vpath.strip_prefix(&format!("{prefix_str}/")) {
-                Some(relative) => relative.to_string(),
-                None => continue,
-            },
-        };
-        plan.push((rel_path, item));
-    }
-
-    // Validate every destination path before mutating disk so bad targets leave no partial output.
-    resolve_outside_blobs(dest, &blobs_root, false)?;
-    for (rel_path, _) in &plan {
-        resolve_outside_blobs(&dest.join(rel_path), &blobs_root, false)?;
-    }
-
-    let root_dest = ensure_export_dir(dest, &blobs_root)?;
+    let mut guard = StagingDirGuard::new(&parent_fd, create_staging_dir(parent_fd.as_raw_fd())?);
+    let staging_fd = sfs::openat_dir_nofollow(parent_fd.as_raw_fd(), guard.name())?;
     let mut report = ExportReport::default();
-    for (rel_path, item) in &plan {
-        let target_path = root_dest.join(rel_path);
-        match item {
-            TreeItem::EmptyDir | TreeItem::Dir => {
-                ensure_export_dir(&target_path, &blobs_root)?;
-                report.directories_created += 1;
-                if matches!(item, TreeItem::EmptyDir) {
-                    report.empty_directories_created += 1;
-                }
-            }
-            TreeItem::File { hash, meta } => {
-                store.export_to_path_with_meta(hash, &target_path, Some(meta))?;
-                report.files_written += 1;
-            }
-            TreeItem::Symlink(link_target) => {
-                let parent_dir =
-                    ensure_export_dir(target_path.parent().unwrap_or(Path::new(".")), &blobs_root)?;
-                let resolved_target = parent_dir.join(
-                    target_path
-                        .file_name()
-                        .ok_or_else(|| anyhow!("missing symlink file name"))?,
-                );
-                if let Ok(meta) = fs::symlink_metadata(&resolved_target) {
-                    if meta.file_type().is_dir() {
-                        fs::remove_dir(&resolved_target)?;
-                    } else {
-                        fs::remove_file(&resolved_target)?;
-                    }
-                }
-                symlink(link_target, &resolved_target)?;
-                report.symlinks_created += 1;
-            }
+    for (rel, item) in &plan {
+        if matches!(item, TreeItem::Dir | TreeItem::EmptyDir) {
+            let parts = rel_components(rel)?;
+            sfs::open_or_create_dir_chain(staging_fd.as_raw_fd(), &parts, 0o755)?;
+            report.dirs_created += 1;
         }
     }
+    for (rel, item) in &plan {
+        if let TreeItem::File { hash, meta } = item {
+            export_file(store, staging_fd.as_raw_fd(), rel, hash, meta, &mut report)?;
+        }
+    }
+    for (rel, item) in &plan {
+        if let TreeItem::Symlink(target) = item {
+            export_symlink(staging_fd.as_raw_fd(), rel, target, &mut report)?;
+        }
+    }
+    sfs::fchmod_fd(staging_fd.as_raw_fd(), 0o755)?;
+    sfs::renameat2_noreplace(
+        parent_fd.as_raw_fd(),
+        guard.name(),
+        parent_fd.as_raw_fd(),
+        dest_name,
+    )
+    .map_err(|e| anyhow!("failed to publish export to {}: {e}", dest.display()))?;
+    guard.disarm();
     Ok(report)
-}
-
-fn apply_fd_metadata(file: &File, meta: &EntityMeta) -> Result<()> {
-    // Strip setuid/setgid/sticky bits: only restore standard rwx permission bits.
-    let safe_mode = meta.mode & EXPORT_MODE_MASK;
-    file.set_permissions(fs::Permissions::from_mode(safe_mode))?;
-    if let Ok(parsed_mtime) = DateTime::parse_from_rfc3339(&meta.mtime) {
-        let ts = libc::timespec {
-            tv_sec: parsed_mtime.timestamp() as libc::time_t,
-            tv_nsec: parsed_mtime.timestamp_subsec_nanos() as i64,
-        };
-        let times = [ts, ts];
-        ensure!(
-            unsafe { libc::futimens(file.as_raw_fd(), times.as_ptr()) } == 0,
-            "futimens failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    Ok(())
-}
-
-impl BlobStore {
-    pub fn export_to_path(&self, hash: &BlobHash, dest: impl AsRef<Path>) -> Result<()> {
-        self.export_to_path_with_meta(hash, dest.as_ref(), None)
-    }
-
-    fn export_to_path_with_meta(
-        &self,
-        hash: &BlobHash,
-        dest: &Path,
-        meta: Option<&EntityMeta>,
-    ) -> Result<()> {
-        let source_path = self.resolve_path(hash);
-        let source_meta = fs::metadata(&source_path).map_err(|err| {
-            if err.kind() == ErrorKind::NotFound {
-                anyhow!("blob not found: {hash}")
-            } else {
-                err.into()
-            }
-        })?;
-        ensure!(source_meta.is_file(), "blob {hash} is not a regular file");
-
-        let blobs_root = fs::canonicalize(self.blobs_root())?;
-        let entry_path = resolve_outside_blobs(dest, &blobs_root, false)?;
-        let parent_dir = entry_path
-            .parent()
-            .ok_or_else(|| anyhow!("invalid export destination"))?;
-        let file_name = entry_path
-            .file_name()
-            .ok_or_else(|| anyhow!("invalid export destination"))?;
-
-        if fs::symlink_metadata(&entry_path).is_ok_and(|md| md.file_type().is_symlink()) {
-            let link_target = fs::read_link(&entry_path)?;
-            let resolved_link = if link_target.is_absolute() {
-                link_target.clone()
-            } else {
-                parent_dir.join(&link_target)
-            };
-            match fs::metadata(&entry_path) {
-                Ok(target_meta) => {
-                    resolve_outside_blobs(&resolved_link, &blobs_root, true)?;
-                    ensure!(
-                        target_meta.dev() != source_meta.dev()
-                            || target_meta.ino() != source_meta.ino(),
-                        "{SOURCE_INODE_GUARD_ERR}"
-                    );
-                }
-                Err(err) if err.kind() == ErrorKind::NotFound => {
-                    ensure!(
-                        !link_target
-                            .components()
-                            .any(|component| matches!(component, Component::ParentDir)),
-                        "refusing to overwrite dangling symlink containing '..'"
-                    );
-                    resolve_outside_blobs(&resolved_link, &blobs_root, true)?;
-                }
-                Err(err) => return Err(err.into()),
-            }
-        }
-
-        fs::create_dir_all(parent_dir)?;
-        let parent_fd = sfs::open_dir_nofollow(parent_dir)?;
-        let parent_raw_fd = parent_fd.as_raw_fd();
-        #[cfg(target_os = "linux")]
-        ensure!(
-            !fs::read_link(format!("/proc/self/fd/{parent_raw_fd}"))?.starts_with(&blobs_root),
-            "{BLOB_STORE_GUARD_ERR}"
-        );
-        if let Ok(existing_stat) = sfs::fstatat_nofollow(parent_raw_fd, file_name) {
-            ensure!(
-                !(sfs::mode_is_file(&existing_stat)
-                    && existing_stat.st_dev == source_meta.dev()
-                    && existing_stat.st_ino == source_meta.ino()),
-                "{SOURCE_INODE_GUARD_ERR}"
-            );
-        }
-
-        let temp_name = sfs::unique_temp_name("exp");
-        let temp_cstr = CString::new(temp_name.as_bytes())
-            .map_err(|_| anyhow!("temporary filename contains NUL"))?;
-        let open_flags =
-            libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
-        let fd = unsafe { libc::openat(parent_raw_fd, temp_cstr.as_ptr(), open_flags, 0o600) };
-        ensure!(fd >= 0, "openat failed creating export temp file");
-        let mut temp_file = unsafe { File::from_raw_fd(fd) };
-
-        let result = (|| -> Result<()> {
-            sfs::copy_file(&source_path, &mut temp_file, true)?;
-            if let Some(entity_meta) = meta {
-                apply_fd_metadata(&temp_file, entity_meta)?;
-            }
-            drop(temp_file);
-            sfs::renameat(parent_raw_fd, &temp_name, parent_raw_fd, file_name)?;
-            Ok(())
-        })();
-        if result.is_err() {
-            let _ = sfs::unlinkat(parent_raw_fd, &temp_name, false);
-        }
-        result
-    }
 }
