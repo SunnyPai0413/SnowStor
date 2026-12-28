@@ -273,10 +273,12 @@ fn restore_owner(
     let uid = meta.uid.unwrap_or(u32::MAX);
     let gid = meta.gid.unwrap_or(u32::MAX);
     chown(uid, gid).map_err(|err| {
-        let hint = if err.raw_os_error() == Some(libc::EPERM) {
-            " (EPERM: run snow export as root with CAP_CHOWN)"
-        } else {
-            ""
+        let hint = match err.raw_os_error() {
+            Some(libc::EPERM) => " (EPERM: run snow export as root with CAP_CHOWN)",
+            Some(libc::EINVAL) => {
+                " (EINVAL: uid/gid is unmapped in the current user namespace; run snow export as host root with CAP_CHOWN)"
+            }
+            _ => "",
         };
         let describe =
             |id: Option<u32>| id.map_or_else(|| "unchanged".to_owned(), |n| n.to_string());

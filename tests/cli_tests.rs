@@ -752,6 +752,23 @@ fn cli_export_restores_read_only_dirs_and_nanosecond_mtimes() {
     }
 }
 
+fn id_mapped_in_namespace(map_path: &str, id: u32) -> bool {
+    let Ok(raw) = fs::read_to_string(map_path) else {
+        return true;
+    };
+    raw.lines().any(|line| {
+        let mut parts = line.split_whitespace();
+        let (Some(start), Some(_), Some(len)) = (parts.next(), parts.next(), parts.next()) else {
+            return false;
+        };
+        let (Ok(start), Ok(len)) = (start.parse::<u64>(), len.parse::<u64>()) else {
+            return false;
+        };
+        let id = u64::from(id);
+        id >= start && id < start.saturating_add(len)
+    })
+}
+
 #[test]
 fn cli_export_restores_distinct_owners_or_reports_eperm() {
     let env = Env::new();
@@ -764,6 +781,9 @@ fn cli_export_restores_distinct_owners_or_reports_eperm() {
     let (file, _, _) = env.file_entity("main", "service/private/data", b"payload", 0o640);
     let link = env.symlink_entity("main", "service/link", "private/data");
     let root = unsafe { libc::geteuid() } == 0;
+    // Nix Linux 构建沙箱在单 UID user namespace 中不映射 uid/gid 0，fchown(0, 0) 会返回 EINVAL 而非 EPERM。
+    let root_mapped = id_mapped_in_namespace("/proc/self/uid_map", 0)
+        && id_mapped_in_namespace("/proc/self/gid_map", 0);
     for (id, path, op, uid, gid) in [
         (file, "service/private/data", "chown", 1111, 2111),
         (link, "service/link", "lchown", 1112, 2112),
@@ -786,7 +806,16 @@ fn cli_export_restores_distinct_owners_or_reports_eperm() {
         } else {
             let err = env.fail(&args);
             assert!(err.contains(&format!("{op} {path}")), "{err}");
-            assert!(err.contains("EPERM") && err.contains("root"), "{err}");
+            if root_mapped {
+                assert!(err.contains("EPERM") && err.contains("root"), "{err}");
+            } else {
+                assert!(
+                    err.contains("EINVAL")
+                        && err.contains("user namespace")
+                        && err.contains("root"),
+                    "{err}"
+                );
+            }
             assert!(!dest.exists());
             assert!(!fs::read_dir(env.root()).unwrap().any(|e| e
                 .unwrap()
