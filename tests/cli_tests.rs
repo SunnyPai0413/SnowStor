@@ -528,7 +528,7 @@ fn materialize_all_cleans_deleted_trees_with_symlink_only_unlink() {
 #[test]
 fn cli_tree_entity_ingest_and_export_smoke() {
     let env = Env::new();
-    assert!(env.ok(&["migrate"]).contains("schema_version: 2"));
+    assert!(env.ok(&["migrate"]).contains("schema_version: 3"));
     assert!(env
         .ok(&["tree", "create", "main"])
         .contains("created tree main"));

@@ -1,4 +1,4 @@
-//! `snowstor` 核心库根模块：把 10 个子模块串起来，并只对外暴露命令行与集成测试真正需要的最小接口。
+//! `snowstor` 核心库根模块：把 各子模块串起来，并只对外暴露命令行与集成测试真正需要的最小接口。
 //! - 管什么：模块装配、零依赖警告输出（`warn_log`），以及最小化公共重导出。
 //! - 绝不会碰什么：不对外暴露底层 POSIX 原语或测试后门，也不引入 `tracing` 日志框架。
 
@@ -12,6 +12,7 @@ pub mod ingest;
 pub mod materialize;
 pub mod model;
 pub mod store;
+pub mod sync;
 
 #[cfg(test)]
 use std::cell::RefCell;

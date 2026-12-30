@@ -1,6 +1,6 @@
 //! 底层文件系统安全原语与本地只读 Blob 仓库（`BlobStore`）。
 //! - 管什么：把所有“碰硬盘”的危险操作统一收口到这里，全程用 Linux 目录句柄（dirfd）+ `O_NOFOLLOW` 防路径穿越和软链劫持。
-//! - 会改哪里：只在 `<data_root>/staging/` 创建临时文件、再原子改名落盘到 `<data_root>/blobs/aa/bb/sha256-...`，
+//! - 会改哪里：在 `<data_root>/staging/` 创建临时文件或校验外部同步暂存文件、再原子改名落盘到 `<data_root>/blobs/aa/bb/sha256-...`，
 //!   并对外提供目录/硬链接/软链接/改权/改时间/加锁/整盘刷盘原语。
 //! - 绝不会碰什么：绝不修改用户源文件权限、绝不对源文件建硬链接、绝不覆盖或改写已有的只读 Blob（`0444`），
 //!   也不改已有 Blob 的修改时间（mtime），避免干扰 GC 宽限期判断。
@@ -482,7 +482,99 @@ macro_rules! getter {
         $vis fn $name(&$s) -> $ty { $expr }
     };
 }
+pub(crate) struct PreparedBlob {
+    hash: BlobHash,
+    fingerprint: SourceFingerprint,
+}
+
 impl BlobStore {
+    pub(crate) fn check_blob_size(&self, hash: &BlobHash, size: u64) -> Result<bool> {
+        let Some(st) = self.stat_existing_blob(hash)? else {
+            return Ok(false);
+        };
+        ensure!(
+            st.st_dev == self.dev() && st.st_size as u64 == size,
+            "blob {hash} device or size mismatch"
+        );
+        Ok(true)
+    }
+
+    /// 不持仓库锁。分片路径只能由校验过的哈希生成，拒绝软链、跨盘和硬链接别名。
+    pub(crate) fn prepare_incoming_blob(
+        &self,
+        root: RawFd,
+        hash: &BlobHash,
+        size: u64,
+    ) -> Result<PreparedBlob> {
+        ensure_sha256(hash)?;
+        ensure_same_dev(self.blobs_fd(), root, "incoming directory")?;
+        let (a, b, name) = hash.shard_parts();
+        let parent = open_parent_nofollow(root, &[a, b, name])?;
+        let (dir, leaf) = (parent.as_raw_fd(), OsStr::new(name));
+        let mut file = openat_regular_nofollow(dir, leaf)?;
+        let fd = file.as_raw_fd();
+        let st = fstat(fd)?;
+        ensure!(
+            st.st_dev == self.dev() && st.st_nlink == 1,
+            "unsafe incoming blob {hash}"
+        );
+        let discard = |expected: SourceFingerprint| -> Result<()> {
+            ensure!(
+                SourceFingerprint::from_stat(&fstatat_nofollow(dir, leaf)?) == expected,
+                "incoming blob changed: {hash}"
+            );
+            Ok(unlinkat(dir, leaf, false)?)
+        };
+        if st.st_size as u64 != size {
+            discard(SourceFingerprint::from_stat(&st))?;
+            bail!("incoming size mismatch for {hash}");
+        }
+        fchmod_fd(fd, 0o400)?;
+        fsync_fd(fd)?;
+        let before = SourceFingerprint::from_stat(&fstat(fd)?);
+        let (actual, len) = hash_file_sha256(&mut file)?;
+        ensure!(
+            SourceFingerprint::from_stat(&fstat(fd)?) == before,
+            "incoming blob changed: {hash}"
+        );
+        if actual != *hash || len != size {
+            discard(before)?;
+            bail!("incoming integrity mismatch for {hash}: got {actual}");
+        }
+        fchmod_fd(fd, 0o444)?;
+        let now = chrono::Utc::now();
+        futimens_fd(fd, now.timestamp(), now.timestamp_subsec_nanos().into())?;
+        Ok(PreparedBlob {
+            hash: hash.clone(),
+            fingerprint: SourceFingerprint::from_stat(&fstat(fd)?),
+        })
+    }
+
+    pub(crate) fn promote_prepared_blob(&self, root: RawFd, prepared: &PreparedBlob) -> Result<()> {
+        let hash = &prepared.hash;
+        let (a, b, name) = hash.shard_parts();
+        let src = open_parent_nofollow(root, &[a, b, name])?;
+        let dst = open_or_create_dir_chain(self.blobs_fd(), &[a, b], 0o755)?;
+        let (dir, leaf) = (src.as_raw_fd(), OsStr::new(name));
+        let st = fstatat_nofollow(dir, leaf)?;
+        ensure!(
+            mode_is_file(&st) && SourceFingerprint::from_stat(&st) == prepared.fingerprint,
+            "incoming blob changed before promotion: {hash}"
+        );
+        match renameat2_noreplace(dir, leaf, dst.as_raw_fd(), leaf) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                ensure!(
+                    self.check_blob_size(hash, st.st_size as u64)?,
+                    "missing blob {hash}"
+                );
+                unlinkat(dir, leaf, false)?;
+                Ok(())
+            }
+            Err(e) => Err(e.into()),
+        }
+    }
+
     pub fn new(data_root: impl Into<PathBuf>) -> Result<Self> {
         let data_root = data_root.into();
         fs::create_dir_all(&data_root)
@@ -654,6 +746,28 @@ fn ensure_sha256(hash: &BlobHash) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incoming_swapped_after_hash_is_not_published() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = BlobStore::new(dir.path()).unwrap();
+        let root = dir.path().join("incoming");
+        let hash = BlobHash::sha256_from_bytes(b"good");
+        let path = root.join(hash.blob_rel_path());
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, b"good").unwrap();
+        let fd = open_dir_nofollow(&root).unwrap();
+        let prepared = store
+            .prepare_incoming_blob(fd.as_raw_fd(), &hash, 4)
+            .unwrap();
+        fs::rename(&path, root.join("original")).unwrap();
+        fs::write(&path, b"evil").unwrap();
+        assert!(store
+            .promote_prepared_blob(fd.as_raw_fd(), &prepared)
+            .is_err());
+        assert!(!store.blob_exists(&hash).unwrap());
+        assert_eq!(fs::read(&path).unwrap(), b"evil");
+    }
 
     #[test]
     fn source_fingerprint_includes_ctime_seconds_and_nanoseconds() {

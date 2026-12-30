@@ -148,7 +148,8 @@ macro_rules! str_enum {
     };
 }
 str_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all = "lowercase")]
     EntityKind, "invalid entity kind",
     File => "file",
     Group => "group",
@@ -293,7 +294,8 @@ impl NewEntityInput {
         self
     }
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct EntityVersionRecord {
     pub entity_id: String,
     pub version: i64,
@@ -332,7 +334,8 @@ pub struct IngestClueInput {
     pub orig_path: String,
     pub mtime: DateTime<Utc>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngestClueRecord {
     pub id: String,
     pub entity_id: String,

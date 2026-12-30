@@ -151,6 +151,7 @@ fn business_tables_empty(db: &MetaDb) -> Result<bool> {
                  OR EXISTS(SELECT 1 FROM entity_relations)
                  OR EXISTS(SELECT 1 FROM trees)
                  OR EXISTS(SELECT 1 FROM tree_entries)
+                 OR EXISTS(SELECT 1 FROM recyclebin)
                  OR EXISTS(SELECT 1 FROM ingest_clues)
                  OR EXISTS(SELECT 1 FROM mirror_state)
                  OR EXISTS(SELECT 1 FROM ai_semantics)

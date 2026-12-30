@@ -1,0 +1,11 @@
+[Unit]
+Description=Pull SnowStor changes from %i
+Wants=network-online.target
+After=network-online.target tailscaled.service
+
+[Service]
+Type=oneshot
+Environment=PATH=/run/current-system/sw/bin:/usr/local/bin:/usr/bin:/bin
+ExecStart=/usr/bin/env bash /usr/local/libexec/snowstor-sync.sh /etc/snowstor/sync-%i.env
+TimeoutStartSec=infinity
+UMask=0077

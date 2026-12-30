@@ -2,7 +2,7 @@
 
 纯本地冷数据归档 CLI（二进制名 `snow`）。入库文件按 SHA-256 去重存成只读 blob，目录树、版本和元数据全放在一个 SQLite（建议放 NVMe）里，再通过同盘硬链接在 `views/` 下投出普通的只读目录树。
 
-SnowStor 不开任何网络端口，也不做同步和鉴权——远程收文件交给 Syncthing，对外只读浏览直接拿 Caddy、dufs 或 rclone 挂 `views/<tree>/`。不兼容旧版 v0.1（旧实现留在 tag `v0.1.0`），请从空目录开始。
+SnowStor 不开网络端口。双节点用 [本地同步命令和外部拉取脚本](docs/SYNC.md) 交换增量，客户端投递可交给 Syncthing，对外只读浏览直接拿 Caddy、dufs 或 rclone 挂 `views/<tree>/`。不兼容旧版 v0.1（旧实现留在 tag `v0.1.0`），请从空目录开始。
 
 ```text
 Syncthing (dropzone / mirror) ──▶ snow ingest / watch ──▶ blobs/ + SQLite
@@ -59,7 +59,7 @@ snow --config snowstor.toml watch            # 常驻轮询（默认 5s，Ctrl+C
 
 ## 边界与 Roadmap
 
-Rust 核心只做内容寻址和 SQLite 账本，不塞 FFmpeg、OCR/ASR、LLM SDK 或插件框架，也不再往核心库里加 AI 标注表。对外只留 `watch`/`ingest`、`export`、`tree dump`/`tree patch`、`merge` 和只读 `blobs/` 这几个接口，外部脚本和 AI 都从这进出，不碰核心内部。
+Rust 核心只做内容寻址和 SQLite 账本，不塞 FFmpeg、OCR/ASR、LLM SDK 或插件框架，也不再往核心库里加 AI 标注表。对外只留 `watch`/`ingest`、`export`、`tree dump`/`tree patch`、`sync` 和只读 `blobs/` 这几个接口，外部脚本和 AI 都从这进出，不碰核心内部。
 
 ### 1. 补齐核心命令
 
@@ -67,12 +67,11 @@ Rust 核心只做内容寻址和 SQLite 账本，不塞 FFmpeg、OCR/ASR、LLM S
 - [x] `export`：无损还原 `uid`/`gid`/`mode`、纳秒级 `mtime` 和软链接
 - [ ] `snow tree dump <tree> [--prefix] [--max-depth]`：按路径顺序导 JSONL（`path`/`kind`/`sha256`/`size`/`target`/`attrs`，可只导目录骨架），配合只读 `blobs/` 给外部工具零拷贝直读
 - [ ] `snow tree patch <tree> [patch.jsonl] [--dry-run]`：单事务批量 `put`/`del`，校验 `sha256`、拦文件/目录冲突、补齐父目录；`op` 默认 `put` 且忽略 `size` 等多余字段，`tree dump | tree patch` 可直接管道搬树
-- [ ] `snow merge <remote.sqlite>`：用 SQLite `ATTACH DATABASE` 直接合库；`blobs` 按 `sha256` 去重，同路径异哈希时 `mtime` 新的占原位、旧的改名为 `<stem>.conflict-<node><ext>`，不静默丢文件
+- [x] `snow sync export|plan|apply` 导出增量、列出缺失 Blob、验证落盘并合库。
 
 ### 2. 多节点同步与客户端投递
 
-- [ ] 先不停机用 `rsync -a --ignore-existing` 双向合并 `blobs/`，内容寻址天然无冲突
-- [ ] 合账本不写操作日志、不维护游标：两边短暂停掉 `snow watch`，把对端 SQLite 拉到主节点跑 `snow merge`，再把合好的库原子推回并恢复服务
+- [x] 双向定时拉取，远端放锁后传输元数据，rsync 按缺失清单续传 Blob。日常同步无需停掉 `snow watch`。首次部署见 [双节点操作手册](docs/SYNC.md)。
 - [ ] 客户端用 Syncthing 单向发到最近节点（Send-Only -> Receive-Only），只往 `inbox`（服务端 `/srv/incoming/<device>/`）写；`snow watch` 走只读 `mirror` 模式不删源，客户端删旧文件时自动腾出服务端空间
 
 ### 3. 外部特征提取与 AI 整理

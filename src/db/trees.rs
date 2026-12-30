@@ -1,6 +1,6 @@
 //! 目录树、树挂载拓扑校验、共享投影/导出蓝图 `TreePlan` 与实体关系 DAG 判环。
 //! - 管什么：管理多棵虚拟目录树和实体父子关系，并统一用单次 `LEFT JOIN` 产出给 `materialize` 和 `export` 共用的 `TreePlan`。
-//! - 会改哪里：只读写 SQLite 的 `trees`/`tree_entries`/`entity_relations` 表（摘除引用时顺带刷新 `entities.updated_at`）。
+//! - 会改哪里：只读写 SQLite 的 `trees`/`tree_entries`/`entity_relations` 表（摘除引用时顺带刷新 `entities.detached_at`）。
 //! - 绝不会碰什么：不直接碰硬盘；写库和读库双向拦住非法树名、悬空外键和“文件/软链下面挂子节点”的坏拓扑。
 use std::collections::{btree_map::Entry, BTreeMap};
 
@@ -9,8 +9,8 @@ use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{
-    decode_entity_row, entity_exists_conn, format_ts, now_rfc3339, parse_ts, query_all,
-    touch_entity_updated_tx, MetaDb,
+    decode_entity_row, entity_exists_conn, format_ts, next_sync_seq_tx, now_rfc3339, parse_ts,
+    query_all, touch_entity_detached_tx, MetaDb,
 };
 use crate::model::{
     validate_tree_name, validate_virtual_path, BlobHash, EntityKind, EntityMeta, EntityRecord,
@@ -55,7 +55,7 @@ fn select_joined(row: &Row<'_>) -> rusqlite::Result<RawJoined> {
     Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, entity))
 }
 
-fn find_tree_id(conn: &Connection, name: &str) -> Result<Option<i64>> {
+pub(super) fn find_tree_id(conn: &Connection, name: &str) -> Result<Option<i64>> {
     Ok(conn
         .query_row("SELECT id FROM trees WHERE name = ?1", params![name], |r| {
             r.get(0)
@@ -79,7 +79,7 @@ fn entry_entity_conn(
         .optional()?)
 }
 
-fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> + '_ {
+pub(super) fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> + '_ {
     path.match_indices('/').map(move |(i, _)| &path[..i])
 }
 
@@ -98,7 +98,7 @@ pub(crate) fn resolve_tree_id_tx(tx: &Transaction<'_>, tree_name: &str) -> Resul
 /// 事务内挂载/覆盖单个树条目的核心入口（写库拓扑门禁）：
 /// 1. 校验虚拟路径，并逐级检查所有严格祖先：只要任一祖先已是文件或软链（非目录），直接拒绝。
 /// 2. 若当前挂载的是文件或软链，用 `path/`..`path0` 索引范围查是否已有子条目，有则直接拒绝。
-/// 3. 若原地原本挂着另一个旧实体，刷新旧实体的 `updated_at`（让孤儿宽限期从此刻起算），再写入新挂载。
+/// 3. 若原地原本挂着另一个旧实体，刷新旧实体的 `detached_at`（让孤儿宽限期从此刻起算），再写入新挂载。
 ///
 /// 中途报错或断电状态：运行在调用方写事务内，报错自动回滚，绝不往库里放进无法合法投影或导出的坏树结构。
 pub(crate) fn set_tree_entry_tx(
@@ -141,19 +141,70 @@ pub(crate) fn set_tree_entry_tx(
             bail!("invalid tree topology: non-directory {virtual_path:?} has child entries");
         }
     }
+    write_entry_tx(
+        tx,
+        tree_id,
+        virtual_path,
+        entity_id,
+        now,
+        next_sync_seq_tx(tx)?,
+        now,
+    )
+}
+
+// 本地操作和已裁决的远程挂载共用。挂载时间来自原节点，摘除时间由本机决定。
+pub(super) fn write_entry_tx(
+    tx: &Transaction<'_>,
+    tree_id: i64,
+    virtual_path: &str,
+    entity_id: Option<&str>,
+    updated_at: &str,
+    seq: i64,
+    now: &str,
+) -> Result<()> {
     if let Some(Some(old_id)) = entry_entity_conn(tx, tree_id, virtual_path)? {
         if Some(old_id.as_str()) != entity_id {
-            touch_entity_updated_tx(tx, &old_id, now)?;
+            touch_entity_detached_tx(tx, &old_id, now)?;
         }
     }
     tx.execute(
-        "INSERT INTO tree_entries (tree_id, virtual_path, entity_id, updated_at)
-         VALUES (?1, ?2, ?3, ?4)
+        "INSERT INTO tree_entries (tree_id, virtual_path, entity_id, updated_at, sync_seq)
+         VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(tree_id, virtual_path) DO UPDATE SET
-             entity_id = excluded.entity_id, updated_at = excluded.updated_at",
-        params![tree_id, virtual_path, entity_id, now],
+             entity_id = excluded.entity_id, updated_at = excluded.updated_at, sync_seq = excluded.sync_seq",
+        params![tree_id, virtual_path, entity_id, updated_at, seq],
     )?;
     Ok(())
+}
+
+pub(super) fn merge_tombstone_tx(
+    tx: &Transaction<'_>,
+    tree: &str,
+    path: &str,
+    deleted: &str,
+    source: &str,
+) -> Result<()> {
+    let current: Option<(String, String)> = tx.query_row(
+        "SELECT deleted_at, source_store_id FROM recyclebin WHERE tree_name=?1 AND virtual_path=?2",
+        params![tree, path], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+    if let Some((ts, id)) = current {
+        if (ts.as_str(), id.as_str()) >= (deleted, source) {
+            return Ok(());
+        }
+    }
+    tx.execute("INSERT INTO recyclebin(tree_name,virtual_path,deleted_at,source_store_id,sync_seq)
+        VALUES (?1,?2,?3,?4,?5) ON CONFLICT(tree_name,virtual_path) DO UPDATE SET
+        deleted_at=excluded.deleted_at, source_store_id=excluded.source_store_id, sync_seq=excluded.sync_seq",
+        params![tree,path,deleted,source,next_sync_seq_tx(tx)?])?;
+    Ok(())
+}
+
+fn record_removal_tx(tx: &Transaction<'_>, tree: &str, path: &str, now: &str) -> Result<()> {
+    // 只有独立使用、未绑定数据盘的 MetaDb 可能没有 store_id。
+    let source: String = tx.query_row(
+        "SELECT COALESCE((SELECT value FROM store_meta WHERE key='store_id'), lower(hex(zeroblob(16))))",
+        [], |r| r.get(0))?;
+    merge_tombstone_tx(tx, tree, path, now, &source)
 }
 
 impl MetaDb {
@@ -166,8 +217,8 @@ impl MetaDb {
                 bail!("invalid database data: tree already exists: {name}");
             }
             tx.execute(
-                "INSERT INTO trees (name, created_at) VALUES (?1, ?2)",
-                params![name, created_at],
+                "INSERT INTO trees (name, created_at, sync_seq) VALUES (?1, ?2, ?3)",
+                params![name, created_at, next_sync_seq_tx(tx)?],
             )?;
             Ok(TreeRecord {
                 id: tx.last_insert_rowid(),
@@ -203,19 +254,19 @@ impl MetaDb {
         })
     }
 
-    /// 删除整棵树：删除前先把树上所有挂着实体的 `updated_at` 刷成当前时间，避免刚删树就把老文件立刻送进 GC。
+    /// 删除整棵树前记录所有路径墓碑，并重置本地孤儿宽限期。
     pub fn delete_tree(&self, name: &str) -> Result<bool> {
         validate_tree_name(name)?;
         let now = now_rfc3339();
         self.with_tx(|tx| {
             let Some(tree_id) = find_tree_id(tx, name)? else { return Ok(false); };
-            let entity_ids: Vec<String> = query_all(
-                tx, "SELECT DISTINCT entity_id FROM tree_entries WHERE tree_id = ?1 AND entity_id IS NOT NULL",
-                params![tree_id], |r| r.get(0),
-            )?;
-            for entity_id in &entity_ids {
-                touch_entity_updated_tx(tx, entity_id, &now)?;
+            let paths: Vec<String> = query_all(tx, "SELECT virtual_path FROM tree_entries WHERE tree_id=?1",
+                [tree_id], |r| r.get(0))?;
+            for path in paths {
+                record_removal_tx(tx, name, &path, &now)?;
             }
+            tx.execute("UPDATE entities SET detached_at=?1 WHERE id IN (SELECT entity_id FROM tree_entries WHERE tree_id=?2)",
+                params![now,tree_id])?;
             Ok(tx.execute("DELETE FROM trees WHERE id = ?1", params![tree_id])? > 0)
         })
     }
@@ -271,8 +322,11 @@ impl MetaDb {
                 "DELETE FROM tree_entries WHERE tree_id = ?1 AND virtual_path = ?2",
                 params![tree_id, virtual_path],
             )?;
-            if let (true, Some(Some(old_id))) = (deleted > 0, previous) {
-                touch_entity_updated_tx(tx, &old_id, &now)?;
+            if deleted > 0 {
+                record_removal_tx(tx, tree_name, virtual_path, &now)?;
+            }
+            if let Some(Some(old_id)) = previous {
+                touch_entity_detached_tx(tx, &old_id, &now)?;
             }
             Ok(deleted > 0)
         })
@@ -446,8 +500,8 @@ impl MetaDb {
                 params![parent_id, child_id],
             )?;
             if deleted > 0 {
-                touch_entity_updated_tx(tx, parent_id, &now)?;
-                touch_entity_updated_tx(tx, child_id, &now)?;
+                touch_entity_detached_tx(tx, parent_id, &now)?;
+                touch_entity_detached_tx(tx, child_id, &now)?;
             }
             Ok(deleted > 0)
         })

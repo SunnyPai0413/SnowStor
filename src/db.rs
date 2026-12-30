@@ -1,4 +1,4 @@
-//! 唯一权威元数据账本（SQLite）：管连接打开、持久化 PRAGMA 核验、Schema v2 建表/迁移和事务辅助。
+//! 唯一权威元数据账本（SQLite）：管连接打开、持久化 PRAGMA 核验、Schema v3 建表/迁移和事务辅助。
 //! - 管什么：把所有表结构（实体/版本/关系/树/线索/Mirror/AI/暗号）收口在单个 SQLite 文件里。
 //! - 会改哪里：只读写 `sqlite_path`（及其 `-wal`/`-shm`）；只有 `initialize` 允许建库或升级 Schema。
 //! - 绝不会碰什么：`open_existing`/`open_readonly` 绝不自动建空库或回退内存库；遇到比当前程序更新的未来 Schema 一律拒绝。
@@ -19,6 +19,7 @@ use crate::model::{
 
 mod ai;
 mod entities;
+mod sync;
 mod trees;
 
 pub use ai::{
@@ -31,15 +32,43 @@ pub fn default_orphan_grace() -> Duration {
     Duration::seconds(i64::try_from(crate::config::DEFAULT_ORPHAN_GRACE_SECS).unwrap_or(i64::MAX))
 }
 
-pub const LATEST_SCHEMA_VERSION: u32 = 2;
+pub const LATEST_SCHEMA_VERSION: u32 = 3;
 
-pub const SCHEMA_SQL: &str = r#"
+macro_rules! sync_schema {
+    () => {
+        r#"
+CREATE TABLE IF NOT EXISTS recyclebin (
+    tree_name TEXT NOT NULL, virtual_path TEXT NOT NULL, deleted_at TEXT NOT NULL,
+    source_store_id TEXT NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (tree_name, virtual_path)
+);
+CREATE INDEX IF NOT EXISTS idx_recyclebin_sync_seq ON recyclebin (sync_seq);
+CREATE INDEX IF NOT EXISTS idx_trees_sync_seq ON trees (sync_seq);
+CREATE INDEX IF NOT EXISTS idx_entities_sync_seq ON entities (sync_seq);
+CREATE INDEX IF NOT EXISTS idx_tree_entries_sync_seq ON tree_entries (sync_seq);
+"#
+    };
+}
+
+const MIGRATION_V3_SQL: &str = concat!(
+    r#"
+ALTER TABLE trees ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE entities ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE tree_entries ADD COLUMN sync_seq INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE entities ADD COLUMN detached_at TEXT;
+"#,
+    sync_schema!()
+);
+
+pub const SCHEMA_SQL: &str = concat!(
+    r#"
 CREATE TABLE IF NOT EXISTS schema_migrations (version INTEGER PRIMARY KEY, applied_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS blobs (hash TEXT PRIMARY KEY, size INTEGER NOT NULL CHECK(size >= 0), created_at TEXT NOT NULL, verified_at TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS entities (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL CHECK(kind IN ('file', 'group', 'symlink')),
     blob_hash TEXT REFERENCES blobs(hash), meta_json TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+    sync_seq INTEGER NOT NULL DEFAULT 0, detached_at TEXT,
     CHECK ((kind = 'symlink' AND blob_hash IS NULL) OR (kind IN ('file', 'group')))
 );
 CREATE TABLE IF NOT EXISTS entity_versions (
@@ -50,10 +79,10 @@ CREATE TABLE IF NOT EXISTS entity_relations (
     parent_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE, child_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
     rel_name TEXT NOT NULL, PRIMARY KEY (parent_id, child_id)
 );
-CREATE TABLE IF NOT EXISTS trees (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS trees (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, created_at TEXT NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0);
 CREATE TABLE IF NOT EXISTS tree_entries (
     tree_id INTEGER NOT NULL REFERENCES trees(id) ON DELETE CASCADE, virtual_path TEXT NOT NULL,
-    entity_id TEXT REFERENCES entities(id), updated_at TEXT NOT NULL, PRIMARY KEY (tree_id, virtual_path)
+    entity_id TEXT REFERENCES entities(id), updated_at TEXT NOT NULL, sync_seq INTEGER NOT NULL DEFAULT 0, PRIMARY KEY (tree_id, virtual_path)
 );
 CREATE TABLE IF NOT EXISTS ingest_clues (
     id TEXT PRIMARY KEY, entity_id TEXT NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
@@ -91,7 +120,9 @@ CREATE INDEX IF NOT EXISTS idx_entity_relations_child_id ON entity_relations (ch
 CREATE INDEX IF NOT EXISTS idx_ingest_clues_entity_id ON ingest_clues (entity_id);
 CREATE INDEX IF NOT EXISTS idx_ai_semantics_status ON ai_semantics (status);
 CREATE INDEX IF NOT EXISTS idx_mirror_state_blob_hash ON mirror_state (blob_hash);
-"#;
+"#,
+    sync_schema!()
+);
 
 const MIGRATION_V2_SQL: &str = r#"
 CREATE TABLE IF NOT EXISTS store_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -139,7 +170,7 @@ fn configure_write_connection(conn: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// 在单个 `Immediate` 事务内把库初始化或从 v1 增量升级到 v2；若遇到比程序更新的未来版本直接拒绝，失败整库回滚。
+/// 在单个 `Immediate` 事务内把库初始化或从 v1/v2 增量升级到 v3；若遇到比程序更新的未来版本直接拒绝，失败整库回滚。
 fn migrate_to_latest(conn: &mut Connection) -> Result<()> {
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let current = schema_version_conn(&tx)?;
@@ -155,7 +186,14 @@ fn migrate_to_latest(conn: &mut Connection) -> Result<()> {
             params![i64::from(LATEST_SCHEMA_VERSION), now_rfc3339()],
         )?;
     } else if current < LATEST_SCHEMA_VERSION {
-        tx.execute_batch(MIGRATION_V2_SQL)?;
+        if current == 1 {
+            tx.execute_batch(MIGRATION_V2_SQL)?;
+            tx.execute(
+                "INSERT INTO schema_migrations (version, applied_at) VALUES (2, ?1)",
+                [now_rfc3339()],
+            )?;
+        }
+        tx.execute_batch(MIGRATION_V3_SQL)?;
         tx.execute(
             "INSERT OR IGNORE INTO schema_migrations (version, applied_at) VALUES (?1, ?2)",
             params![i64::from(LATEST_SCHEMA_VERSION), now_rfc3339()],
@@ -209,7 +247,7 @@ impl MetaDb {
         }
     }
 
-    /// 初始化/迁移专用入口（仅 `snow migrate` 调用）：允许建父目录与新库，校验 PRAGMA 并升级到最新 Schema v2。
+    /// 初始化/迁移专用入口（仅 `snow migrate` 调用）：允许建父目录与新库，校验 PRAGMA 并升级到最新 Schema v3。
     pub fn initialize(path: &Path, embedding_dim: Option<usize>) -> Result<Self> {
         validate_embedding_dim(embedding_dim)?;
         if let Some(parent) = path.parent() {
@@ -228,7 +266,7 @@ impl MetaDb {
         Ok(Self::from_connection(conn, embedding_dim))
     }
 
-    /// 正常读写打开已初始化数据库：不带 `SQLITE_OPEN_CREATE`，文件缺失或版本不是 v2 直接报错。
+    /// 正常读写打开已初始化数据库：不带 `SQLITE_OPEN_CREATE`，文件缺失或版本不是 v3 直接报错。
     pub fn open_existing(path: &Path, embedding_dim: Option<usize>) -> Result<Self> {
         validate_embedding_dim(embedding_dim)?;
         let conn = open_existing_connection(
@@ -433,13 +471,38 @@ pub(crate) fn ensure_blob_tx(
     Ok(true)
 }
 
-pub(crate) fn touch_entity_updated_tx(
+fn current_sync_seq_conn(conn: &Connection) -> Result<i64> {
+    let value: String = conn.query_row(
+        "SELECT COALESCE((SELECT value FROM store_meta WHERE key='sync_seq'), '0')",
+        [],
+        |r| r.get(0),
+    )?;
+    let seq = value.parse::<i64>()?;
+    if seq < 0 {
+        bail!("negative sync_seq");
+    }
+    Ok(seq)
+}
+
+fn next_sync_seq_tx(tx: &Transaction<'_>) -> Result<i64> {
+    let seq = current_sync_seq_conn(tx)?
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("sync_seq exhausted"))?;
+    tx.execute(
+        "INSERT INTO store_meta(key,value) VALUES ('sync_seq', ?1)
+                ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        [seq.to_string()],
+    )?;
+    Ok(seq)
+}
+
+pub(crate) fn touch_entity_detached_tx(
     tx: &Transaction<'_>,
     entity_id: &str,
     now: &str,
 ) -> Result<()> {
     tx.execute(
-        "UPDATE entities SET updated_at = ?1 WHERE id = ?2",
+        "UPDATE entities SET detached_at = ?1 WHERE id = ?2",
         params![now, entity_id],
     )?;
     Ok(())

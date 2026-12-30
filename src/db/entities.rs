@@ -53,7 +53,10 @@ fn upsert_mirror_state_tx(tx: &Transaction<'_>, input: &MirrorStateInput, now: &
     Ok(())
 }
 
-fn trees_mounting_entity_tx(tx: &Transaction<'_>, entity_id: &str) -> Result<Vec<String>> {
+pub(super) fn trees_mounting_entity_tx(
+    tx: &Transaction<'_>,
+    entity_id: &str,
+) -> Result<Vec<String>> {
     let names: Vec<String> = query_all(
         tx,
         "SELECT DISTINCT t.name FROM tree_entries te JOIN trees t ON t.id = te.tree_id
@@ -101,8 +104,8 @@ impl MetaDb {
                 if get_raw_blob_conn(tx, hash)?.is_none() { bail!("not found: blob {hash}"); }
             }
             tx.execute(
-                "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, input.kind.as_str(), input.blob_hash.as_ref().map(BlobHash::as_str), meta_json, ts])?;
+                "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at, sync_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                params![id, input.kind.as_str(), input.blob_hash.as_ref().map(BlobHash::as_str), meta_json, ts, next_sync_seq_tx(tx)?])?;
             if input.kind == EntityKind::File {
                 if let Some(hash) = &input.blob_hash { append_version_tx(tx, &id, hash, &ts)?; }
             }
@@ -121,8 +124,8 @@ impl MetaDb {
             let existing = require_entity_conn(tx, id)?;
             let (_, canonical) = validate_meta_json(meta_json, existing.kind)?;
             tx.execute(
-                "UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
-                params![canonical, ts, id],
+                "UPDATE entities SET meta_json = ?1, updated_at = ?2, sync_seq = ?4 WHERE id = ?3",
+                params![canonical, ts, id, next_sync_seq_tx(tx)?],
             )?;
             require_entity_conn(tx, id)
         })
@@ -160,8 +163,8 @@ impl MetaDb {
             }
             let (meta, meta_json) = validate_meta_json(&meta.to_json()?, existing.kind)?;
             tx.execute(
-                "UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
-                params![meta_json, ts, id],
+                "UPDATE entities SET meta_json = ?1, updated_at = ?2, sync_seq = ?4 WHERE id = ?3",
+                params![meta_json, ts, id, next_sync_seq_tx(tx)?],
             )?;
             Ok(EntityRecord {
                 id: existing.id,
@@ -197,8 +200,8 @@ impl MetaDb {
             ensure_blob_tx(tx, new_hash, new_size, &ts)?;
             let version = append_version_tx(tx, id, new_hash, &ts)?;
             tx.execute(
-                "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3 WHERE id = ?4",
-                params![new_hash.as_str(), canonical, ts, id],
+                "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3, sync_seq = ?5 WHERE id = ?4",
+                params![new_hash.as_str(), canonical, ts, id, next_sync_seq_tx(tx)?],
             )?;
             Ok((
                 EntityRecord {
@@ -216,60 +219,11 @@ impl MetaDb {
     }
 
     pub fn list_entity_versions(&self, entity_id: &str) -> Result<Vec<EntityVersionRecord>> {
-        self.with_conn(|conn| {
-            let raw: Vec<RawVersion> = query_all(
-                conn,
-                "SELECT entity_id, version, blob_hash, created_at FROM entity_versions
-                 WHERE entity_id = ?1 ORDER BY version",
-                params![entity_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
-            raw.into_iter()
-                .map(|(entity_id, version, blob_hash, created_at)| {
-                    Ok(EntityVersionRecord {
-                        entity_id,
-                        version,
-                        blob_hash: parse_blob_hash_str(&blob_hash, "entity_versions.blob_hash")?,
-                        created_at: parse_ts(&created_at)?,
-                    })
-                })
-                .collect()
-        })
+        self.with_conn(|conn| list_entity_versions_conn(conn, entity_id))
     }
 
     pub fn list_ingest_clues(&self, entity_id: &str) -> Result<Vec<IngestClueRecord>> {
-        self.with_conn(|conn| {
-            let raw: Vec<RawClue> = query_all(
-                conn,
-                "SELECT id, entity_id, source_host, orig_path, mtime, ingested_at
-                 FROM ingest_clues WHERE entity_id = ?1 ORDER BY ingested_at, id",
-                params![entity_id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
-            )?;
-            raw.into_iter()
-                .map(
-                    |(id, entity_id, source_host, orig_path, mtime, ingested_at)| {
-                        Ok(IngestClueRecord {
-                            id,
-                            entity_id,
-                            source_host,
-                            orig_path,
-                            mtime: parse_ts(&mtime)?,
-                            ingested_at: parse_ts(&ingested_at)?,
-                        })
-                    },
-                )
-                .collect()
-        })
+        self.with_conn(|conn| list_ingest_clues_conn(conn, entity_id))
     }
 
     pub fn get_mirror_state(
@@ -355,7 +309,7 @@ impl MetaDb {
     /// 单事务批量提交入库数据的核心入口：
     /// 1. 同一棵树只查一次 `tree_id` 并缓存，逐条校验类型、Blob 规则和元数据白名单。
     /// 2. 目标路径已有同类型实体则原地更新（文件追加新版本），并查出挂了该实体的**全部树名**记入 `affected_trees`；类型变了或新路径则建新实体。
-    /// 3. 统一调用 `set_tree_entry_tx` 挂载树条目（强校验树拓扑并刷新被顶替旧实体的 `updated_at`），再更新 `mirror_state` 与 `ingest_clues`。
+    /// 3. 统一调用 `set_tree_entry_tx` 挂载树条目（强校验树拓扑并刷新被顶替旧实体的 `detached_at`），再更新 `mirror_state` 与 `ingest_clues`。
     ///
     /// 中途报错或断电状态：整批在同一个 SQLite 事务内，任意一条失败都会整批回滚，不会留下半套记录。
     pub fn ingest_batch_with_verified(
@@ -405,11 +359,11 @@ impl MetaDb {
                             append_version_tx(tx, &entity.id, hash, &ts)?;
                             result.versions_appended += 1;
                             tx.execute(
-                                "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3 WHERE id = ?4",
-                                params![hash.as_str(), canonical, ts, entity.id])?;
+                                "UPDATE entities SET blob_hash = ?1, meta_json = ?2, updated_at = ?3, sync_seq = ?5 WHERE id = ?4",
+                                params![hash.as_str(), canonical, ts, entity.id, next_sync_seq_tx(tx)?])?;
                         } else {
-                            tx.execute("UPDATE entities SET meta_json = ?1, updated_at = ?2 WHERE id = ?3",
-                                params![canonical, ts, entity.id])?;
+                            tx.execute("UPDATE entities SET meta_json = ?1, updated_at = ?2, sync_seq = ?4 WHERE id = ?3",
+                                params![canonical, ts, entity.id, next_sync_seq_tx(tx)?])?;
                         }
                         for tree_name in trees_mounting_entity_tx(tx, &entity.id)? {
                             result.affected_trees.insert(tree_name);
@@ -419,8 +373,8 @@ impl MetaDb {
                     _ => {
                         let id = new_entity_id();
                         tx.execute(
-                            "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                            params![id, item.kind.as_str(), item.blob_hash.as_ref().map(BlobHash::as_str), canonical, ts])?;
+                            "INSERT INTO entities (id, kind, blob_hash, meta_json, created_at, updated_at, sync_seq) VALUES (?1, ?2, ?3, ?4, ?5, ?5, ?6)",
+                            params![id, item.kind.as_str(), item.blob_hash.as_ref().map(BlobHash::as_str), canonical, ts, next_sync_seq_tx(tx)?])?;
                         if let Some(hash) = &item.blob_hash {
                             append_version_tx(tx, &id, hash, &ts)?;
                             result.versions_appended += 1;
@@ -429,7 +383,10 @@ impl MetaDb {
                         id
                     }
                 };
-                set_tree_entry_tx(tx, tree_id, &item.virtual_path, Some(&entity_id), Some(item.kind), &ts)?;
+                // 原地更新实体内容不算重新挂载，保留删除裁决所需的挂载时间。
+                if existing_id.as_ref() != Some(&entity_id) {
+                    set_tree_entry_tx(tx, tree_id, &item.virtual_path, Some(&entity_id), Some(item.kind), &ts)?;
+                }
                 result.affected_trees.insert(item.tree_name.clone());
                 if let (Some(source_id), Some(hash), Some(size)) = (&item.source_id, &item.blob_hash, item.blob_size) {
                     let rel_path = item.rel_path.as_deref().filter(|p| !p.is_empty()).unwrap_or(&item.virtual_path);
@@ -461,7 +418,7 @@ impl MetaDb {
         self.with_conn(|conn| active_blob_hashes_conn(conn, &HashSet::new()))
     }
 
-    /// 筛出既没挂在任何树、也没连在任何关系上的孤儿实体；用摘除引用时刷新的 `updated_at` 判断是否熬过宽限期。
+    /// 筛出既没挂在任何树、也没连在任何关系上的孤儿实体；用修改和摘除时间的较大值 判断是否熬过宽限期。
     pub fn list_eligible_orphan_entities(
         &self,
         grace: Duration,
@@ -472,7 +429,7 @@ impl MetaDb {
             .unwrap_or(DateTime::<Utc>::MIN_UTC);
         self.with_conn(|conn| {
             let rows: Vec<(String, String)> = query_all(conn,
-                "SELECT e.id, e.updated_at FROM entities e
+                "SELECT e.id, MAX(e.updated_at, COALESCE(e.detached_at, '')) FROM entities e
                  WHERE NOT EXISTS (SELECT 1 FROM tree_entries te WHERE te.entity_id = e.id)
                    AND NOT EXISTS (SELECT 1 FROM entity_relations r WHERE r.parent_id = e.id OR r.child_id = e.id)
                  ORDER BY e.id", [], |r| Ok((r.get(0)?, r.get(1)?)))?;
@@ -569,4 +526,63 @@ impl MetaDb {
             Ok(deleted)
         })
     }
+}
+
+pub(super) fn list_entity_versions_conn(
+    conn: &Connection,
+    entity_id: &str,
+) -> Result<Vec<EntityVersionRecord>> {
+    let raw: Vec<RawVersion> = query_all(
+        conn,
+        "SELECT entity_id, version, blob_hash, created_at FROM entity_versions
+                 WHERE entity_id = ?1 ORDER BY version",
+        params![entity_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+    )?;
+    raw.into_iter()
+        .map(|(entity_id, version, blob_hash, created_at)| {
+            Ok(EntityVersionRecord {
+                entity_id,
+                version,
+                blob_hash: parse_blob_hash_str(&blob_hash, "entity_versions.blob_hash")?,
+                created_at: parse_ts(&created_at)?,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn list_ingest_clues_conn(
+    conn: &Connection,
+    entity_id: &str,
+) -> Result<Vec<IngestClueRecord>> {
+    let raw: Vec<RawClue> = query_all(
+        conn,
+        "SELECT id, entity_id, source_host, orig_path, mtime, ingested_at
+                 FROM ingest_clues WHERE entity_id = ?1 ORDER BY ingested_at, id",
+        params![entity_id],
+        |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get(2)?,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+            ))
+        },
+    )?;
+    raw.into_iter()
+        .map(
+            |(id, entity_id, source_host, orig_path, mtime, ingested_at)| {
+                Ok(IngestClueRecord {
+                    id,
+                    entity_id,
+                    source_host,
+                    orig_path,
+                    mtime: parse_ts(&mtime)?,
+                    ingested_at: parse_ts(&ingested_at)?,
+                })
+            },
+        )
+        .collect()
 }

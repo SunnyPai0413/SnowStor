@@ -67,13 +67,13 @@ fn vector_db(ids: &[&str], vectors: &[(&str, &[f32])]) -> MetaDb {
 }
 
 #[test]
-fn pragmas_schema_v2_and_defaults() {
+fn pragmas_schema_v3_and_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/catalog.sqlite");
     let db = MetaDb::initialize(&path, None).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 2);
+    assert_eq!(db.schema_version().unwrap(), 3);
     let history = db.applied_migrations().unwrap();
-    assert_eq!((history.len(), history[0].version), (1, 2));
+    assert_eq!((history.len(), history[0].version), (1, 3));
     assert!(history[0].applied_at.to_rfc3339().ends_with("+00:00"));
     let applied_at = history[0].applied_at;
     let status = db.pragma_status().unwrap();
@@ -85,7 +85,7 @@ fn pragmas_schema_v2_and_defaults() {
 
     // Re-initializing an up-to-date schema is idempotent.
     let again = MetaDb::initialize(&path, None).unwrap();
-    assert_eq!(again.schema_version().unwrap(), 2);
+    assert_eq!(again.schema_version().unwrap(), 3);
     assert_eq!(
         again.applied_migrations().unwrap()[0].applied_at,
         applied_at
@@ -93,7 +93,7 @@ fn pragmas_schema_v2_and_defaults() {
     drop(again);
 
     let reopened = MetaDb::open_existing(&path, None).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 2);
+    assert_eq!(reopened.schema_version().unwrap(), 3);
     assert_eq!(
         reopened.applied_migrations().unwrap()[0].applied_at,
         applied_at
@@ -106,7 +106,7 @@ fn pragmas_schema_v2_and_defaults() {
     drop(reopened);
 
     let readonly = MetaDb::open_readonly(&path, None).unwrap();
-    assert_eq!(readonly.schema_version().unwrap(), 2);
+    assert_eq!(readonly.schema_version().unwrap(), 3);
     let ro_status = readonly.pragma_status().unwrap();
     assert_eq!(ro_status.journal_mode, "wal");
     assert_eq!(ro_status.synchronous, 2);
@@ -119,7 +119,7 @@ fn pragmas_schema_v2_and_defaults() {
         (ms.journal_mode.as_str(), ms.synchronous, ms.foreign_keys),
         ("memory", 2, true)
     );
-    assert_eq!(memory.schema_version().unwrap(), 2);
+    assert_eq!(memory.schema_version().unwrap(), 3);
     assert_eq!(default_orphan_grace().num_seconds(), 604800);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -139,6 +139,7 @@ fn pragmas_schema_v2_and_defaults() {
         "entity_relations",
         "trees",
         "tree_entries",
+        "recyclebin",
         "ingest_clues",
         "mirror_state",
         "ai_semantics",
@@ -157,7 +158,7 @@ fn pragmas_schema_v2_and_defaults() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(cols, "id,name,created_at");
+    assert_eq!(cols, "id,name,created_at,sync_seq");
     let has_mirror_index: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_mirror_state_blob_hash'",
@@ -169,49 +170,83 @@ fn pragmas_schema_v2_and_defaults() {
 }
 
 #[test]
-fn schema_v1_migrates_to_v2_and_rejects_outdated_reads() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("legacy.sqlite");
-    let db = MetaDb::initialize(&path, None).unwrap();
-    drop(db);
-    sql_exec(
-        &path,
-        "DROP TABLE store_meta; \
-         DROP INDEX idx_mirror_state_blob_hash; \
-         DELETE FROM schema_migrations WHERE version = 2; \
-         INSERT INTO schema_migrations (version, applied_at) VALUES (1, '2026-01-01T00:00:00Z');",
-    );
-    assert_err_contains(MetaDb::open_existing(&path, None), "outdated");
-    assert_err_contains(MetaDb::open_readonly(&path, None), "outdated");
+fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
+    for legacy in [1, 2] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.sqlite");
+        let db = MetaDb::initialize(&path, None).unwrap();
+        db.create_tree("legacy").unwrap();
+        let hash = hash_of(b"old");
+        db.ingest_batch(&[batch_item_in("legacy", "a", &hash, 3)])
+            .unwrap();
+        let original = db.list_tree_entries("legacy", None).unwrap();
+        drop(db);
+        sql_exec(&path, "DROP TABLE recyclebin;
+         DROP INDEX idx_trees_sync_seq; DROP INDEX idx_entities_sync_seq; DROP INDEX idx_tree_entries_sync_seq;
+         ALTER TABLE trees DROP COLUMN sync_seq;
+         ALTER TABLE entities DROP COLUMN sync_seq;
+         ALTER TABLE entities DROP COLUMN detached_at;
+         ALTER TABLE tree_entries DROP COLUMN sync_seq;
+         DELETE FROM store_meta WHERE key='sync_seq';
+         DELETE FROM schema_migrations;");
+        if legacy == 1 {
+            sql_exec(
+                &path,
+                "DROP TABLE store_meta; DROP INDEX idx_mirror_state_blob_hash;",
+            );
+        }
+        sql_exec(&path,&format!("INSERT INTO schema_migrations(version,applied_at) VALUES ({legacy}, '2026-01-01T00:00:00Z')"));
+        assert_err_contains(MetaDb::open_existing(&path, None), "outdated");
+        assert_err_contains(MetaDb::open_readonly(&path, None), "outdated");
 
-    let migrated = MetaDb::initialize(&path, None).unwrap();
-    assert_eq!(migrated.schema_version().unwrap(), 2);
-    let versions: Vec<u32> = migrated
-        .applied_migrations()
-        .unwrap()
-        .into_iter()
-        .map(|m| m.version)
-        .collect();
-    assert_eq!(versions, vec![1, 2]);
-    drop(migrated);
+        let migrated = MetaDb::initialize(&path, None).unwrap();
+        assert_eq!(migrated.schema_version().unwrap(), 3);
+        let versions: Vec<u32> = migrated
+            .applied_migrations()
+            .unwrap()
+            .into_iter()
+            .map(|m| m.version)
+            .collect();
+        assert_eq!(versions, (legacy..=3).collect::<Vec<_>>());
+        assert_eq!(
+            migrated.list_tree_entries("legacy", None).unwrap(),
+            original
+        );
+        let id = &original[0].entity.as_ref().unwrap().id;
+        assert_eq!(
+            migrated.list_entity_versions(id).unwrap()[0].blob_hash,
+            hash
+        );
+        assert_eq!(
+            migrated
+                .get_mirror_state("src", "a")
+                .unwrap()
+                .unwrap()
+                .blob_hash,
+            hash
+        );
+        drop(migrated);
 
-    let conn = rusqlite::Connection::open(&path).unwrap();
-    let has_store_meta: i64 = conn
-        .query_row(
-            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_meta'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap();
-    assert_eq!(has_store_meta, 1);
-    let has_idx: i64 = conn
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        let has_store_meta: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'store_meta'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(has_store_meta, 1);
+        let has_idx: i64 = conn
         .query_row(
             "SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_mirror_state_blob_hash'",
             [],
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(has_idx, 1);
+        assert_eq!(has_idx, 1);
+        let seq:i64=conn.query_row("SELECT e.sync_seq+t.sync_seq+te.sync_seq FROM entities e JOIN tree_entries te ON e.id=te.entity_id JOIN trees t ON t.id=te.tree_id",[],|r|r.get(0)).unwrap();
+        assert_eq!(seq, 0);
+    }
 }
 
 #[test]
@@ -998,9 +1033,20 @@ fn orphan_gc_uses_detachment_time_not_creation_time() {
         "UPDATE entities SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z';",
     );
 
-    // Detaching old-file from the tree and unlinking rel_parent->rel_child refreshes updated_at.
+    // Detaching old-file from the tree and unlinking rel_parent->rel_child refreshes only detached_at.
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    let state = || {
+        conn.query_row(
+            "SELECT group_concat(updated_at),sum(sync_seq) FROM entities",
+            [],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)),
+        )
+        .unwrap()
+    };
+    let before = state();
     assert!(db.remove_tree_entry("main", "old.txt").unwrap());
     assert!(db.remove_relation(&rel_parent, &rel_child).unwrap());
+    assert_eq!(state(), before);
     let now = chrono::Utc::now();
     let grace = chrono::Duration::days(7);
     let (total, eligible) = db.list_eligible_orphan_entities(grace, now).unwrap();
@@ -1021,10 +1067,10 @@ fn orphan_gc_uses_detachment_time_not_creation_time() {
     assert_eq!(total_after, 3);
     assert_eq!(eligible_after.len(), 3);
 
-    // With updated_at actually past the grace window, prune removes them.
+    // With detached_at actually past the grace window, prune removes them.
     sql_exec(
         &db_path,
-        "UPDATE entities SET updated_at = '2020-01-01T00:00:00Z';",
+        "UPDATE entities SET detached_at = '2020-01-01T00:00:00Z';",
     );
     let after_grace = db.prune_orphan_entities(grace, false).unwrap();
     assert_eq!(after_grace.total_orphans, 3);
@@ -1035,7 +1081,7 @@ fn orphan_gc_uses_detachment_time_not_creation_time() {
     assert!(db.get_entity(&rel_child).unwrap().is_none());
 
     // Overwriting an existing tree entry with a different entity also refreshes
-    // updated_at of the replaced entity so its grace starts at detachment.
+    // detached_at of the replaced entity so its grace starts at detachment.
     let replaced = create_file_entity(&db, &blob, Some("replaced-old"));
     let replacement = create_file_entity(&db, &blob, Some("replacement-new"));
     db.mount_tree_entry("main", "slot.txt", Some(&replaced))
@@ -1051,7 +1097,7 @@ fn orphan_gc_uses_detachment_time_not_creation_time() {
     assert_eq!(immediate_replace.eligible_orphans, 0);
     assert!(db.get_entity(&replaced).unwrap().is_some());
 
-    // Deleting a tree refreshes updated_at of entities detached by the cascade.
+    // Deleting a tree refreshes detached_at of entities detached by the cascade.
     db.create_tree("doomed-tree").unwrap();
     let tree_ent = create_file_entity(&db, &blob, Some("tree-ent"));
     db.mount_tree_entry("doomed-tree", "x.txt", Some(&tree_ent))
@@ -1067,7 +1113,7 @@ fn orphan_gc_uses_detachment_time_not_creation_time() {
         .unwrap();
     assert!(
         eligible_after_delete.is_empty(),
-        "delete_tree must refresh detached entity updated_at"
+        "delete_tree must refresh entity detached_at"
     );
     assert!(db.get_entity(&tree_ent).unwrap().is_some());
 }

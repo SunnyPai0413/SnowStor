@@ -215,7 +215,7 @@ impl Env {
         let root = tmp.path().to_path_buf();
         let data_root = root.join("data");
         let sqlite_path = data_root.join("snowstor.sqlite");
-        // Initialize schema v2 + paired store_id, then immediately release the
+        // Initialize schema v3 + paired store_id, then immediately release the
         // data_root flock so spawned `snow` subprocesses can acquire it.
         let init = Store::open_paths(&data_root, &sqlite_path, None, OpenMode::Init).unwrap();
         drop(init);

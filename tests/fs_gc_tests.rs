@@ -530,7 +530,7 @@ fn gc_dry_run_prune_orphans_matches_apply_and_writes_nothing() {
     sql_exec(
         env.sqlite_path(),
         &format!(
-            "UPDATE entities SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z' WHERE id IN ('{orphan_shared_id}', '{orphan_excl_id}');"
+            "UPDATE entities SET created_at = '2020-01-01T00:00:00Z', updated_at = '2020-01-01T00:00:00Z', detached_at = '2020-01-01T00:00:00Z' WHERE id IN ('{orphan_shared_id}', '{orphan_excl_id}');"
         ),
     );
 
@@ -799,7 +799,7 @@ fn cli_gc_projects_first_deletes_views_and_blobs_honors_dry_run_and_aborts_on_fa
     sql_exec(
         env.sqlite_path(),
         &format!(
-            "UPDATE entities SET updated_at = '1970-01-01T00:00:00Z' WHERE id = '{stale_id}';"
+            "UPDATE entities SET updated_at = '1970-01-01T00:00:00Z', detached_at = '1970-01-01T00:00:00Z' WHERE id = '{stale_id}';"
         ),
     );
     let old_staging = env.data_root().join("staging/old.tmp");
@@ -903,7 +903,7 @@ fn gc_clears_mirror_state_so_detached_and_gc_deleted_mirror_file_reingests() {
     env.db.remove_tree_entry("mirror", "photo.bin").unwrap();
     sql_exec(
         env.sqlite_path(),
-        "UPDATE entities SET updated_at = '2020-01-01T00:00:00Z';",
+        "UPDATE entities SET updated_at = '2020-01-01T00:00:00Z', detached_at = '2020-01-01T00:00:00Z';",
     );
     set_mtime(&blob_path, old_time(300));
     env.ok(&[

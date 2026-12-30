@@ -88,6 +88,11 @@ pub enum Command {
     Migrate,
     Ingest,
     Watch,
+    /// Export metadata, plan missing blobs, or apply a peer snapshot locally.
+    Sync {
+        #[command(subcommand)]
+        command: SyncCommand,
+    },
     Export {
         #[arg(long)]
         tree: String,
@@ -128,6 +133,37 @@ pub enum Command {
     Ai {
         #[command(subcommand)]
         command: AiCommand,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum SyncCommand {
+    /// Write a consistent JSONL snapshot to stdout.
+    Export {
+        #[arg(long)]
+        after_seq: Option<i64>,
+        #[arg(long, value_delimiter = ',')]
+        trees: Vec<String>,
+    },
+    /// Write relative paths for rsync --files-from.
+    Plan {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        incoming_dir: Option<PathBuf>,
+        #[arg(long)]
+        out_missing: PathBuf,
+    },
+    /// Verify staged blobs and merge a snapshot in one database transaction.
+    Apply {
+        #[arg(long)]
+        bundle: PathBuf,
+        #[arg(long)]
+        incoming_dir: PathBuf,
+        #[arg(long)]
+        no_materialize: bool,
+        #[arg(long)]
+        print_export_seq: bool,
     },
 }
 
@@ -267,6 +303,28 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Migrate => run_migrate(&config),
         Command::Ingest => run_ingest(&config),
         Command::Watch => run_watch(&config),
+        Command::Sync { command } => match command {
+            SyncCommand::Export { after_seq, trees } => {
+                crate::sync::export_sync(&config, after_seq, &trees, std::io::stdout().lock())
+            }
+            SyncCommand::Plan {
+                bundle,
+                incoming_dir,
+                out_missing,
+            } => crate::sync::plan_sync(&config, &bundle, incoming_dir.as_deref(), &out_missing),
+            SyncCommand::Apply {
+                bundle,
+                incoming_dir,
+                no_materialize,
+                print_export_seq,
+            } => {
+                let seq = crate::sync::apply_sync(&config, &bundle, &incoming_dir, no_materialize)?;
+                if print_export_seq {
+                    println!("{seq}");
+                }
+                Ok(())
+            }
+        },
         Command::Export {
             tree,
             virtual_path,
