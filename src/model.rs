@@ -196,7 +196,8 @@ impl EntityMeta {
     }
 }
 str_enum! {
-    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+    #[serde(rename_all="lowercase")]
     AiSemanticStatus, "unknown AI semantic status",
     Pending => "pending",
     Done => "done",
@@ -337,6 +338,7 @@ pub struct IngestClueInput {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct IngestClueRecord {
+    pub version: Option<i64>,
     pub id: String,
     pub entity_id: String,
     pub source_host: String,
@@ -398,7 +400,8 @@ pub struct AiSemanticInput {
     pub status: AiSemanticStatus,
     pub model: Option<String>,
 }
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AiSemanticRecord {
     pub entity_id: String,
     pub description: Option<String>,
@@ -412,7 +415,8 @@ pub struct SemanticSearchResult {
     pub limit: usize,
     pub results: Vec<AiSemanticRecord>,
 }
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AiSemanticEmbeddingRecord {
     pub entity_id: String,
     pub model: String,

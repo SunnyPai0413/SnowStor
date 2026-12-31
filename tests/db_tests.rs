@@ -67,13 +67,13 @@ fn vector_db(ids: &[&str], vectors: &[(&str, &[f32])]) -> MetaDb {
 }
 
 #[test]
-fn pragmas_schema_v3_and_defaults() {
+fn pragmas_schema_v4_and_defaults() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("nested/catalog.sqlite");
     let db = MetaDb::initialize(&path, None).unwrap();
-    assert_eq!(db.schema_version().unwrap(), 3);
+    assert_eq!(db.schema_version().unwrap(), 4);
     let history = db.applied_migrations().unwrap();
-    assert_eq!((history.len(), history[0].version), (1, 3));
+    assert_eq!((history.len(), history[0].version), (1, 4));
     assert!(history[0].applied_at.to_rfc3339().ends_with("+00:00"));
     let applied_at = history[0].applied_at;
     let status = db.pragma_status().unwrap();
@@ -85,7 +85,7 @@ fn pragmas_schema_v3_and_defaults() {
 
     // Re-initializing an up-to-date schema is idempotent.
     let again = MetaDb::initialize(&path, None).unwrap();
-    assert_eq!(again.schema_version().unwrap(), 3);
+    assert_eq!(again.schema_version().unwrap(), 4);
     assert_eq!(
         again.applied_migrations().unwrap()[0].applied_at,
         applied_at
@@ -93,7 +93,7 @@ fn pragmas_schema_v3_and_defaults() {
     drop(again);
 
     let reopened = MetaDb::open_existing(&path, None).unwrap();
-    assert_eq!(reopened.schema_version().unwrap(), 3);
+    assert_eq!(reopened.schema_version().unwrap(), 4);
     assert_eq!(
         reopened.applied_migrations().unwrap()[0].applied_at,
         applied_at
@@ -106,7 +106,7 @@ fn pragmas_schema_v3_and_defaults() {
     drop(reopened);
 
     let readonly = MetaDb::open_readonly(&path, None).unwrap();
-    assert_eq!(readonly.schema_version().unwrap(), 3);
+    assert_eq!(readonly.schema_version().unwrap(), 4);
     let ro_status = readonly.pragma_status().unwrap();
     assert_eq!(ro_status.journal_mode, "wal");
     assert_eq!(ro_status.synchronous, 2);
@@ -119,7 +119,7 @@ fn pragmas_schema_v3_and_defaults() {
         (ms.journal_mode.as_str(), ms.synchronous, ms.foreign_keys),
         ("memory", 2, true)
     );
-    assert_eq!(memory.schema_version().unwrap(), 3);
+    assert_eq!(memory.schema_version().unwrap(), 4);
     assert_eq!(default_orphan_grace().num_seconds(), 604800);
 
     let conn = rusqlite::Connection::open(&path).unwrap();
@@ -170,8 +170,8 @@ fn pragmas_schema_v3_and_defaults() {
 }
 
 #[test]
-fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
-    for legacy in [1, 2] {
+fn schema_v1_v2_v3_migrate_to_v4_and_reject_outdated_reads() {
+    for legacy in [1, 2, 3] {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("legacy.sqlite");
         let db = MetaDb::initialize(&path, None).unwrap();
@@ -180,8 +180,39 @@ fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
         db.ingest_batch(&[batch_item_in("legacy", "a", &hash, 3)])
             .unwrap();
         let original = db.list_tree_entries("legacy", None).unwrap();
+        if legacy == 3 {
+            db.create_tree("incoming").unwrap();
+            db.mount_tree_entry(
+                "incoming",
+                "snapshot",
+                Some(&original[0].entity.as_ref().unwrap().id),
+            )
+            .unwrap();
+        }
         drop(db);
-        sql_exec(&path, "DROP TABLE recyclebin;
+        sql_exec(
+            &path,
+            "DROP TABLE entity_supplements;
+            DROP TABLE business_tombstones;
+            ALTER TABLE recyclebin DROP COLUMN removed_id;
+            ALTER TABLE recyclebin DROP COLUMN removed_hash;
+            ALTER TABLE recyclebin DROP COLUMN removed_version;
+            ALTER TABLE entities DROP COLUMN peer_meta;
+            ALTER TABLE entities DROP COLUMN peer_ai;
+            ALTER TABLE entities DROP COLUMN peer_vector;
+            ALTER TABLE entity_relations DROP COLUMN peer_label;
+            DROP INDEX idx_blobs_sync_seq;
+            ALTER TABLE blobs DROP COLUMN sync_seq;
+            ALTER TABLE ingest_clues DROP COLUMN version;
+            DROP INDEX idx_relations_sync_seq;
+            DROP INDEX idx_inactive_relations;
+            ALTER TABLE entity_relations DROP COLUMN active;
+            ALTER TABLE entity_relations DROP COLUMN updated_at;
+            ALTER TABLE entity_relations DROP COLUMN sync_seq;
+            DELETE FROM schema_migrations;",
+        );
+        if legacy < 3 {
+            sql_exec(&path, "DROP TABLE recyclebin;
          DROP INDEX idx_trees_sync_seq; DROP INDEX idx_entities_sync_seq; DROP INDEX idx_tree_entries_sync_seq;
          ALTER TABLE trees DROP COLUMN sync_seq;
          ALTER TABLE entities DROP COLUMN sync_seq;
@@ -189,6 +220,7 @@ fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
          ALTER TABLE tree_entries DROP COLUMN sync_seq;
          DELETE FROM store_meta WHERE key='sync_seq';
          DELETE FROM schema_migrations;");
+        }
         if legacy == 1 {
             sql_exec(
                 &path,
@@ -200,19 +232,25 @@ fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
         assert_err_contains(MetaDb::open_readonly(&path, None), "outdated");
 
         let migrated = MetaDb::initialize(&path, None).unwrap();
-        assert_eq!(migrated.schema_version().unwrap(), 3);
+        assert_eq!(migrated.schema_version().unwrap(), 4);
         let versions: Vec<u32> = migrated
             .applied_migrations()
             .unwrap()
             .into_iter()
             .map(|m| m.version)
             .collect();
-        assert_eq!(versions, (legacy..=3).collect::<Vec<_>>());
+        assert_eq!(versions, (legacy..=4).collect::<Vec<_>>());
         assert_eq!(
             migrated.list_tree_entries("legacy", None).unwrap(),
             original
         );
         let id = &original[0].entity.as_ref().unwrap().id;
+        if legacy == 3 {
+            let entries = migrated.list_tree_entries("incoming", None).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].entity, original[0].entity);
+            assert!(migrated.delete_tree("incoming").unwrap());
+        }
         assert_eq!(
             migrated.list_entity_versions(id).unwrap()[0].blob_hash,
             hash
@@ -245,7 +283,7 @@ fn schema_v1_and_v2_migrate_to_v3_and_reject_outdated_reads() {
         .unwrap();
         assert_eq!(has_idx, 1);
         let seq:i64=conn.query_row("SELECT e.sync_seq+t.sync_seq+te.sync_seq FROM entities e JOIN tree_entries te ON e.id=te.entity_id JOIN trees t ON t.id=te.tree_id",[],|r|r.get(0)).unwrap();
-        assert_eq!(seq, 0);
+        assert_eq!(seq == 0, legacy < 3);
     }
 }
 
@@ -469,6 +507,15 @@ fn entities_meta_trees_versions_and_atomic_batch() {
         "metadata-only update must not append a version"
     );
     let hash2 = hash_of(b"entity v2 content");
+    create_group_entity(&db, "no-content");
+    for id in ["no-content", &symlink_entity.id] {
+        assert_err_contains(
+            db.replace_entity_blob(id, &hash2, 17, None),
+            "must not carry a blob_hash",
+        );
+        assert!(db.list_entity_versions(id).unwrap().is_empty());
+    }
+    assert!(db.get_blob(&hash2).unwrap().is_none());
     let (v2, version) = db
         .replace_entity_blob(&file.id, &hash2, 17, Some(&file_meta(0o600)))
         .unwrap();

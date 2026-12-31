@@ -140,10 +140,10 @@ pub enum Command {
 pub enum SyncCommand {
     /// Write a consistent JSONL snapshot to stdout.
     Export {
-        #[arg(long)]
+        #[arg(long, requires = "after_store_id")]
         after_seq: Option<i64>,
-        #[arg(long, value_delimiter = ',')]
-        trees: Vec<String>,
+        #[arg(long, requires = "after_seq")]
+        after_store_id: Option<String>,
     },
     /// Write relative paths for rsync --files-from.
     Plan {
@@ -161,14 +161,15 @@ pub enum SyncCommand {
         #[arg(long)]
         incoming_dir: PathBuf,
         #[arg(long)]
-        no_materialize: bool,
-        #[arg(long)]
-        print_export_seq: bool,
+        print_cursor: bool,
     },
 }
 
 #[derive(Debug, Subcommand)]
 pub enum TreeCommand {
+    Delete {
+        name: String,
+    },
     Create {
         name: String,
     },
@@ -304,9 +305,15 @@ pub fn run(cli: Cli) -> Result<()> {
         Command::Ingest => run_ingest(&config),
         Command::Watch => run_watch(&config),
         Command::Sync { command } => match command {
-            SyncCommand::Export { after_seq, trees } => {
-                crate::sync::export_sync(&config, after_seq, &trees, std::io::stdout().lock())
-            }
+            SyncCommand::Export {
+                after_seq,
+                after_store_id,
+            } => crate::sync::export_sync(
+                &config,
+                after_seq,
+                after_store_id.as_deref(),
+                std::io::stdout().lock(),
+            ),
             SyncCommand::Plan {
                 bundle,
                 incoming_dir,
@@ -315,12 +322,11 @@ pub fn run(cli: Cli) -> Result<()> {
             SyncCommand::Apply {
                 bundle,
                 incoming_dir,
-                no_materialize,
-                print_export_seq,
+                print_cursor,
             } => {
-                let seq = crate::sync::apply_sync(&config, &bundle, &incoming_dir, no_materialize)?;
-                if print_export_seq {
-                    println!("{seq}");
+                let (source, seq) = crate::sync::apply_sync(&config, &bundle, &incoming_dir)?;
+                if print_cursor {
+                    println!("{source} {seq}");
                 }
                 Ok(())
             }
@@ -572,6 +578,10 @@ fn run_tree(config: &AppConfig, command: TreeCommand) -> Result<()> {
     )?;
     let db = &store.db;
     match command {
+        TreeCommand::Delete { name } => {
+            db.delete_tree(&name)?;
+            crate::materialize::project(db, &store.blobs, Some([name].into()), false)?;
+        }
         TreeCommand::Create { name } => {
             let t = db.create_tree(&name)?;
             println!("created tree {} (id={})", t.name, t.id);

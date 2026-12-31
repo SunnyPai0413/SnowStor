@@ -442,6 +442,21 @@ fn materialize_and_gc_replace_projected_symlink_with_nonempty_directory() {
 }
 
 #[test]
+fn materialize_preserves_independent_file_at_tree_root() {
+    let env = Env::new();
+    env.db.create_tree("main").unwrap();
+    let root = env.data_root().join("views/main");
+    write_file(&root, b"private");
+    for args in [
+        &["materialize", "--dry-run"][..],
+        &["materialize", "--tree", "main"],
+    ] {
+        assert!(env.fail(args).contains("unmanaged"));
+        assert_eq!(fs::read(&root).unwrap(), b"private");
+    }
+}
+
+#[test]
 fn materialize_rejects_symlinked_views_and_tree_roots() {
     for root in ["views", "views/main"] {
         let env = Env::new();
@@ -507,6 +522,15 @@ fn materialize_all_cleans_deleted_trees_with_symlink_only_unlink() {
         b"outside sentinel"
     );
 
+    let independent = views.join("gone/private.txt");
+    write_file(&independent, b"keep me");
+    for args in [&["materialize", "--dry-run"][..], &["materialize"]] {
+        assert!(env.fail(args).contains("unmanaged"));
+        assert_eq!(fs::read(&independent).unwrap(), b"keep me");
+        assert!(is_symlink(&views.join("gone/sub")));
+    }
+    fs::remove_file(independent).unwrap();
+
     let all = env.ok(&["materialize"]);
     assert!(
         all.contains("materialize dry_run=false linked=0 unchanged=1 unlinked=2 dirs_created=0 dirs_removed=1 symlinks_updated=0"),
@@ -528,7 +552,7 @@ fn materialize_all_cleans_deleted_trees_with_symlink_only_unlink() {
 #[test]
 fn cli_tree_entity_ingest_and_export_smoke() {
     let env = Env::new();
-    assert!(env.ok(&["migrate"]).contains("schema_version: 3"));
+    assert!(env.ok(&["migrate"]).contains("schema_version: 4"));
     assert!(env
         .ok(&["tree", "create", "main"])
         .contains("created tree main"));

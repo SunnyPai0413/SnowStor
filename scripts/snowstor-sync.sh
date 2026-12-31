@@ -20,12 +20,17 @@ flock -n 9 || exit 0
 bundle="$STATE_FILE.jsonl"
 missing="$STATE_FILE.missing"
 incoming="$INCOMING_DIR/$PEER/blobs"
-after=0
+cursor_pattern='^[0-9a-f]{32} (0|[1-9][0-9]*)$'
 flag=
 if [[ -f $STATE_FILE.seq && ${FULL_SYNC:-0} != 1 ]]; then
-    after=$(<"$STATE_FILE.seq")
-    [[ $after =~ ^(0|[1-9][0-9]*)$ ]] || { echo "Invalid sync cursor" >&2; exit 1; }
-    flag="--after-seq $after"
+    cursor=$(<"$STATE_FILE.seq")
+    if [[ $cursor =~ $cursor_pattern ]]; then
+        # The exporter checks both values in its read transaction and falls
+        # back to a full snapshot before selecting any rows on mismatch.
+        flag="--after-store-id ${cursor% *} --after-seq ${cursor#* }"
+    else
+        echo "Missing peer identity or invalid cursor, requesting full sync" >&2
+    fi
 fi
 
 # Export to a remote file first. Only zstd writes to SSH, after snow has exited.
@@ -60,13 +65,13 @@ if [[ -s $missing ]]; then
 fi
 
 touch "$STATE_FILE.pending"
-seq=$(snow --config "$LOCAL_CONFIG" sync apply --bundle "$bundle" \
-    --incoming-dir "$incoming" --print-export-seq)
-[[ $seq =~ ^(0|[1-9][0-9]*)$ && $seq -ge $after ]] || {
-    echo "Invalid or regressed export sequence, check the peer and snapshot" >&2
+cursor=$(snow --config "$LOCAL_CONFIG" sync apply --bundle "$bundle" \
+    --incoming-dir "$incoming" --print-cursor)
+[[ $cursor =~ $cursor_pattern ]] || {
+    echo "Invalid cursor returned by apply" >&2
     exit 1
 }
-printf '%s\n' "$seq" > "$STATE_FILE.seq.tmp"
+printf '%s\n' "$cursor" > "$STATE_FILE.seq.tmp"
 mv -f -- "$STATE_FILE.seq.tmp" "$STATE_FILE.seq"
 rm -f -- "$STATE_FILE.pending"
 

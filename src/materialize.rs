@@ -9,9 +9,9 @@ use std::ffi::{OsStr, OsString};
 use std::io::ErrorKind;
 use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 
-use anyhow::{anyhow, bail, ensure, Result};
+use anyhow::{anyhow, bail, ensure, Context, Result};
 
-use crate::db::{MetaDb, TreeItem, TreePlan};
+use crate::db::{MetaDb, TreeItem};
 use crate::fs::{self as sfs, BlobStore};
 use crate::model::{validate_tree_name, validate_virtual_path, BlobHash};
 
@@ -67,85 +67,99 @@ pub fn materialize(
     }
 }
 
-/// 投影单棵目录树的主入口：
-/// 1. 校验树名合法且存在于 SQLite，一次性用单次 LEFT JOIN 读出整棵树的期望蓝图 `TreePlan`。
-/// 2. 校验 `views/` 与 `blobs/` 在同一块盘上（dry-run 且 `views/` 不存在时零写入）。
-/// 3. 调 `plan_tree` 完成全量 Blob 预检、冲突排查和差异计算。
-/// 4. 非 `dry_run` 时才调 `apply_tree` 按三阶段动盘落地。
-///
-/// 中途报错或断电状态：第 3 步预检失败零写入；第 4 步中途断电只影响可重建的 `views/`，重跑 `snow materialize` 即可自愈。
 pub fn materialize_tree(
     db: &MetaDb,
     store: &BlobStore,
     tree: &str,
     dry_run: bool,
 ) -> Result<MaterializeReport> {
-    validate_tree_name(tree)?;
     ensure!(
         db.get_tree_by_name(tree)?.is_some(),
         "tree not found: {tree}"
     );
-    let plan = db.load_tree_plan(tree, None)?;
-    let views_fd = ensure_views_root(store, dry_run)?;
-    let mut report = MaterializeReport {
-        dry_run,
-        ..Default::default()
-    };
-    let actions = plan_tree(
-        store,
-        plan,
-        &scan_tree_disk(views_fd.as_ref(), tree)?,
-        &mut report,
-    )?;
-    if !dry_run {
-        apply_tree(
-            store,
-            views_fd.as_ref().expect("views root exists").as_raw_fd(),
-            tree,
-            &actions,
-        )?;
-    }
-    Ok(report)
+    project(db, store, Some(BTreeSet::from([tree.to_owned()])), dry_run)
 }
 
-/// 投影全部目录树并顺手清理已删除树目录的主入口（GC 前置步骤也走这里）：
-/// 1. 查出 SQLite 里所有树，并对每个树名强制做单组件合法性校验（防坏库穿越出 `views/`）。
-/// 2. 校验 `views/` 与 `blobs/` 同盘。
-/// 3. 先把**每一棵活跃树**都走完 `plan_tree` 全量预检与规划（只要有任意一棵树缺 Blob 或撞冲突，直接停手一棵都不改）。
-/// 4. 非 `dry_run` 时逐棵执行 `apply_tree`，最后清理 `views/` 里数据库已不存在的旧树目录。
-///
-/// 中途报错或断电状态：所有预检失败零写入；清理若遇到权限等异常错误会直接向上抛错，阻止后续 GC 继续删盘。
 pub fn materialize_all(db: &MetaDb, store: &BlobStore, dry_run: bool) -> Result<MaterializeReport> {
-    let trees = db.list_trees()?;
-    for tree in &trees {
-        validate_tree_name(&tree.name)?;
-    }
-    let views_fd = ensure_views_root(store, dry_run)?;
+    project(db, store, None, dry_run)
+}
+
+/// 先预检整批，再落盘。全量投影还要检查磁盘上的旧树，同步只处理本批涉及的树。
+pub(crate) fn project(
+    db: &MetaDb,
+    store: &BlobStore,
+    selected: Option<BTreeSet<String>>,
+    dry_run: bool,
+) -> Result<MaterializeReport> {
     let mut report = MaterializeReport {
         dry_run,
         ..Default::default()
     };
-    // 必须在动任何一棵树的硬盘之前，先把所有活跃树的 Blob 和冲突全部预检完毕。
-    let mut planned = Vec::with_capacity(trees.len());
-    for tree in &trees {
-        let plan = db.load_tree_plan(&tree.name, None)?;
-        let actions = plan_tree(
-            store,
-            plan,
-            &scan_tree_disk(views_fd.as_ref(), &tree.name)?,
-            &mut report,
-        )?;
-        planned.push((tree.name.as_str(), actions));
+    if selected.as_ref().is_some_and(BTreeSet::is_empty) {
+        return Ok(report);
+    }
+    let views = ensure_views_root(store, dry_run)?;
+    let root = views.as_ref().map(AsRawFd::as_raw_fd);
+    let trees = match selected {
+        Some(names) => names,
+        None => {
+            let mut names: BTreeSet<_> = db.list_trees()?.into_iter().map(|t| t.name).collect();
+            if let Some(fd) = root {
+                for name in sfs::read_dir_names(fd)? {
+                    if let Ok(name) = name.into_string() {
+                        if validate_tree_name(&name).is_ok() {
+                            names.insert(name);
+                        }
+                    }
+                }
+            }
+            names
+        }
+    };
+    let mut planned = Vec::new();
+    let mut removed = Vec::new();
+    for tree in trees {
+        let active = db.get_tree_by_name(&tree)?.is_some();
+        let mut disk = BTreeMap::new();
+        let name = OsStr::new(&tree);
+        if let Some(fd) = root {
+            if let Some(st) = stat_or_none(fd, name)? {
+                if sfs::mode_is_symlink(&st) {
+                    ensure!(!active, "views/{tree} is a symlink (fail-closed)");
+                    report.unlinked += 1;
+                    removed.push((tree, false));
+                    continue;
+                }
+                ensure!(sfs::mode_is_dir(&st), "existing unmanaged entry at {tree}");
+                let dir = sfs::openat_dir_nofollow(fd, name)?;
+                walk_disk(dir.as_raw_fd(), "", &mut disk)?;
+                if !active {
+                    report.dirs_removed += 1;
+                    removed.push((tree.clone(), true));
+                }
+            } else if !active {
+                continue;
+            }
+        }
+        // 已删除的树按空目录规划，共用独立文件保护和自底向上的清理。
+        let expected = if active {
+            db.load_tree_plan(&tree, None)?.entries
+        } else {
+            BTreeMap::new()
+        };
+        let actions = plan_tree(store, expected, &disk, &mut report)
+            .with_context(|| format!("planning view {tree}"))?;
+        planned.push((tree, actions));
     }
     if !dry_run {
-        let views_raw = views_fd.as_ref().expect("views root exists").as_raw_fd();
-        for (tree_name, actions) in &planned {
-            apply_tree(store, views_raw, tree_name, actions)?;
+        let fd = root.expect("views root exists");
+        for (tree, actions) in planned {
+            apply_tree(store, fd, &tree, &actions)
+                .with_context(|| format!("applying view {tree}"))?;
         }
-    }
-    let active: BTreeSet<&str> = trees.iter().map(|t| t.name.as_str()).collect();
-    if let Some(views_fd) = views_fd.as_ref() {
-        cleanup_deleted_trees(views_fd.as_raw_fd(), &active, dry_run, &mut report)?;
+        for (tree, is_dir) in removed {
+            unlink_ignore_notfound(fd, OsStr::new(&tree), is_dir)?;
+        }
     }
     Ok(report)
 }
@@ -211,30 +225,6 @@ fn ensure_views_root(store: &BlobStore, dry_run: bool) -> Result<Option<OwnedFd>
     Ok(Some(views_fd))
 }
 
-fn scan_tree_disk(views_fd: Option<&OwnedFd>, tree: &str) -> Result<BTreeMap<String, DiskEntry>> {
-    let mut disk = BTreeMap::new();
-    let Some(views_fd) = views_fd else {
-        return Ok(disk);
-    };
-    let vfd = views_fd.as_raw_fd();
-    let name = OsStr::new(tree);
-    let Some(stat) = stat_or_none(vfd, name)? else {
-        return Ok(disk);
-    };
-    if sfs::mode_is_symlink(&stat) {
-        bail!("views/{tree} is a symlink (fail-closed)");
-    }
-    if !sfs::mode_is_dir(&stat) {
-        return Ok(disk);
-    } // non-symlink tree root is replaced on apply
-    let tree_fd = nofollow_ctx(
-        sfs::openat_dir_nofollow(vfd, name),
-        &format!("views/{tree}"),
-    )?;
-    walk_disk(tree_fd.as_raw_fd(), "", &mut disk)?;
-    Ok(disk)
-}
-
 fn walk_disk(dir_fd: RawFd, prefix: &str, disk: &mut BTreeMap<String, DiskEntry>) -> Result<()> {
     for name_os in sfs::read_dir_names(dir_fd)? {
         let Some(name) = name_os.to_str() else {
@@ -287,11 +277,10 @@ fn walk_disk(dir_fd: RawFd, prefix: &str, disk: &mut BTreeMap<String, DiskEntry>
 /// 中途报错或断电状态：全程零写入，报错时硬盘与数据库完全保持原样。
 fn plan_tree(
     store: &BlobStore,
-    plan: TreePlan,
+    expected: BTreeMap<String, TreeItem>,
     disk: &BTreeMap<String, DiskEntry>,
     report: &mut MaterializeReport,
 ) -> Result<Actions> {
-    let expected = plan.entries;
     // 在动硬盘前先查齐所有待投影的 Blob 及其 `(st_dev, st_ino)`，避免先删旧文件后才发现 Blob 缺失。
     let mut blobs: BTreeMap<BlobHash, (u64, u64)> = BTreeMap::new();
     for item in expected.values() {
@@ -548,68 +537,6 @@ fn temp_io_error(pfd: RawFd, temp: &OsStr, rel_path: &str, e: std::io::Error) ->
             anyhow!("failed to replace {rel_path}: {e}; failed to remove temporary link: {ce}")
         }
     }
-}
-
-/// 清理已经从 SQLite 删除的旧树视图：若是目录则不跟软链递归删除；若 `views/{deleted_tree}` 本身是软链，只删软链本身绝不追踪。
-fn cleanup_deleted_trees(
-    views_fd: RawFd,
-    active: &BTreeSet<&str>,
-    dry_run: bool,
-    report: &mut MaterializeReport,
-) -> Result<()> {
-    for entry in sfs::read_dir_names(views_fd)? {
-        let Some(name) = entry.to_str() else {
-            continue;
-        };
-        if validate_tree_name(name).is_err() || active.contains(name) {
-            continue;
-        }
-        let Some(stat) = stat_or_none(views_fd, &entry)? else {
-            continue;
-        };
-        if sfs::mode_is_dir(&stat) {
-            cleanup_dir_tree(views_fd, &entry, dry_run, report)?;
-        } else {
-            report.unlinked += 1;
-            if !dry_run {
-                unlink_ignore_notfound(views_fd, &entry, false)?;
-            }
-        }
-    }
-    Ok(())
-}
-
-fn cleanup_dir_tree(
-    parent_fd: RawFd,
-    dir_name: &OsStr,
-    dry_run: bool,
-    report: &mut MaterializeReport,
-) -> Result<()> {
-    let dir_fd = match sfs::openat_dir_nofollow(parent_fd, dir_name) {
-        Ok(fd) => fd,
-        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(e.into()),
-    };
-    let raw = dir_fd.as_raw_fd();
-    for child in sfs::read_dir_names(raw)? {
-        let Some(stat) = stat_or_none(raw, &child)? else {
-            continue;
-        };
-        if sfs::mode_is_dir(&stat) {
-            cleanup_dir_tree(raw, &child, dry_run, report)?;
-        } else {
-            report.unlinked += 1;
-            if !dry_run {
-                unlink_ignore_notfound(raw, &child, false)?;
-            }
-        }
-    }
-    report.dirs_removed += 1;
-    if !dry_run {
-        drop(dir_fd);
-        unlink_ignore_notfound(parent_fd, dir_name, true)?;
-    }
-    Ok(())
 }
 
 fn is_managed_entry(entry: &DiskEntry, store_dev: u64) -> bool {

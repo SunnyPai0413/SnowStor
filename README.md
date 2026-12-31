@@ -71,7 +71,7 @@ Rust 核心只做内容寻址和 SQLite 账本，不塞 FFmpeg、OCR/ASR、LLM S
 
 ### 2. 多节点同步与客户端投递
 
-- [x] 双向定时拉取，远端放锁后传输元数据，rsync 按缺失清单续传 Blob。日常同步无需停掉 `snow watch`。首次部署见 [双节点操作手册](docs/SYNC.md)。
+- [x] Schema v4 支持双向定时拉取，覆盖未挂载实体、历史、关系、AI、向量及业务删除。远端放锁后传输元数据，rsync 按缺失清单续传 Blob。日常同步无需停掉 `snow watch`。升级与首次部署见 [双节点操作手册](docs/SYNC.md)。
 - [ ] 客户端用 Syncthing 单向发到最近节点（Send-Only -> Receive-Only），只往 `inbox`（服务端 `/srv/incoming/<device>/`）写；`snow watch` 走只读 `mirror` 模式不删源，客户端删旧文件时自动腾出服务端空间
 
 ### 3. 外部特征提取与 AI 整理

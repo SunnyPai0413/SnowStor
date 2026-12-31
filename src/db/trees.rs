@@ -1,19 +1,19 @@
 //! 目录树、树挂载拓扑校验、共享投影/导出蓝图 `TreePlan` 与实体关系 DAG 判环。
 //! - 管什么：管理多棵虚拟目录树和实体父子关系，并统一用单次 `LEFT JOIN` 产出给 `materialize` 和 `export` 共用的 `TreePlan`。
-//! - 会改哪里：只读写 SQLite 的 `trees`/`tree_entries`/`entity_relations` 表（摘除引用时顺带刷新 `entities.detached_at`）。
+//! - 会改哪里：读写树、挂载、关系和删除墓碑，摘除引用时刷新 `entities.detached_at`。
 //! - 绝不会碰什么：不直接碰硬盘；写库和读库双向拦住非法树名、悬空外键和“文件/软链下面挂子节点”的坏拓扑。
-use std::collections::{btree_map::Entry, BTreeMap};
+use std::collections::BTreeMap;
 
 use anyhow::{anyhow, bail, Result};
-use chrono::Utc;
+use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 
 use super::{
-    decode_entity_row, entity_exists_conn, format_ts, next_sync_seq_tx, now_rfc3339, parse_ts,
-    query_all, touch_entity_detached_tx, MetaDb,
+    business, decode_entity_row, entity_exists_conn, format_ts, next_sync_seq_tx, now_rfc3339,
+    parse_ts, query_all, query_opt, timestamp, touch_entity_detached_tx, MetaDb,
 };
 use crate::model::{
-    validate_tree_name, validate_virtual_path, BlobHash, EntityKind, EntityMeta, EntityRecord,
+    validate_tree_name, validate_virtual_path, BlobHash, EntityKind, EntityMeta,
     EntityRelationRecord, ResolvedTreeEntry, TreeEntryRecord, TreeRecord,
 };
 
@@ -31,28 +31,34 @@ pub struct TreePlan {
     pub entries: BTreeMap<String, TreeItem>,
 }
 
-type RawTree = (i64, String, String);
-type RawJoined = (i64, String, Option<String>, String, Option<EntityRecord>);
-
-fn select_tree(row: &Row<'_>) -> rusqlite::Result<RawTree> {
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-}
-
-fn parse_tree((id, name, created_at): RawTree) -> Result<TreeRecord> {
+fn select_tree(row: &Row<'_>) -> Result<TreeRecord> {
+    let name: String = row.get(1)?;
     validate_tree_name(&name)?;
     Ok(TreeRecord {
-        id,
+        id: row.get(0)?,
         name,
-        created_at: parse_ts(&created_at)?,
+        created_at: timestamp(row, 2)?,
     })
 }
 
-fn select_joined(row: &Row<'_>) -> rusqlite::Result<RawJoined> {
-    let entity = match row.get::<_, Option<String>>(4)? {
-        Some(_) => Some(decode_entity_row(row, 4)?),
+fn select_joined(row: &Row<'_>) -> Result<ResolvedTreeEntry> {
+    let virtual_path: String = row.get(1)?;
+    validate_virtual_path(&virtual_path)?;
+    let entity = match row.get::<_, Option<String>>(2)? {
         None => None,
+        Some(id) => {
+            if row.get_ref(4)? == rusqlite::types::ValueRef::Null {
+                bail!("invalid database data: tree entry {virtual_path:?} references missing entity {id}");
+            }
+            Some(decode_entity_row(row, 4)?)
+        }
     };
-    Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, entity))
+    Ok(ResolvedTreeEntry {
+        tree_id: row.get(0)?,
+        virtual_path,
+        entity,
+        updated_at: timestamp(row, 3)?,
+    })
 }
 
 pub(super) fn find_tree_id(conn: &Connection, name: &str) -> Result<Option<i64>> {
@@ -63,36 +69,71 @@ pub(super) fn find_tree_id(conn: &Connection, name: &str) -> Result<Option<i64>>
         .optional()?)
 }
 
-fn tree_id_or_err(conn: &Connection, name: &str) -> Result<i64> {
+pub(super) fn tree_id_or_err(conn: &Connection, name: &str) -> Result<i64> {
     validate_tree_name(name)?;
     find_tree_id(conn, name)?.ok_or_else(|| anyhow!("not found: tree {name}"))
 }
 
-fn entry_entity_conn(
-    conn: &Connection,
-    tree_id: i64,
-    virtual_path: &str,
-) -> Result<Option<Option<String>>> {
-    let sql = "SELECT entity_id FROM tree_entries WHERE tree_id = ?1 AND virtual_path = ?2";
+pub(super) struct Mount {
+    pub id: Option<String>,
+    pub at: DateTime<Utc>,
+    pub kind: Option<EntityKind>,
+}
+
+impl Mount {
+    pub fn is_leaf(&self) -> bool {
+        matches!(self.kind, Some(EntityKind::File | EntityKind::Symlink))
+    }
+}
+
+pub(super) fn mounted(conn: &Connection, tree: i64, path: &str) -> Result<Option<Mount>> {
+    query_opt(
+        conn,
+        "SELECT te.entity_id, te.updated_at, e.kind FROM tree_entries te
+         LEFT JOIN entities e ON e.id=te.entity_id WHERE te.tree_id=?1 AND te.virtual_path=?2",
+        params![tree, path],
+        |r| {
+            let id: Option<String> = r.get(0)?;
+            let kind: Option<String> = r.get(2)?;
+            if let (Some(id), None) = (&id, &kind) {
+                bail!("invalid database data: tree entry {path:?} references missing entity {id}");
+            }
+            Ok(Mount {
+                id,
+                at: timestamp(r, 1)?,
+                kind: kind.map(|k| k.parse()).transpose()?,
+            })
+        },
+    )
+}
+
+pub(super) fn has_children(conn: &Connection, tree: i64, path: &str) -> Result<bool> {
     Ok(conn
-        .query_row(sql, params![tree_id, virtual_path], |r| r.get(0))
-        .optional()?)
+        .prepare_cached(
+            "SELECT 1 FROM tree_entries WHERE tree_id=?1 AND virtual_path>=?2 AND virtual_path<?3",
+        )?
+        .exists(params![tree, format!("{path}/"), format!("{path}0")])?)
+}
+
+pub(super) fn detach(
+    tx: &Transaction<'_>,
+    tree: i64,
+    path: &str,
+    id: Option<&str>,
+    now: &str,
+) -> Result<()> {
+    tx.execute(
+        "DELETE FROM tree_entries WHERE tree_id=?1 AND virtual_path=?2",
+        params![tree, path],
+    )?;
+    if let Some(id) = id {
+        touch_entity_detached_tx(tx, id, now)?;
+    }
+    Ok(())
 }
 
 pub(super) fn strict_ancestors(path: &str) -> impl Iterator<Item = &str> + '_ {
     path.match_indices('/').map(move |(i, _)| &path[..i])
-}
-
-fn has_child(entries: &BTreeMap<String, TreeItem>, path: &str) -> bool {
-    let prefix = format!("{path}/");
-    entries
-        .range(prefix.clone()..)
-        .next()
-        .is_some_and(|(k, _)| k.starts_with(&prefix))
-}
-
-pub(crate) fn resolve_tree_id_tx(tx: &Transaction<'_>, tree_name: &str) -> Result<i64> {
-    tree_id_or_err(tx, tree_name)
 }
 
 /// 事务内挂载/覆盖单个树条目的核心入口（写库拓扑门禁）：
@@ -111,45 +152,16 @@ pub(crate) fn set_tree_entry_tx(
 ) -> Result<()> {
     validate_virtual_path(virtual_path)?;
     for ancestor in strict_ancestors(virtual_path) {
-        let mounted: Option<(Option<String>, Option<String>)> = tx
-            .query_row(
-                "SELECT te.entity_id, e.kind FROM tree_entries te
-             LEFT JOIN entities e ON e.id = te.entity_id
-             WHERE te.tree_id = ?1 AND te.virtual_path = ?2",
-                params![tree_id, ancestor],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .optional()?;
-        match mounted {
-            None | Some((None, _)) => {}
-            Some((Some(_), Some(k))) if k == "group" => {}
-            Some((Some(id), Some(k))) => bail!(
-                "invalid tree topology: ancestor {ancestor:?} is {k} entity {id}, not a directory"
-            ),
-            Some((Some(id), None)) => {
-                bail!("invalid database data: ancestor {ancestor:?} references missing entity {id}")
-            }
+        if mounted(tx, tree_id, ancestor)?.is_some_and(|m| m.is_leaf()) {
+            bail!("invalid tree topology: ancestor {ancestor:?} is not a directory");
         }
     }
-    if matches!(kind, Some(EntityKind::File | EntityKind::Symlink)) {
-        let (lower, upper) = (format!("{virtual_path}/"), format!("{virtual_path}0"));
-        let has_children: i64 = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM tree_entries WHERE tree_id = ?1 AND virtual_path >= ?2 AND virtual_path < ?3)",
-            params![tree_id, lower, upper], |r| r.get(0),
-        )?;
-        if has_children != 0 {
-            bail!("invalid tree topology: non-directory {virtual_path:?} has child entries");
-        }
+    if matches!(kind, Some(EntityKind::File | EntityKind::Symlink))
+        && has_children(tx, tree_id, virtual_path)?
+    {
+        bail!("invalid tree topology: non-directory {virtual_path:?} has child entries");
     }
-    write_entry_tx(
-        tx,
-        tree_id,
-        virtual_path,
-        entity_id,
-        now,
-        next_sync_seq_tx(tx)?,
-        now,
-    )
+    write_entry_tx(tx, tree_id, virtual_path, entity_id, now, now)
 }
 
 // 本地操作和已裁决的远程挂载共用。挂载时间来自原节点，摘除时间由本机决定。
@@ -159,52 +171,62 @@ pub(super) fn write_entry_tx(
     virtual_path: &str,
     entity_id: Option<&str>,
     updated_at: &str,
-    seq: i64,
     now: &str,
 ) -> Result<()> {
-    if let Some(Some(old_id)) = entry_entity_conn(tx, tree_id, virtual_path)? {
-        if Some(old_id.as_str()) != entity_id {
-            touch_entity_detached_tx(tx, &old_id, now)?;
-        }
-    }
+    tx.execute(
+        "UPDATE entities SET detached_at=?1 WHERE id IS NOT ?2 AND id=(
+         SELECT entity_id FROM tree_entries WHERE tree_id=?3 AND virtual_path=?4)",
+        params![now, entity_id, tree_id, virtual_path],
+    )?;
     tx.execute(
         "INSERT INTO tree_entries (tree_id, virtual_path, entity_id, updated_at, sync_seq)
          VALUES (?1, ?2, ?3, ?4, ?5)
          ON CONFLICT(tree_id, virtual_path) DO UPDATE SET
              entity_id = excluded.entity_id, updated_at = excluded.updated_at, sync_seq = excluded.sync_seq",
-        params![tree_id, virtual_path, entity_id, updated_at, seq],
+        params![tree_id, virtual_path, entity_id, updated_at, next_sync_seq_tx(tx)?],
     )?;
     Ok(())
 }
 
-pub(super) fn merge_tombstone_tx(
-    tx: &Transaction<'_>,
-    tree: &str,
-    path: &str,
-    deleted: &str,
-    source: &str,
-) -> Result<()> {
+pub(super) fn merge_tombstone_tx(tx: &Transaction<'_>, t: &crate::sync::Tombstone) -> Result<()> {
+    let deleted = format_ts(t.deleted_at);
     let current: Option<(String, String)> = tx.query_row(
         "SELECT deleted_at, source_store_id FROM recyclebin WHERE tree_name=?1 AND virtual_path=?2",
-        params![tree, path], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
+        params![t.tree_name,t.virtual_path], |r| Ok((r.get(0)?,r.get(1)?))).optional()?;
     if let Some((ts, id)) = current {
-        if (ts.as_str(), id.as_str()) >= (deleted, source) {
+        if (ts, id) >= (deleted.clone(), t.source_store_id.clone()) {
             return Ok(());
         }
     }
-    tx.execute("INSERT INTO recyclebin(tree_name,virtual_path,deleted_at,source_store_id,sync_seq)
-        VALUES (?1,?2,?3,?4,?5) ON CONFLICT(tree_name,virtual_path) DO UPDATE SET
-        deleted_at=excluded.deleted_at, source_store_id=excluded.source_store_id, sync_seq=excluded.sync_seq",
-        params![tree,path,deleted,source,next_sync_seq_tx(tx)?])?;
+    tx.execute(
+        "INSERT INTO recyclebin(tree_name,virtual_path,deleted_at,source_store_id,sync_seq,removed_id,removed_version,removed_hash)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(tree_name,virtual_path) DO UPDATE SET
+         deleted_at=excluded.deleted_at,source_store_id=excluded.source_store_id,sync_seq=excluded.sync_seq,
+         removed_id=excluded.removed_id,removed_version=excluded.removed_version,removed_hash=excluded.removed_hash",
+        params![t.tree_name,t.virtual_path,deleted,t.source_store_id,next_sync_seq_tx(tx)?,t.removed_id,t.removed_version,t.removed_hash])?;
     Ok(())
 }
 
 fn record_removal_tx(tx: &Transaction<'_>, tree: &str, path: &str, now: &str) -> Result<()> {
-    // 只有独立使用、未绑定数据盘的 MetaDb 可能没有 store_id。
     let source: String = tx.query_row(
         "SELECT COALESCE((SELECT value FROM store_meta WHERE key='store_id'), lower(hex(zeroblob(16))))",
         [], |r| r.get(0))?;
-    merge_tombstone_tx(tx, tree, path, now, &source)
+    let (removed_id,removed_version,removed_hash)=tx.query_row(
+        "SELECT e.id,(SELECT MAX(version) FROM entity_versions WHERE entity_id=e.id),e.blob_hash
+         FROM tree_entries te JOIN trees t ON t.id=te.tree_id LEFT JOIN entities e ON e.id=te.entity_id
+         WHERE t.name=?1 AND te.virtual_path=?2", params![tree,path],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    merge_tombstone_tx(
+        tx,
+        &crate::sync::Tombstone {
+            tree_name: tree.into(),
+            virtual_path: path.into(),
+            deleted_at: parse_ts(now)?,
+            source_store_id: source,
+            removed_id,
+            removed_version,
+            removed_hash,
+        },
+    )
 }
 
 impl MetaDb {
@@ -231,26 +253,23 @@ impl MetaDb {
     pub fn get_tree_by_name(&self, name: &str) -> Result<Option<TreeRecord>> {
         validate_tree_name(name)?;
         self.with_conn(|conn| {
-            let raw: Option<RawTree> = conn
-                .query_row(
-                    "SELECT id, name, created_at FROM trees WHERE name = ?1",
-                    params![name],
-                    select_tree,
-                )
-                .optional()?;
-            raw.map(parse_tree).transpose()
+            query_opt(
+                conn,
+                "SELECT id, name, created_at FROM trees WHERE name=?1",
+                [name],
+                select_tree,
+            )
         })
     }
 
     pub fn list_trees(&self) -> Result<Vec<TreeRecord>> {
         self.with_conn(|conn| {
-            let rows = query_all(
+            query_all(
                 conn,
                 "SELECT id, name, created_at FROM trees ORDER BY name",
                 [],
                 select_tree,
-            )?;
-            rows.into_iter().map(parse_tree).collect()
+            )
         })
     }
 
@@ -260,8 +279,9 @@ impl MetaDb {
         let now = now_rfc3339();
         self.with_tx(|tx| {
             let Some(tree_id) = find_tree_id(tx, name)? else { return Ok(false); };
+            business::record_delete(tx,"tree",name,"",vec![])?;
             let paths: Vec<String> = query_all(tx, "SELECT virtual_path FROM tree_entries WHERE tree_id=?1",
-                [tree_id], |r| r.get(0))?;
+                [tree_id], |r| Ok(r.get(0)?))?;
             for path in paths {
                 record_removal_tx(tx, name, &path, &now)?;
             }
@@ -281,24 +301,15 @@ impl MetaDb {
         let now = Utc::now();
         let now_text = format_ts(now);
         self.with_tx(move |tx| {
-            let tree_id = resolve_tree_id_tx(tx, tree_name)?;
-            let kind = match entity_id {
-                None => None,
-                Some(id) => {
-                    let raw: Option<String> = tx
-                        .query_row(
-                            "SELECT kind FROM entities WHERE id = ?1",
-                            params![id],
-                            |r| r.get(0),
-                        )
-                        .optional()?;
-                    let text = raw.ok_or_else(|| anyhow!("not found: entity {id}"))?;
-                    Some(
-                        text.parse::<EntityKind>()
-                            .map_err(|err| anyhow!("invalid database data: {err}"))?,
-                    )
-                }
-            };
+            let tree_id = tree_id_or_err(tx, tree_name)?;
+            let kind = entity_id
+                .map(|id| {
+                    query_opt(tx, "SELECT kind FROM entities WHERE id=?1", [id], |r| {
+                        r.get_ref(0)?.as_str()?.parse::<EntityKind>()
+                    })?
+                    .ok_or_else(|| anyhow!("not found: entity {id}"))
+                })
+                .transpose()?;
             set_tree_entry_tx(tx, tree_id, virtual_path, entity_id, kind, &now_text)?;
             Ok(TreeEntryRecord {
                 tree_id,
@@ -317,18 +328,12 @@ impl MetaDb {
             let Some(tree_id) = find_tree_id(tx, tree_name)? else {
                 return Ok(false);
             };
-            let previous = entry_entity_conn(tx, tree_id, virtual_path)?;
-            let deleted = tx.execute(
-                "DELETE FROM tree_entries WHERE tree_id = ?1 AND virtual_path = ?2",
-                params![tree_id, virtual_path],
-            )?;
-            if deleted > 0 {
-                record_removal_tx(tx, tree_name, virtual_path, &now)?;
-            }
-            if let Some(Some(old_id)) = previous {
-                touch_entity_detached_tx(tx, &old_id, &now)?;
-            }
-            Ok(deleted > 0)
+            let Some(old) = mounted(tx, tree_id, virtual_path)? else {
+                return Ok(false);
+            };
+            record_removal_tx(tx, tree_name, virtual_path, &now)?;
+            detach(tx, tree_id, virtual_path, old.id.as_deref(), &now)?;
+            Ok(true)
         })
     }
 
@@ -351,30 +356,17 @@ impl MetaDb {
                                e.id, e.kind, e.blob_hash, e.meta_json, e.created_at, e.updated_at
                         FROM tree_entries te LEFT JOIN entities e ON e.id = te.entity_id
                         WHERE te.tree_id = ?1";
-            let rows = match prefix {
-                None => query_all(conn, &format!("{base} ORDER BY te.virtual_path"), params![tree_id], select_joined)?,
+            match prefix {
+                None => query_all(conn, &format!("{base} ORDER BY te.virtual_path"), params![tree_id], select_joined),
                 Some(path) => {
                     let (lower, upper) = (format!("{path}/"), format!("{path}0"));
                     query_all(
                         conn,
                         &format!("{base} AND (te.virtual_path = ?2 OR (te.virtual_path >= ?3 AND te.virtual_path < ?4)) ORDER BY te.virtual_path"),
                         params![tree_id, path, lower, upper], select_joined,
-                    )?
+                    )
                 }
-            };
-            let mut out = Vec::with_capacity(rows.len());
-            for (row_tree_id, virtual_path, entry_entity_id, updated_at, entity) in rows {
-                validate_virtual_path(&virtual_path)?;
-                if let Some(expected) = &entry_entity_id {
-                    if entity.is_none() {
-                        bail!("invalid database data: tree entry {virtual_path:?} references missing entity {expected}");
-                    }
-                } else if entity.is_some() {
-                    bail!("invalid database data: tree entry {virtual_path:?} has entity without entity_id");
-                }
-                out.push(ResolvedTreeEntry { tree_id: row_tree_id, virtual_path, entity, updated_at: parse_ts(&updated_at)? });
             }
-            Ok(out)
         })
     }
 
@@ -392,7 +384,6 @@ impl MetaDb {
         prefix: Option<&str>,
         mut on_non_file: impl FnMut(&str, &EntityMeta),
     ) -> Result<TreePlan> {
-        validate_tree_name(tree_name)?;
         let mut entries = BTreeMap::new();
         for entry in self.list_tree_entries(tree_name, prefix)? {
             let path = entry.virtual_path;
@@ -401,7 +392,7 @@ impl MetaDb {
                     on_non_file(&path, &entity.meta);
                 }
             }
-            let mut item = match entry.entity {
+            let item = match entry.entity {
                 None => TreeItem::EmptyDir,
                 Some(entity) => match entity.kind {
                     EntityKind::Group => TreeItem::Dir,
@@ -418,36 +409,19 @@ impl MetaDb {
                         entity
                             .meta
                             .symlink_target
-                            .filter(|t| !t.is_empty())
-                            .ok_or_else(|| {
-                                anyhow!(
-                                    "invalid database data: symlink entity {} has empty target",
-                                    entity.id
-                                )
-                            })?,
+                            .expect("validated symlink target"),
                     ),
                 },
             };
+            // SQL 按路径排序，父路径总在子项前出现。
             for ancestor in strict_ancestors(&path) {
-                match entries.entry(ancestor.to_string()) {
-                    Entry::Vacant(slot) => {
-                        slot.insert(TreeItem::Dir);
-                    }
-                    Entry::Occupied(mut slot) => {
-                        if !matches!(slot.get(), TreeItem::Dir | TreeItem::EmptyDir) {
-                            bail!("invalid database data: {path:?} has non-directory ancestor {ancestor:?}");
-                        }
-                        if matches!(slot.get(), TreeItem::EmptyDir) {
-                            slot.insert(TreeItem::Dir);
-                        }
-                    }
-                }
-            }
-            if has_child(&entries, &path) {
-                match item {
-                    TreeItem::EmptyDir => item = TreeItem::Dir,
-                    TreeItem::Dir => {}
-                    _ => bail!("invalid database data: non-directory {path:?} has child entries"),
+                let parent = entries.entry(ancestor.to_owned()).or_insert(TreeItem::Dir);
+                match parent {
+                    TreeItem::Dir => (),
+                    TreeItem::EmptyDir => *parent = TreeItem::Dir,
+                    _ => bail!(
+                        "invalid database data: {path:?} has non-directory ancestor {ancestor:?}"
+                    ),
                 }
             }
             entries.insert(path, item);
@@ -474,36 +448,28 @@ impl MetaDb {
         self.with_tx(|tx| {
             if !entity_exists_conn(tx, parent_id)? { bail!("not found: entity {parent_id}"); }
             if !entity_exists_conn(tx, child_id)? { bail!("not found: entity {child_id}"); }
-            let reaches: i64 = tx.query_row(
-                "WITH RECURSIVE reachable(id) AS (
-                     SELECT ?1 UNION
-                     SELECT r.child_id FROM entity_relations r JOIN reachable ON r.parent_id = reachable.id
-                 )
-                 SELECT EXISTS(SELECT 1 FROM reachable WHERE id = ?2)",
-                params![child_id, parent_id], |r| r.get(0),
-            )?;
-            if reaches != 0 { bail!("entity relation cycle detected: {parent_id} -> {child_id}"); }
+            if business::would_cycle(tx,parent_id,child_id,false)? {
+                bail!("entity relation cycle detected: {parent_id} -> {child_id}");
+            }
             tx.execute(
-                "INSERT INTO entity_relations (parent_id, child_id, rel_name) VALUES (?1, ?2, ?3)
-                 ON CONFLICT(parent_id, child_id) DO UPDATE SET rel_name = excluded.rel_name",
-                params![parent_id, child_id, rel_name],
+                "INSERT INTO entity_relations (parent_id, child_id, rel_name, updated_at, sync_seq) VALUES (?1, ?2, ?3,?4,?5)
+                 ON CONFLICT(parent_id, child_id) DO UPDATE SET rel_name = excluded.rel_name,
+                 updated_at=excluded.updated_at,sync_seq=excluded.sync_seq,active=1",
+                params![parent_id, child_id, rel_name,now_rfc3339(),next_sync_seq_tx(tx)?],
             )?;
             Ok(EntityRelationRecord { parent_id: parent_id.to_string(), child_id: child_id.to_string(), rel_name: rel_name.to_string() })
         })
     }
 
     pub fn remove_relation(&self, parent_id: &str, child_id: &str) -> Result<bool> {
-        let now = now_rfc3339();
         self.with_tx(|tx| {
-            let deleted = tx.execute(
-                "DELETE FROM entity_relations WHERE parent_id = ?1 AND child_id = ?2",
-                params![parent_id, child_id],
-            )?;
-            if deleted > 0 {
-                touch_entity_detached_tx(tx, parent_id, &now)?;
-                touch_entity_detached_tx(tx, child_id, &now)?;
-            }
-            Ok(deleted > 0)
+            let Some(r) = business::edge(tx, parent_id, child_id)? else {
+                return Ok(false);
+            };
+            let mut seen = vec![business::fingerprint(&r.data())];
+            seen.extend(r.peer_label);
+            business::record_delete(tx, "relation", parent_id, child_id, seen)?;
+            business::unlink(tx, parent_id, child_id)
         })
     }
 
@@ -512,7 +478,7 @@ impl MetaDb {
             query_all(
                 conn,
                 "SELECT parent_id, child_id, rel_name FROM entity_relations
-                 WHERE parent_id = ?1 OR child_id = ?1 ORDER BY parent_id, child_id",
+                 WHERE active=1 AND (parent_id = ?1 OR child_id = ?1) ORDER BY parent_id, child_id",
                 params![entity_id],
                 |r| {
                     Ok(EntityRelationRecord {

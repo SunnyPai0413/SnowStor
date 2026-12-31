@@ -1,6 +1,6 @@
 //! AI 文字语义（FTS5 全文搜索）、外部向量存储与纯 Rust 精确余弦 Top-K 检索。
 //! - 管什么：存 AI 生成的描述/标签和外部导入的归一化 f32 向量，提供全文搜索和 Top-K 相似度排序。
-//! - 会改哪里：只读写 SQLite 的 `ai_semantics`、`ai_semantics_fts`、`ai_semantics_embeddings` 表，不碰业务硬盘文件。
+//! - 会改哪里：读写 SQLite 语义、FTS 和向量表，更新实体同步序号及清除墓碑。
 //! - 绝不会碰什么：不内置假向量生成器，也不动态加载任何外部 `.so` 插件，为下一阶段对接独立外部向量库留好干净数据接口。
 use std::cmp::{Ordering, Reverse};
 use std::collections::BinaryHeap;
@@ -10,7 +10,7 @@ use chrono::Utc;
 use rusqlite::{params, Connection, Row};
 
 use super::{
-    decode_entity_row, entity_exists_conn, format_ts, parse_ts, query_all, query_opt, MetaDb,
+    decode_entity_row, entity_exists_conn, format_ts, query_all, query_opt, timestamp, MetaDb,
 };
 use crate::model::{
     clamp_search_limit, AiSemanticEmbeddingRecord, AiSemanticInput, AiSemanticRecord,
@@ -123,40 +123,18 @@ pub fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32> {
 
 // --- AI 文本语义与 FTS5 全文检索 ---
 
-type RawSemantic = (
-    String,
-    Option<String>,
-    Option<String>,
-    String,
-    Option<String>,
-    String,
-);
-
-fn select_semantic(row: &Row<'_>) -> rusqlite::Result<RawSemantic> {
-    Ok((
-        row.get(0)?,
-        row.get(1)?,
-        row.get(2)?,
-        row.get(3)?,
-        row.get(4)?,
-        row.get(5)?,
-    ))
-}
-
-fn semantic_from_raw(
-    (entity_id, description, tags_json, status, model, updated_at): RawSemantic,
-) -> Result<AiSemanticRecord> {
+fn select_semantic(row: &Row<'_>) -> Result<AiSemanticRecord> {
     Ok(AiSemanticRecord {
-        entity_id,
-        description,
-        tags_json,
-        status: status.parse()?,
-        model,
-        updated_at: parse_ts(&updated_at)?,
+        entity_id: row.get(0)?,
+        description: row.get(1)?,
+        tags_json: row.get(2)?,
+        status: row.get_ref(3)?.as_str()?.parse()?,
+        model: row.get(4)?,
+        updated_at: timestamp(row, 5)?,
     })
 }
 
-fn validate_tags_json(tags_json: Option<&str>) -> Result<()> {
+pub(crate) fn validate_tags_json(tags_json: Option<&str>) -> Result<()> {
     let Some(raw) = tags_json else { return Ok(()) };
     let value: serde_json::Value = serde_json::from_str(raw)
         .map_err(|err| anyhow!("invalid tags_json: must be valid JSON: {err}"))?;
@@ -164,18 +142,14 @@ fn validate_tags_json(tags_json: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-fn get_ai_semantics_conn(conn: &Connection, entity_id: &str) -> Result<Option<AiSemanticRecord>> {
-    query_opt(
-        conn,
-        SELECT_SEMANTIC_SQL,
-        params![entity_id],
-        select_semantic,
-    )?
-    .map(semantic_from_raw)
-    .transpose()
+pub(super) fn get_ai_semantics_conn(
+    conn: &Connection,
+    entity_id: &str,
+) -> Result<Option<AiSemanticRecord>> {
+    query_opt(conn, SELECT_SEMANTIC_SQL, [entity_id], select_semantic)
 }
 
-fn upsert_semantic_conn(conn: &Connection, record: &AiSemanticRecord, now: &str) -> Result<()> {
+pub(super) fn upsert_semantic_conn(conn: &Connection, record: &AiSemanticRecord) -> Result<()> {
     conn.execute(
         UPSERT_SEMANTIC_SQL,
         params![
@@ -184,7 +158,49 @@ fn upsert_semantic_conn(conn: &Connection, record: &AiSemanticRecord, now: &str)
             record.tags_json,
             record.status.as_str(),
             record.model,
-            now
+            format_ts(record.updated_at)
+        ],
+    )?;
+    Ok(())
+}
+
+fn save_semantic(
+    tx: &rusqlite::Transaction<'_>,
+    input: AiSemanticInput,
+) -> Result<AiSemanticRecord> {
+    validate_tags_json(input.tags_json.as_deref())?;
+    ensure!(
+        entity_exists_conn(tx, &input.entity_id)?,
+        "not found: entity {}",
+        input.entity_id
+    );
+    let record = AiSemanticRecord {
+        entity_id: input.entity_id,
+        description: input.description,
+        tags_json: input.tags_json,
+        status: input.status,
+        model: input.model,
+        updated_at: Utc::now(),
+    };
+    upsert_semantic_conn(tx, &record)?;
+    super::mark_entity_tx(tx, &record.entity_id)?;
+    Ok(record)
+}
+
+pub(super) fn upsert_embedding_conn(
+    conn: &Connection,
+    v: &AiSemanticEmbeddingRecord,
+) -> Result<()> {
+    conn.execute(
+        "INSERT INTO ai_semantics_embeddings(entity_id,model,dim,embedding_f32,updated_at)
+         VALUES (?1,?2,?3,?4,?5) ON CONFLICT(entity_id) DO UPDATE SET model=excluded.model,
+         dim=excluded.dim,embedding_f32=excluded.embedding_f32,updated_at=excluded.updated_at",
+        params![
+            v.entity_id,
+            v.model,
+            v.dim,
+            encode_embedding_f32_le(&v.embedding)?,
+            format_ts(v.updated_at)
         ],
     )?;
     Ok(())
@@ -206,26 +222,7 @@ impl MetaDb {
     }
 
     pub fn upsert_ai_semantics(&self, input: AiSemanticInput) -> Result<AiSemanticRecord> {
-        validate_tags_json(input.tags_json.as_deref())?;
-        let now = Utc::now();
-        let now_s = format_ts(now);
-        let record = AiSemanticRecord {
-            entity_id: input.entity_id,
-            description: input.description,
-            tags_json: input.tags_json,
-            status: input.status,
-            model: input.model,
-            updated_at: now,
-        };
-        self.with_tx(|tx| {
-            ensure!(
-                entity_exists_conn(tx, &record.entity_id)?,
-                "not found: entity {}",
-                record.entity_id
-            );
-            upsert_semantic_conn(tx, &record, &now_s)
-        })?;
-        Ok(record)
+        self.with_tx(|tx| save_semantic(tx, input))
     }
 
     pub fn patch_ai_semantics(
@@ -236,29 +233,20 @@ impl MetaDb {
         status: Option<AiSemanticStatus>,
         model: Option<String>,
     ) -> Result<AiSemanticRecord> {
-        validate_tags_json(tags_json.as_deref())?;
-        let now = Utc::now();
-        let now_s = format_ts(now);
         self.with_tx(|tx| {
-            ensure!(
-                entity_exists_conn(tx, entity_id)?,
-                "not found: entity {entity_id}"
-            );
             let old = get_ai_semantics_conn(tx, entity_id)?;
-            let record = AiSemanticRecord {
-                entity_id: entity_id.to_string(),
-                description: description
-                    .or_else(|| old.as_ref().and_then(|r| r.description.clone())),
-                tags_json: tags_json.or_else(|| old.as_ref().and_then(|r| r.tags_json.clone())),
-                status: status.unwrap_or_else(|| {
-                    old.as_ref().map_or(AiSemanticStatus::Pending, |r| r.status)
-                }),
-                model: model.or_else(|| old.and_then(|r| r.model)),
-                updated_at: now,
-            };
-            validate_tags_json(record.tags_json.as_deref())?;
-            upsert_semantic_conn(tx, &record, &now_s)?;
-            Ok(record)
+            save_semantic(
+                tx,
+                AiSemanticInput {
+                    entity_id: entity_id.to_owned(),
+                    description: description.or_else(|| old.as_ref()?.description.clone()),
+                    tags_json: tags_json.or_else(|| old.as_ref()?.tags_json.clone()),
+                    status: status.unwrap_or_else(|| {
+                        old.as_ref().map_or(AiSemanticStatus::Pending, |r| r.status)
+                    }),
+                    model: model.or_else(|| old?.model),
+                },
+            )
         })
     }
 
@@ -268,6 +256,7 @@ impl MetaDb {
 
     pub fn clear_ai_semantics(&self, entity_id: &str) -> Result<bool> {
         self.with_tx(|tx| {
+            let seen = super::business::ai_observed(tx, entity_id)?;
             let semantics = tx.execute(
                 "DELETE FROM ai_semantics WHERE entity_id = ?1",
                 params![entity_id],
@@ -276,6 +265,9 @@ impl MetaDb {
                 "DELETE FROM ai_semantics_embeddings WHERE entity_id = ?1",
                 params![entity_id],
             )?;
+            if semantics + embeddings > 0 {
+                super::business::record_delete(tx, "ai", entity_id, "", seen)?;
+            }
             Ok(semantics > 0 || embeddings > 0)
         })
     }
@@ -295,7 +287,7 @@ impl MetaDb {
             .collect::<Vec<_>>()
             .join(" ");
         self.with_conn(|conn| {
-            let rows = query_all(
+            let results = query_all(
                 conn,
                 "SELECT s.entity_id, s.description, s.tags_json, s.status, s.model, s.updated_at \
                  FROM ai_semantics_fts JOIN ai_semantics s ON s.entity_id = ai_semantics_fts.entity_id \
@@ -303,7 +295,6 @@ impl MetaDb {
                 params![match_query, effective_limit as i64],
                 select_semantic,
             )?;
-            let results = rows.into_iter().map(semantic_from_raw).collect::<Result<Vec<_>>>()?;
             Ok(SemanticSearchResult { limit: effective_limit, results })
         })
     }
@@ -319,74 +310,33 @@ impl MetaDb {
     ) -> Result<AiSemanticEmbeddingRecord> {
         let model = model.trim();
         ensure!(!model.is_empty(), "embedding model must not be empty");
-        let expected_dim = self.configured_embedding_dim;
-        let now = Utc::now();
-        let now_s = format_ts(now);
-        let embedding = self.with_tx(|tx| {
-            ensure!(entity_exists_conn(tx, entity_id)?, "not found: entity {entity_id}");
-            if let Some(expected) = expected_dim {
-                ensure!(
-                    values.len() == expected,
-                    "embedding dimension mismatch: got {}, configured ai.embedding_dim is {expected}",
-                    values.len()
-                );
-            }
-            let embedding = normalize_embedding_f32(values)?;
-            let encoded = encode_embedding_f32_le(&embedding)?;
-            tx.execute(
-                "INSERT INTO ai_semantics_embeddings (entity_id, model, dim, embedding_f32, updated_at) \
-                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(entity_id) DO UPDATE SET model = excluded.model, \
-                 dim = excluded.dim, embedding_f32 = excluded.embedding_f32, updated_at = excluded.updated_at",
-                params![entity_id, model, embedding.len() as i64, &encoded, &now_s],
-            )?;
-            Ok(embedding)
-        })?;
-        Ok(AiSemanticEmbeddingRecord {
+        if let Some(expected) = self.configured_embedding_dim {
+            ensure!(
+                values.len() == expected,
+                "embedding dimension mismatch: got {}, configured ai.embedding_dim is {expected}",
+                values.len()
+            );
+        }
+        let record = AiSemanticEmbeddingRecord {
             entity_id: entity_id.to_string(),
             model: model.to_string(),
-            dim: embedding.len(),
-            embedding,
-            updated_at: now,
-        })
+            dim: values.len(),
+            embedding: normalize_embedding_f32(values)?,
+            updated_at: Utc::now(),
+        };
+        self.with_tx(|tx| {
+            ensure!(
+                entity_exists_conn(tx, entity_id)?,
+                "not found: entity {entity_id}"
+            );
+            upsert_embedding_conn(tx, &record)?;
+            super::mark_entity_tx(tx, entity_id)
+        })?;
+        Ok(record)
     }
 
     pub fn get_ai_embedding(&self, entity_id: &str) -> Result<Option<AiSemanticEmbeddingRecord>> {
-        self.with_conn(|conn| {
-            let row: Option<(String, String, i64, Vec<u8>, String)> = query_opt(
-                conn,
-                "SELECT entity_id, model, dim, embedding_f32, updated_at \
-                 FROM ai_semantics_embeddings WHERE entity_id = ?1",
-                params![entity_id],
-                |row| {
-                    Ok((
-                        row.get(0)?,
-                        row.get(1)?,
-                        row.get(2)?,
-                        row.get(3)?,
-                        row.get(4)?,
-                    ))
-                },
-            )?;
-            let Some((entity_id, model, declared_dim, raw_bytes, updated_at)) = row else {
-                return Ok(None);
-            };
-            let dim = usize::try_from(declared_dim)
-                .ok()
-                .filter(|&dim| dim > 0)
-                .ok_or_else(|| {
-                    anyhow!(
-                        "invalid database data: bad embedding dim {declared_dim} for {entity_id}"
-                    )
-                })?;
-            let embedding = decode_embedding_f32_le(&raw_bytes, dim)?;
-            Ok(Some(AiSemanticEmbeddingRecord {
-                entity_id,
-                model,
-                dim,
-                embedding,
-                updated_at: parse_ts(&updated_at)?,
-            }))
-        })
+        self.with_conn(|conn| get_ai_embedding_conn(conn, entity_id))
     }
 
     /// 纯 Rust 精确余弦相似度检索（无外部插件依赖）：
@@ -513,4 +463,25 @@ impl PartialOrd for RankedHit {
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         Some(self.cmp(other))
     }
+}
+
+pub(super) fn get_ai_embedding_conn(
+    conn: &Connection,
+    entity_id: &str,
+) -> Result<Option<AiSemanticEmbeddingRecord>> {
+    query_opt(
+        conn,
+        "SELECT model, dim, embedding_f32, updated_at FROM ai_semantics_embeddings WHERE entity_id=?1",
+        [entity_id],
+        |row| {
+            let dim = row.get(1)?;
+            Ok(AiSemanticEmbeddingRecord {
+                entity_id: entity_id.to_owned(),
+                model: row.get(0)?,
+                dim,
+                embedding: decode_embedding_f32_le(row.get_ref(2)?.as_blob()?, dim)?,
+                updated_at: timestamp(row,3)?,
+            })
+        },
+    )
 }

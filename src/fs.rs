@@ -634,9 +634,6 @@ impl BlobStore {
     pub fn verify_blob_sha256(&self, hash: &BlobHash) -> Result<u64> {
         ensure_sha256(hash)?;
         let mut file = self.open_blob(hash)?;
-        if !mode_is_file(&fstat(file.as_raw_fd())?) {
-            bail!("blob target is not a regular file");
-        }
         let (actual, size) = hash_file_sha256(&mut file)?;
         ensure!(&actual == hash, "integrity mismatch: {hash} != {actual}");
         Ok(size)

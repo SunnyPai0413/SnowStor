@@ -14,7 +14,7 @@ use sha2::{Digest, Sha256};
 use crate::db::LATEST_SCHEMA_VERSION;
 use crate::fs::{ensure_same_dev, open_dir_nofollow};
 use crate::model::*;
-use crate::{materialize_tree, AppConfig, OpenMode, Store};
+use crate::{AppConfig, OpenMode, Store};
 
 #[derive(Serialize, Deserialize, Debug)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
@@ -32,10 +32,12 @@ pub(crate) enum SyncRecord {
         hash: BlobHash,
         size: u64,
     },
-    Entity(Branch),
+    Entity(Box<Branch>),
     Entry(Entry),
     Recyclebin(Tombstone),
     Clue(IngestClueRecord),
+    Relation(Relation),
+    Deletion(Deletion),
     Footer {
         records: usize,
     },
@@ -51,6 +53,12 @@ pub(crate) struct Branch {
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub versions: Vec<EntityVersionRecord>,
+    pub peer_meta: Option<String>,
+    pub peer_ai: Option<String>,
+    pub peer_vector: Option<String>,
+    pub semantic: Option<AiSemanticRecord>,
+    pub embedding: Option<AiSemanticEmbeddingRecord>,
+    pub supplements: Vec<String>,
 }
 
 impl Branch {
@@ -60,8 +68,22 @@ impl Branch {
             "invalid entity id"
         );
         self.meta.validate(self.kind)?;
+        if let Some(s) = &self.semantic {
+            ensure!(s.entity_id == self.id, "invalid AI owner");
+            crate::db::validate_tags_json(s.tags_json.as_deref())?;
+        }
+        if let Some(v) = &self.embedding {
+            ensure!(
+                v.entity_id == self.id && v.dim == v.embedding.len() && !v.model.trim().is_empty(),
+                "invalid vector"
+            );
+            crate::db::validate_embedding_vector(&v.embedding)?;
+        }
+        for raw in &self.supplements {
+            serde_json::from_str::<serde_json::Value>(raw)?;
+        }
         ensure!(
-            (self.kind == EntityKind::File) == self.blob_hash.is_some()
+            (self.kind == EntityKind::File || self.blob_hash.is_none())
                 && self.blob_hash.as_ref() == self.versions.last().map(|v| &v.blob_hash),
             "invalid version head for {}",
             self.id
@@ -93,6 +115,29 @@ pub(crate) struct Tombstone {
     pub virtual_path: String,
     pub deleted_at: DateTime<Utc>,
     pub source_store_id: String,
+    pub removed_id: Option<String>,
+    pub removed_version: Option<i64>,
+    pub removed_hash: Option<String>,
+}
+
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Relation {
+    pub parent_id: String,
+    pub child_id: String,
+    pub rel_name: String,
+    pub peer_label: Option<String>,
+    pub updated_at: DateTime<Utc>,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct Deletion {
+    pub kind: String,
+    pub first_id: String,
+    pub second_id: String,
+    pub deleted_at: DateTime<Utc>,
+    pub observed: Vec<String>,
 }
 
 #[derive(Default)]
@@ -105,6 +150,8 @@ pub(crate) struct Bundle {
     pub entries: Vec<Entry>,
     pub tombstones: Vec<Tombstone>,
     pub clues: Vec<IngestClueRecord>,
+    pub relations: Vec<Relation>,
+    pub deletions: Vec<Deletion>,
 }
 
 impl Bundle {
@@ -153,7 +200,7 @@ impl Bundle {
                 SyncRecord::Entity(branch) => {
                     branch.validate()?;
                     ensure!(
-                        bundle.entities.insert(branch.id.clone(), branch).is_none(),
+                        bundle.entities.insert(branch.id.clone(), *branch).is_none(),
                         "duplicate entity"
                     );
                 }
@@ -165,9 +212,33 @@ impl Bundle {
                     validate_tree_name(&t.tree_name)?;
                     validate_virtual_path(&t.virtual_path)?;
                     validate_store_id(&t.source_store_id)?;
+                    ensure!(
+                        t.removed_version.is_some() == t.removed_hash.is_some()
+                            && t.removed_version
+                                .is_none_or(|n| n > 0 && t.removed_id.is_some()),
+                        "invalid removed version"
+                    );
+                    if let Some(hash) = &t.removed_hash {
+                        BlobHash::parse(hash)?;
+                    }
                     bundle.tombstones.push(t);
                 }
                 SyncRecord::Clue(c) => bundle.clues.push(c),
+                SyncRecord::Relation(r) => bundle.relations.push(r),
+                SyncRecord::Deletion(d) => {
+                    match d.kind.as_str() {
+                        "tree" if d.second_id.is_empty() && d.observed.is_empty() => {
+                            validate_tree_name(&d.first_id)?
+                        }
+                        "ai" if d.second_id.is_empty() && !d.first_id.is_empty() => {}
+                        "relation" if !d.first_id.is_empty() && !d.second_id.is_empty() => {}
+                        _ => bail!("unknown deletion type"),
+                    }
+                    for hash in &d.observed {
+                        BlobHash::parse(hash)?;
+                    }
+                    bundle.deletions.push(d);
+                }
                 SyncRecord::Footer { records } => {
                     ensure!(
                         count == records && lines.next().is_none(),
@@ -181,9 +252,9 @@ impl Bundle {
         bail!("missing sync footer")
     }
 
-    fn validate(&mut self) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         let mut paths = BTreeSet::new();
-        let mut ids = BTreeSet::new();
+
         for e in &self.entries {
             ensure!(
                 self.trees.contains_key(&e.tree_name)
@@ -191,46 +262,50 @@ impl Bundle {
                 "unknown tree or duplicate entry"
             );
             if let Some(id) = &e.entity_id {
-                ensure!(self.entities.contains_key(id), "missing entity {id}");
-                ids.insert(id);
+                let entity = self
+                    .entities
+                    .get(id)
+                    .with_context(|| format!("missing entity {id}"))?;
+                ensure!(
+                    entity.kind != EntityKind::File || entity.blob_hash.is_some(),
+                    "mounted file without blob: {id}"
+                );
             }
         }
+        for r in &self.relations {
+            ensure!(
+                !r.rel_name.is_empty()
+                    && self.entities.contains_key(&r.parent_id)
+                    && self.entities.contains_key(&r.child_id),
+                "invalid relation endpoints"
+            );
+        }
         ensure!(
-            ids.len() == self.entities.len(),
-            "unmounted entity in bundle"
-        );
-        let hashes: BTreeSet<_> = self
-            .entities
-            .values()
-            .flat_map(|b| b.versions.iter().map(|v| &v.blob_hash))
-            .collect();
-        ensure!(
-            hashes.into_iter().eq(self.blobs.keys()),
-            "incomplete or extraneous blob set"
+            self.entities
+                .values()
+                .flat_map(|b| &b.versions)
+                .all(|v| self.blobs.contains_key(&v.blob_hash)),
+            "incomplete blob set"
         );
         for c in &self.clues {
-            ensure!(ids.contains(&c.entity_id), "unknown clue entity");
+            let entity = self
+                .entities
+                .get(&c.entity_id)
+                .context("unknown clue entity")?;
+            ensure!(
+                c.version
+                    .is_none_or(|v| v > 0 && v <= entity.versions.len() as i64),
+                "invalid clue version"
+            );
         }
-        self.entries.sort_by_key(|e| {
-            let file = e
-                .entity_id
-                .as_ref()
-                .is_some_and(|id| self.entities[id].kind != EntityKind::Group);
-            (e.virtual_path.matches('/').count(), file)
-        });
-        Ok(())
-    }
-
-    fn check_source(&self, store: &Store) -> Result<()> {
-        ensure!(
-            self.source_store_id != store.store_id,
-            "cannot sync with same store_id"
-        );
         Ok(())
     }
 
     fn missing<'a>(&'a self, store: &Store) -> Result<Vec<(&'a BlobHash, u64)>> {
-        self.check_source(store)?;
+        ensure!(
+            self.source_store_id != store.store_id,
+            "cannot sync with same store_id"
+        );
         let mut missing = Vec::new();
         for (hash, &size) in &self.blobs {
             if let Some(row) = store.db.get_blob(hash)? {
@@ -248,18 +323,22 @@ impl Bundle {
 pub fn export_sync(
     config: &AppConfig,
     after_seq: Option<i64>,
-    trees: &[String],
+    after_store_id: Option<&str>,
     out: impl Write,
 ) -> Result<()> {
+    ensure!(
+        after_seq.is_some() == after_store_id.is_some(),
+        "cursor requires store_id and sequence"
+    );
     ensure!(after_seq.is_none_or(|n| n >= 0), "negative after-seq");
-    for tree in trees {
-        validate_tree_name(tree)?;
+    if let Some(id) = after_store_id {
+        validate_store_id(id)?;
     }
     let store = Store::open(config, OpenMode::ReadOnly)?;
     let mut out = BufWriter::new(out);
     store
         .db
-        .export_sync_snapshot(&store.store_id, after_seq, trees, |record| {
+        .export_sync_snapshot(&store.store_id, after_seq, after_store_id, |record| {
             serde_json::to_writer(&mut out, &record)?;
             out.write_all(b"\n")?;
             Ok(())
@@ -332,45 +411,44 @@ pub fn plan_sync(
     Ok(())
 }
 
-pub fn apply_sync(
-    config: &AppConfig,
-    path: &Path,
-    incoming: &Path,
-    no_materialize: bool,
-) -> Result<i64> {
-    let bundle = Bundle::read(path)?;
-    let reader = Store::open(config, OpenMode::ReadOnly)?;
-    let missing = bundle.missing(&reader)?;
-    if bundle.trees.is_empty() && bundle.tombstones.is_empty() {
-        return Ok(bundle.export_seq);
-    }
-    let identity = reader.store_id.clone();
-    drop(reader);
-    // 按需打开暂存区，不在读取大文件时占用仓库锁。
+pub fn apply_sync(config: &AppConfig, path: &Path, incoming: &Path) -> Result<(String, i64)> {
+    let mut bundle = Bundle::read(path)?;
+    // 只带出校验过身份的 Blob 目录句柄，读库连接和共享锁在散列前释放。
+    let (identity, blobs, missing) = {
+        let reader = Store::open(config, OpenMode::ReadOnly)?;
+        let missing = bundle.missing(&reader)?;
+        if bundle.trees.is_empty()
+            && bundle.tombstones.is_empty()
+            && bundle.blobs.is_empty()
+            && bundle.entities.is_empty()
+            && bundle.deletions.is_empty()
+        {
+            return Ok((bundle.source_store_id, bundle.export_seq));
+        }
+        (reader.store_id, reader.blobs, missing)
+    };
     let mut prepared = Vec::new();
     let mut root = None;
-    if !missing.is_empty() {
-        let dir = open_dir_nofollow(incoming)?;
-        let blobs = crate::BlobStore::open_existing(&config.paths.data_root)?;
-        for (hash, size) in missing {
-            if blobs.check_blob_size(hash, size)? {
-                // 上轮已发布但账本事务失败。不能仅凭文件名认领未登记的文件。
-                ensure!(
-                    blobs.verify_blob_sha256(hash)? == size,
-                    "unregistered blob size mismatch"
-                );
-                continue;
-            }
-            prepared.push(
-                blobs
-                    .prepare_incoming_blob(dir.as_raw_fd(), hash, size)
-                    .with_context(|| format!("preparing {hash}"))?,
+    for (hash, size) in missing {
+        if blobs.check_blob_size(hash, size)? {
+            // 上轮已发布但账本事务失败，重读校验后可直接补登记。
+            ensure!(
+                blobs.verify_blob_sha256(hash)? == size,
+                "unregistered blob size mismatch"
             );
+            continue;
         }
-        root = Some(dir);
+        let dir = match &root {
+            Some(dir) => dir,
+            None => root.insert(open_dir_nofollow(incoming)?),
+        };
+        prepared.push(
+            blobs
+                .prepare_incoming_blob(dir.as_raw_fd(), hash, size)
+                .with_context(|| format!("preparing {hash}"))?,
+        );
     }
     let store = Store::open(config, OpenMode::Existing)?;
-    bundle.check_source(&store)?;
     ensure!(identity == store.store_id, "store changed during sync");
     if let Some(dir) = root {
         for blob in &prepared {
@@ -386,14 +464,10 @@ pub fn apply_sync(
             "missing blob {hash}"
         );
     }
-    let trees = store.db.apply_sync_bundle(&bundle)?;
-    if !no_materialize {
-        for tree in trees {
-            materialize_tree(&store.db, &store.blobs, &tree, false)
-                .with_context(|| format!("sync committed but materialize failed for {tree}"))?;
-        }
-    }
-    Ok(bundle.export_seq)
+    let trees = store.db.apply_sync_bundle(&mut bundle)?;
+    crate::materialize::project(&store.db, &store.blobs, Some(trees), false)
+        .context("sync committed but materialize failed")?;
+    Ok((bundle.source_store_id, bundle.export_seq))
 }
 
 pub(crate) fn conflict_path(path: &str, tag: &str) -> String {
@@ -412,6 +486,12 @@ pub(crate) fn deterministic_conflict_uuid(id: &str, version: i64, hash: &BlobHas
     digest.update(id.as_bytes());
     digest.update(version.to_be_bytes());
     digest.update(hash.as_str().as_bytes());
+    uuid_from_hash(digest)
+}
+pub(crate) fn derived_uuid(data: &[u8]) -> String {
+    uuid_from_hash(Sha256::new().chain_update(data))
+}
+fn uuid_from_hash(digest: Sha256) -> String {
     let mut bytes = digest.finalize();
     bytes[6] = (bytes[6] & 15) | 0x80;
     bytes[8] = (bytes[8] & 63) | 0x80;
